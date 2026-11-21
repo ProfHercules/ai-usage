@@ -34,8 +34,8 @@ pub fn db_wal_fingerprint(path: &Path) -> Option<String> {
     wal_os.push("-wal");
     let wal_path = PathBuf::from(wal_os);
     let wal_part = match fs::metadata(&wal_path) {
-        Ok(wm) => format!("{}:{}", wm.len(), file_mtime_ms(&wm)),
-        Err(_) => "-".to_string(),
+        Ok(wm) if wm.len() > 0 => format!("{}:{}", wm.len(), file_mtime_ms(&wm)),
+        _ => "-".to_string(),
     };
     Some(format!("{main_part}/{wal_part}"))
 }
@@ -419,5 +419,22 @@ mod tests {
         assert_eq!(res.records.len(), 2);
         assert_eq!(res.records[0].totals.uncached_input_tokens, 500);
         assert_eq!(res.records[1].totals.uncached_input_tokens, 700);
+    }
+
+    #[test]
+    fn db_wal_fingerprint_ignores_empty_wal_sidecar_created_by_readonly_open() {
+        let dir = TestTempDir::new("wal_fp");
+        let db = dir.path().join("sample.db");
+        let wal = dir.path().join("sample.db-wal");
+        fs::write(&db, b"sqlite-main-bytes").unwrap();
+
+        let fp_no_wal = db_wal_fingerprint(&db).expect("fp without wal");
+        fs::write(&wal, b"").unwrap();
+        let fp_empty_wal = db_wal_fingerprint(&db).expect("fp with 0-byte wal");
+        assert_eq!(fp_no_wal, fp_empty_wal);
+
+        fs::write(&wal, vec![1u8; 64]).unwrap();
+        let fp_nonempty_wal = db_wal_fingerprint(&db).expect("fp with nonempty wal");
+        assert_ne!(fp_no_wal, fp_nonempty_wal);
     }
 }
