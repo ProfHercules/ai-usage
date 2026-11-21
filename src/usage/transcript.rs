@@ -9,14 +9,18 @@ use super::types::UsageRecord;
 
 pub const MTIME_SLACK_MS: i64 = 36 * 60 * 60 * 1000;
 const GUARD_BYTES: usize = 4096;
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_update(0xcbf29ce484222325, bytes)
 }
 
 pub fn file_mtime_ms(meta: &fs::Metadata) -> i64 {
@@ -120,12 +124,58 @@ fn compute_guard_hash_from_file(file: &mut File, offset: u64) -> Option<u64> {
     if offset == 0 {
         return None;
     }
-    let start = offset.saturating_sub(GUARD_BYTES as u64);
-    let len = (offset - start) as usize;
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = vec![0u8; len];
+    if offset <= GUARD_BYTES as u64 {
+        let len = offset as usize;
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf).ok()?;
+        return Some(fnv1a_64(&buf));
+    }
+    let half = GUARD_BYTES / 2;
+    let mut buf = [0u8; GUARD_BYTES / 2];
+    file.seek(SeekFrom::Start(0)).ok()?;
     file.read_exact(&mut buf).ok()?;
-    Some(fnv1a_64(&buf))
+    let h = fnv1a_64(&buf);
+    file.seek(SeekFrom::Start(offset - half as u64)).ok()?;
+    file.read_exact(&mut buf).ok()?;
+    Some(fnv1a_64_update(h, &buf))
+}
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<(usize, bool, bool)> {
+    buf.clear();
+    let mut total = 0usize;
+    let mut truncated = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok((total, false, truncated));
+        }
+        let (consume, ended_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !truncated {
+            if buf.len() + consume <= max_bytes {
+                buf.extend_from_slice(&available[..consume]);
+            } else {
+                buf.clear();
+                truncated = true;
+            }
+        }
+        reader.consume(consume);
+        total += consume;
+        if ended_nl {
+            return Ok((total, true, truncated));
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -204,10 +254,12 @@ where
         let decoder = zstd::stream::read::Decoder::new(file)?;
         let mut reader = BufReader::with_capacity(64 * 1024, decoder);
         loop {
-            line_buf.clear();
-            let n = reader.read_until(b'\n', &mut line_buf)?;
+            let (n, _, truncated) = read_line_bounded(&mut reader, &mut line_buf, MAX_LINE_BYTES)?;
             if n == 0 {
                 break;
+            }
+            if truncated {
+                continue;
             }
             if let Ok(line) = std::str::from_utf8(&line_buf) {
                 let trimmed = line.trim();
@@ -229,12 +281,18 @@ where
 
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     loop {
-        line_buf.clear();
-        let n = reader.read_until(b'\n', &mut line_buf)?;
+        let (n, ended_with_nl, truncated) =
+            read_line_bounded(&mut reader, &mut line_buf, MAX_LINE_BYTES)?;
         if n == 0 {
             break;
         }
-        let ended_with_nl = line_buf.ends_with(b"\n");
+        if truncated {
+            if !ended_with_nl {
+                break;
+            }
+            next_offset += n as u64;
+            continue;
+        }
         let parsed = std::str::from_utf8(&line_buf).ok().map(str::trim);
         let Some(trimmed) = parsed else {
             if !ended_with_nl {
@@ -433,5 +491,41 @@ mod tests {
         fs::write(&wal, vec![1u8; 64]).unwrap();
         let fp_nonempty_wal = db_wal_fingerprint(&db).expect("fp with nonempty wal");
         assert_ne!(fp_no_wal, fp_nonempty_wal);
+    }
+
+    #[test]
+    fn guard_hash_detects_early_prefix_rewrite_on_large_transcript() {
+        let dir = TestTempDir::new("prefix_guard");
+        let path = dir.path().join("long.jsonl");
+
+        let mut content = String::from("{\"tok\":100}\n");
+        for i in 0..200 {
+            content.push_str(&format!(
+                "{{\"pad\":\"line-{i:04}-xxxxxxxxxxxxxxxxxxxx\"}}\n"
+            ));
+        }
+        assert!(content.len() > GUARD_BYTES * 2);
+        fs::write(&path, &content).unwrap();
+
+        let first = read_transcript_file(&path, &["\"tok\""], 0, None, parse_simple_marker_line)
+            .expect("first read");
+        assert_eq!(first.records.len(), 1);
+        assert_eq!(first.records[0].totals.uncached_input_tokens, 100);
+
+        let rewritten = content.replacen("100", "999", 1) + "{\"tok\":200}\n";
+        fs::write(&path, &rewritten).unwrap();
+
+        let second = read_transcript_file(
+            &path,
+            &["\"tok\""],
+            first.next_offset,
+            first.guard_hash,
+            parse_simple_marker_line,
+        )
+        .expect("second read");
+        assert!(second.reset_occurred);
+        assert_eq!(second.records.len(), 2);
+        assert_eq!(second.records[0].totals.uncached_input_tokens, 999);
+        assert_eq!(second.records[1].totals.uncached_input_tokens, 200);
     }
 }

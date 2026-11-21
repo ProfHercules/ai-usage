@@ -1,5 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,21 +14,27 @@ use super::settings::app_data_dir;
 use super::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
 use super::{FxHashMap, FxHashSet};
 
-#[inline]
-fn intern_arc(pool: &mut FxHashSet<Arc<str>>, s: &str) -> Arc<str> {
-    if let Some(existing) = pool.get(s) {
-        Arc::clone(existing)
-    } else {
-        let arc: Arc<str> = Arc::from(s);
-        pool.insert(Arc::clone(&arc));
-        arc
-    }
-}
-
 pub const CACHE_SCHEMA_VERSION: u32 = 6;
 const RECORDS_BIN_VERSION: u8 = 1;
 const AG_UNIT_BIN_VERSION: u8 = 1;
 const MAX_DECODE_ITEMS: usize = 5_000_000;
+const MIN_RECORD_BYTES: usize = 8;
+const MAX_INITIAL_CAP: usize = 4096;
+
+pub fn retention_cutoff_ms(retention_days: Option<u32>, now_ms: i64) -> Option<i64> {
+    retention_days.map(|days| now_ms.saturating_sub(i64::from(days) * DAY_MS))
+}
+
+#[inline]
+fn stage_arc(pool: &FxHashSet<Arc<str>>, staged: &mut Vec<Arc<str>>, s: &str) -> Arc<str> {
+    if let Some(existing) = pool.get(s) {
+        Arc::clone(existing)
+    } else {
+        let arc: Arc<str> = Arc::from(s);
+        staged.push(Arc::clone(&arc));
+        arc
+    }
+}
 
 fn write_uvarint(mut v: u64, out: &mut Vec<u8>) {
     loop {
@@ -209,14 +216,20 @@ fn encode_records_into<'a>(
 
 fn decode_records_bin(buf: &[u8], pool: &mut FxHashSet<Arc<str>>) -> Option<Vec<UsageRecord>> {
     let mut pos = 0usize;
-    let out = decode_records_from(buf, &mut pos, pool)?;
-    (pos == buf.len()).then_some(out)
+    let mut staged = Vec::new();
+    let out = decode_records_from(buf, &mut pos, pool, &mut staged)?;
+    if pos != buf.len() {
+        return None;
+    }
+    pool.extend(staged);
+    Some(out)
 }
 
 fn decode_records_from(
     buf: &[u8],
     pos: &mut usize,
-    pool: &mut FxHashSet<Arc<str>>,
+    pool: &FxHashSet<Arc<str>>,
+    staged: &mut Vec<Arc<str>>,
 ) -> Option<Vec<UsageRecord>> {
     if buf.get(*pos) != Some(&RECORDS_BIN_VERSION) {
         return None;
@@ -226,24 +239,28 @@ fn decode_records_from(
     if str_count > MAX_DECODE_ITEMS || str_count > buf.len().saturating_sub(*pos) {
         return None;
     }
-    let mut strs: Vec<Arc<str>> = Vec::with_capacity(str_count);
+    let mut strs: Vec<Arc<str>> = Vec::with_capacity(str_count.min(MAX_INITIAL_CAP));
     for _ in 0..str_count {
         let len = usize::try_from(read_uvarint(buf, pos)?).ok()?;
         let end = pos.checked_add(len)?;
         let s = std::str::from_utf8(buf.get(*pos..end)?).ok()?;
         *pos = end;
-        strs.push(intern_arc(pool, s));
+        strs.push(stage_arc(pool, staged, s));
     }
     let rec_count = usize::try_from(read_uvarint(buf, pos)?).ok()?;
-    if rec_count > MAX_DECODE_ITEMS || rec_count > buf.len().saturating_sub(*pos) {
+    let remaining = buf.len().saturating_sub(*pos);
+    if rec_count > MAX_DECODE_ITEMS || rec_count > remaining / MIN_RECORD_BYTES {
         return None;
     }
-    let mut out = Vec::with_capacity(rec_count);
+    let mut out = Vec::with_capacity(rec_count.min(MAX_INITIAL_CAP));
     let mut prev_ts = 0i64;
     for _ in 0..rec_count {
         let flags = *buf.get(*pos)?;
         let flags2 = *buf.get(*pos + 1)?;
         *pos += 2;
+        if (flags2 & !0x0f) != 0 {
+            return None;
+        }
         let provider = match flags & 0x07 {
             0 => UsageProviderKind::Claude,
             1 => UsageProviderKind::Codex,
@@ -302,7 +319,11 @@ fn decode_records_from(
             let end = pos.checked_add(8)?;
             let slice = buf.get(*pos..end)?;
             *pos = end;
-            Some(f64::from_le_bytes(slice.try_into().ok()?))
+            let val = f64::from_le_bytes(slice.try_into().ok()?);
+            if !val.is_finite() || val < 0.0 {
+                return None;
+            }
+            Some(val)
         } else {
             None
         };
@@ -359,10 +380,16 @@ fn encode_ag_unit_bin(unit: &AntigravityDbCacheUnit) -> Vec<u8> {
         None => out.push(0),
     }
 
-    write_uvarint(unit.models.len() as u64, &mut out);
-    for (&mid, name) in &unit.models {
+    let mut sorted_models: Vec<(u64, Option<&str>)> = unit
+        .models
+        .iter()
+        .map(|(&mid, name)| (mid, name.as_deref()))
+        .collect();
+    sorted_models.sort_unstable_by_key(|&(mid, _)| mid);
+    write_uvarint(sorted_models.len() as u64, &mut out);
+    for (mid, name) in sorted_models {
         write_uvarint(mid, &mut out);
-        match name.as_deref() {
+        match name {
             Some(s) => {
                 out.push(1);
                 write_uvarint(s.len() as u64, &mut out);
@@ -399,6 +426,7 @@ fn decode_ag_unit_bin(
         return None;
     }
     let mut pos = 1usize;
+    let mut staged = Vec::new();
     let project = match *buf.get(pos)? {
         0 => {
             pos += 1;
@@ -406,16 +434,17 @@ fn decode_ag_unit_bin(
         }
         1 => {
             pos += 1;
-            Some(intern_arc(pool, read_str(buf, &mut pos)?))
+            Some(stage_arc(pool, &mut staged, read_str(buf, &mut pos)?))
         }
         _ => return None,
     };
 
     let model_count = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
-    if model_count > MAX_DECODE_ITEMS || model_count > buf.len().saturating_sub(pos) {
+    let remaining_models = buf.len().saturating_sub(pos);
+    if model_count > MAX_DECODE_ITEMS || model_count > remaining_models / 2 {
         return None;
     }
-    let mut models = HashMap::with_capacity(model_count);
+    let mut models = HashMap::with_capacity(model_count.min(MAX_INITIAL_CAP));
     for _ in 0..model_count {
         let mid = read_uvarint(buf, &mut pos)?;
         let name = match *buf.get(pos)? {
@@ -432,18 +461,19 @@ fn decode_ag_unit_bin(
         models.insert(mid, name);
     }
 
-    let records = decode_records_from(buf, &mut pos, pool)?;
-    let mut candidates = Vec::with_capacity(records.len());
+    let records = decode_records_from(buf, &mut pos, pool, &mut staged)?;
+    let mut candidates = Vec::with_capacity(records.len().min(MAX_INITIAL_CAP));
     for record in records {
         let model_id = read_uvarint(buf, &mut pos)?;
         let model_quality = *buf.get(pos)?;
         let timestamp_quality = *buf.get(pos + 1)?;
         pos += 2;
         let key_count = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
-        if key_count > MAX_DECODE_ITEMS || key_count > buf.len().saturating_sub(pos) {
+        let remaining_keys = buf.len().saturating_sub(pos);
+        if key_count > MAX_DECODE_ITEMS || key_count > remaining_keys {
             return None;
         }
-        let mut keys = Vec::with_capacity(key_count);
+        let mut keys = Vec::with_capacity(key_count.min(MAX_INITIAL_CAP));
         for _ in 0..key_count {
             keys.push(read_str(buf, &mut pos)?.to_string());
         }
@@ -456,7 +486,11 @@ fn decode_ag_unit_bin(
         });
     }
 
-    (pos == buf.len()).then_some(AntigravityDbCacheUnit {
+    if pos != buf.len() {
+        return None;
+    }
+    pool.extend(staged);
+    Some(AntigravityDbCacheUnit {
         candidates,
         models,
         project,
@@ -488,7 +522,7 @@ pub struct UsageSqlCache {
     conn: Connection,
 }
 
-fn is_corrupt_sqlite_error(err: &rusqlite::Error) -> bool {
+pub fn is_corrupt_sqlite_error(err: &rusqlite::Error) -> bool {
     matches!(
         err,
         rusqlite::Error::SqliteFailure(e, _)
@@ -497,6 +531,262 @@ fn is_corrupt_sqlite_error(err: &rusqlite::Error) -> bool {
                 rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
             )
     )
+}
+
+#[derive(Deserialize)]
+struct LegacyUsageRecord {
+    provider: UsageProviderKind,
+    timestamp_ms: i64,
+    model: String,
+    #[serde(default)]
+    rate_model: Option<String>,
+    session_id: String,
+    #[serde(default)]
+    project: Option<String>,
+    totals: UsageTokenTotals,
+    #[serde(default)]
+    cache_creation_1h_tokens: u64,
+    #[serde(default)]
+    reported_cost_usd: Option<f64>,
+    #[serde(default)]
+    speed: UsageSpeed,
+    #[serde(default)]
+    dedupe_key: Option<String>,
+}
+
+impl From<LegacyUsageRecord> for UsageRecord {
+    fn from(r: LegacyUsageRecord) -> Self {
+        Self {
+            provider: r.provider,
+            timestamp_ms: r.timestamp_ms,
+            model: r.model.into(),
+            rate_model: r.rate_model.map(Into::into),
+            session_id: r.session_id.into(),
+            project: r.project.map(Into::into),
+            totals: r.totals,
+            cache_creation_1h_tokens: r.cache_creation_1h_tokens,
+            reported_cost_usd: r.reported_cost_usd.filter(|v| v.is_finite() && *v >= 0.0),
+            speed: r.speed,
+            dedupe_key: r.dedupe_key.map(Into::into),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LegacyAgCandidate {
+    record: LegacyUsageRecord,
+    model_id: u64,
+    model_quality: u8,
+    keys: Vec<String>,
+    timestamp_quality: u8,
+}
+
+#[derive(Deserialize)]
+struct LegacyAgUnit {
+    candidates: Vec<LegacyAgCandidate>,
+    models: HashMap<u64, Option<String>>,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+impl From<LegacyAgUnit> for AntigravityDbCacheUnit {
+    fn from(u: LegacyAgUnit) -> Self {
+        Self {
+            candidates: u
+                .candidates
+                .into_iter()
+                .map(|c| AntigravityCandidate {
+                    record: c.record.into(),
+                    model_id: c.model_id,
+                    model_quality: c.model_quality,
+                    keys: c.keys,
+                    timestamp_quality: c.timestamp_quality,
+                })
+                .collect(),
+            models: u.models,
+            project: u.project.map(Into::into),
+        }
+    }
+}
+
+const CREATE_V6_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS cached_files (
+    key TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    mtime_ms INTEGER NOT NULL,
+    next_offset INTEGER NOT NULL,
+    scanned_since_ms INTEGER NOT NULL DEFAULT 0,
+    guard_hash INTEGER,
+    fingerprint TEXT,
+    codex_state_json TEXT,
+    pi_state_json TEXT,
+    ag_unit_blob BLOB,
+    records_blob BLOB NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);";
+
+fn migrate_legacy_table_to_v6(conn: &mut Connection) -> rusqlite::Result<bool> {
+    let cols: HashSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(cached_files)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut set = HashSet::new();
+        for r in rows {
+            set.insert(r?);
+        }
+        set
+    };
+    if cols.is_empty() {
+        return Ok(false);
+    }
+    let has_records_blob = cols.contains("records_blob");
+    let has_records_json = cols.contains("records_json");
+    if !has_records_blob && !has_records_json {
+        return Ok(false);
+    }
+    let has_scanned_since = cols.contains("scanned_since_ms");
+    let has_ag_blob = cols.contains("ag_unit_blob");
+    let has_ag_json = cols.contains("ag_unit_json");
+
+    let scanned_expr = if has_scanned_since {
+        "scanned_since_ms"
+    } else {
+        "0"
+    };
+    let ag_expr = if has_ag_blob {
+        "ag_unit_blob"
+    } else if has_ag_json {
+        "ag_unit_json"
+    } else {
+        "NULL"
+    };
+    let rec_expr = if has_records_blob {
+        "records_blob"
+    } else {
+        "records_json"
+    };
+
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS cached_files_v6;
+         CREATE TABLE cached_files_v6 (
+            key TEXT PRIMARY KEY,
+            provider TEXT NOT NULL,
+            file_size INTEGER NOT NULL,
+            mtime_ms INTEGER NOT NULL,
+            next_offset INTEGER NOT NULL,
+            scanned_since_ms INTEGER NOT NULL DEFAULT 0,
+            guard_hash INTEGER,
+            fingerprint TEXT,
+            codex_state_json TEXT,
+            pi_state_json TEXT,
+            ag_unit_blob BLOB,
+            records_blob BLOB NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+         );",
+    )?;
+
+    let select_sql = format!(
+        "SELECT key, provider, file_size, mtime_ms, next_offset, {scanned_expr}, guard_hash,
+                fingerprint, codex_state_json, pi_state_json, {ag_expr}, {rec_expr}, updated_at_ms
+         FROM cached_files"
+    );
+    {
+        let mut sel = tx.prepare(&select_sql)?;
+        let mut ins = tx.prepare(
+            "INSERT INTO cached_files_v6 (
+                key, provider, file_size, mtime_ms, next_offset, scanned_since_ms, guard_hash,
+                fingerprint, codex_state_json, pi_state_json, ag_unit_blob,
+                records_blob, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )?;
+        let mut pool = FxHashSet::default();
+        let mut rows = sel.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let provider_raw: String = row.get(1)?;
+            if UsageProviderKind::from_id(&provider_raw).is_none() {
+                continue;
+            }
+            let file_size: i64 = row.get(2)?;
+            let mtime_ms: i64 = row.get(3)?;
+            let next_offset: i64 = row.get(4)?;
+            let scanned_since_ms: i64 = row.get(5)?;
+            let guard_hash: Option<i64> = row.get(6)?;
+            let fingerprint: Option<String> = row.get(7)?;
+            let codex_state_json: Option<String> = row.get(8)?;
+            let pi_state_json: Option<String> = row.get(9)?;
+            let updated_at_ms: i64 = row.get(12)?;
+
+            let ag_blob: Option<Vec<u8>> = if has_ag_blob {
+                match row.get_ref(10)?.as_bytes_or_null() {
+                    Ok(Some(b)) => {
+                        if decode_ag_unit_bin(b, &mut pool).is_none() {
+                            continue;
+                        }
+                        Some(b.to_vec())
+                    }
+                    Ok(None) => None,
+                    Err(_) => continue,
+                }
+            } else if has_ag_json {
+                match row.get::<_, Option<String>>(10)? {
+                    Some(s) => match serde_json::from_str::<LegacyAgUnit>(&s) {
+                        Ok(legacy) => Some(encode_ag_unit_bin(&legacy.into())),
+                        Err(_) => continue,
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            let rec_blob: Vec<u8> = if has_records_blob {
+                match row.get_ref(11)?.as_bytes() {
+                    Ok(b) => {
+                        if decode_records_bin(b, &mut pool).is_none() {
+                            continue;
+                        }
+                        b.to_vec()
+                    }
+                    Err(_) => continue,
+                }
+            } else {
+                let raw_json: String = row.get(11)?;
+                match serde_json::from_str::<Vec<LegacyUsageRecord>>(&raw_json) {
+                    Ok(legacy) => {
+                        let converted: Vec<UsageRecord> =
+                            legacy.into_iter().map(Into::into).collect();
+                        encode_records_bin(&converted)
+                    }
+                    Err(_) => continue,
+                }
+            };
+
+            ins.execute(params![
+                key,
+                provider_raw,
+                file_size,
+                mtime_ms,
+                next_offset,
+                scanned_since_ms,
+                guard_hash,
+                fingerprint,
+                codex_state_json,
+                pi_state_json,
+                ag_blob,
+                rec_blob,
+                updated_at_ms,
+            ])?;
+        }
+    }
+
+    tx.execute_batch(&format!(
+        "DROP TABLE cached_files;
+         ALTER TABLE cached_files_v6 RENAME TO cached_files;
+         PRAGMA user_version = {CACHE_SCHEMA_VERSION};"
+    ))?;
+    tx.commit()?;
+    Ok(true)
 }
 
 fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
@@ -528,7 +818,7 @@ impl UsageSqlCache {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_millis(500))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -543,34 +833,42 @@ impl UsageSqlCache {
             .unwrap_or(0);
 
         if version != CACHE_SCHEMA_VERSION {
-            conn.execute_batch(&format!(
-                "DROP TABLE IF EXISTS cached_files;
-                 PRAGMA user_version = {CACHE_SCHEMA_VERSION};"
-            ))?;
+            let migrated = if (3..CACHE_SCHEMA_VERSION).contains(&version) {
+                migrate_legacy_table_to_v6(&mut conn)?
+            } else {
+                false
+            };
+            if !migrated {
+                conn.execute_batch(&format!(
+                    "DROP TABLE IF EXISTS cached_files;
+                     PRAGMA user_version = {CACHE_SCHEMA_VERSION};"
+                ))?;
+            }
         }
 
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS cached_files (
-                key TEXT PRIMARY KEY,
-                provider TEXT NOT NULL,
-                file_size INTEGER NOT NULL,
-                mtime_ms INTEGER NOT NULL,
-                next_offset INTEGER NOT NULL,
-                scanned_since_ms INTEGER NOT NULL DEFAULT 0,
-                guard_hash INTEGER,
-                fingerprint TEXT,
-                codex_state_json TEXT,
-                pi_state_json TEXT,
-                ag_unit_blob BLOB,
-                records_blob BLOB NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );",
-        )?;
+        conn.execute_batch(CREATE_V6_TABLE_SQL)?;
 
         Ok(Self { conn })
     }
 
     pub fn load_all_entries(&self) -> rusqlite::Result<HashMap<String, CachedFileEntry>> {
+        let (map, _) = self.load_all_entries_inner()?;
+        Ok(map)
+    }
+
+    pub fn load_all_entries_and_purge_corrupt(
+        &mut self,
+    ) -> rusqlite::Result<HashMap<String, CachedFileEntry>> {
+        let (map, bad_keys) = self.load_all_entries_inner()?;
+        if !bad_keys.is_empty() {
+            let _ = self.delete_keys(&bad_keys);
+        }
+        Ok(map)
+    }
+
+    fn load_all_entries_inner(
+        &self,
+    ) -> rusqlite::Result<(HashMap<String, CachedFileEntry>, Vec<String>)> {
         let mut stmt = self.conn.prepare(
             "SELECT key, provider, file_size, mtime_ms, next_offset, scanned_since_ms, guard_hash,
                     fingerprint, codex_state_json, pi_state_json, ag_unit_blob,
@@ -578,12 +876,14 @@ impl UsageSqlCache {
              FROM cached_files",
         )?;
         let mut map = HashMap::new();
+        let mut bad_keys = Vec::new();
         let mut str_pool: FxHashSet<Arc<str>> = FxHashSet::default();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
             let provider_raw: String = row.get(1)?;
             let Some(provider) = UsageProviderKind::from_id(&provider_raw) else {
+                bad_keys.push(key);
                 continue;
             };
             let file_size_raw: i64 = row.get(2)?;
@@ -597,15 +897,23 @@ impl UsageSqlCache {
             let ag_unit = match row.get_ref(10)?.as_bytes_or_null() {
                 Ok(Some(blob)) => match decode_ag_unit_bin(blob, &mut str_pool) {
                     Some(unit) => Some(unit),
-                    None => continue,
+                    None => {
+                        bad_keys.push(key);
+                        continue;
+                    }
                 },
                 Ok(None) => None,
-                Err(_) => continue,
+                Err(_) => {
+                    bad_keys.push(key);
+                    continue;
+                }
             };
             let Ok(records_blob) = row.get_ref(11)?.as_bytes() else {
+                bad_keys.push(key);
                 continue;
             };
             let Some(records) = decode_records_bin(records_blob, &mut str_pool) else {
+                bad_keys.push(key);
                 continue;
             };
             let updated_at_ms: i64 = row.get(12)?;
@@ -635,7 +943,7 @@ impl UsageSqlCache {
                 },
             );
         }
-        Ok(map)
+        Ok((map, bad_keys))
     }
 
     pub fn upsert_batch(&mut self, entries: &[CachedFileEntry]) -> rusqlite::Result<()> {
@@ -730,11 +1038,10 @@ impl UsageSqlCache {
         entries: &mut HashMap<String, CachedFileEntry>,
         retention_days: Option<u32>,
         now_ms: i64,
-    ) -> rusqlite::Result<()> {
-        let Some(days) = retention_days else {
-            return Ok(());
+    ) -> rusqlite::Result<bool> {
+        let Some(cutoff) = retention_cutoff_ms(retention_days, now_ms) else {
+            return Ok(false);
         };
-        let cutoff = now_ms.saturating_sub(i64::from(days) * DAY_MS);
         let mut deleted_keys = Vec::new();
         let mut dirty_keys = Vec::new();
 
@@ -776,7 +1083,7 @@ impl UsageSqlCache {
         if !dirty_keys.is_empty() {
             self.upsert_keys(&dirty_keys, entries)?;
         }
-        Ok(())
+        Ok(!deleted_keys.is_empty() || !dirty_keys.is_empty())
     }
 }
 
@@ -1142,5 +1449,115 @@ mod tests {
         assert!(decode_ag_unit_bin(&[], &mut pool).is_none());
         assert!(decode_ag_unit_bin(&[99, 0], &mut pool).is_none());
         assert!(decode_ag_unit_bin(&encoded[..encoded.len() - 2], &mut pool).is_none());
+
+        let mut models_rev = HashMap::new();
+        models_rev.insert(2, None);
+        models_rev.insert(1, Some("claude-opus-4-6".to_string()));
+        let unit_rev = AntigravityDbCacheUnit {
+            candidates: unit.candidates,
+            models: models_rev,
+            project: unit.project,
+        };
+        assert_eq!(encoded, encode_ag_unit_bin(&unit_rev));
+    }
+
+    #[test]
+    fn binary_codec_rejects_oversized_counts_bad_flags_bad_cost_without_pool_pollution() {
+        let mut pool = FxHashSet::default();
+        let before = pool.len();
+
+        let bad_count = [1u8, 1, 5, b'l', b'e', b'a', b'k', b'1', 0x80, 0x01, 0, 0];
+        assert!(decode_records_bin(&bad_count, &mut pool).is_none());
+        assert_eq!(pool.len(), before);
+
+        let mut rec = sample_record(1_795_000_000_000);
+        rec.reported_cost_usd = Some(1.25);
+        let valid = encode_records_bin(&[rec]);
+        let mut bad_flags2 = valid.clone();
+        let str_section_end = {
+            let mut pos = 1;
+            let sc = read_uvarint(&valid, &mut pos).unwrap();
+            for _ in 0..sc {
+                let len = read_uvarint(&valid, &mut pos).unwrap() as usize;
+                pos += len;
+            }
+            let _ = read_uvarint(&valid, &mut pos).unwrap();
+            pos
+        };
+        bad_flags2[str_section_end + 1] |= 0x20;
+        assert!(decode_records_bin(&bad_flags2, &mut pool).is_none());
+        assert_eq!(pool.len(), before);
+
+        let mut neg_rec = sample_record(1_795_000_000_000);
+        neg_rec.reported_cost_usd = Some(-0.5);
+        let neg_blob = encode_records_bin(&[neg_rec]);
+        assert!(decode_records_bin(&neg_blob, &mut pool).is_none());
+        assert_eq!(pool.len(), before);
+    }
+
+    #[test]
+    fn sqlite_cache_migrates_v3_preserving_deleted_transcript_and_ag_unit() {
+        let dir = TestTempDir::new("migrate_v3");
+        let db_path = dir.path().join("usage-cache.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("seed v3");
+            conn.execute_batch(
+                "PRAGMA user_version = 3;
+                 CREATE TABLE cached_files (
+                    key TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    file_size INTEGER NOT NULL,
+                    mtime_ms INTEGER NOT NULL,
+                    next_offset INTEGER NOT NULL,
+                    guard_hash INTEGER,
+                    fingerprint TEXT,
+                    codex_state_json TEXT,
+                    pi_state_json TEXT,
+                    ag_unit_json TEXT,
+                    records_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                 );",
+            )
+            .expect("create v3");
+            let deleted_json = r#"[{"provider":"claude","timestamp_ms":1795000000000,"model":"claude-opus-4-6","session_id":"s-del","project":"/Users/dev/deleted","totals":{"uncached_input_tokens":500,"cached_input_tokens":1000,"cache_creation_tokens":0,"output_tokens":200,"reasoning_tokens":0},"reported_cost_usd":0.42,"speed":"fast","dedupe_key":"dk1"}]"#;
+            conn.execute(
+                "INSERT INTO cached_files VALUES (?1,'claude',1234,1795000000000,1234,99,NULL,NULL,NULL,NULL,?2,1795000001000)",
+                params!["/nonexistent/deleted-transcript.jsonl", deleted_json],
+            )
+            .expect("insert deleted transcript");
+            let ag_json = r#"{"candidates":[{"record":{"provider":"antigravity","timestamp_ms":1795000000000,"model":"gemini-4-neon","session_id":"ag1","project":"/Users/dev/ag","totals":{"uncached_input_tokens":300,"cached_input_tokens":0,"cache_creation_tokens":0,"output_tokens":50,"reasoning_tokens":0}},"model_id":7,"model_quality":3,"keys":["k1"],"timestamp_quality":2}],"models":{"7":"gemini-4-neon"},"project":"/Users/dev/ag"}"#;
+            conn.execute(
+                "INSERT INTO cached_files VALUES (?1,'antigravity',2048,1795000000000,2048,NULL,'fp1',NULL,NULL,?2,'[]',1795000001000)",
+                params!["/nonexistent/state.vscdb", ag_json],
+            )
+            .expect("insert ag unit");
+        }
+
+        let cache = UsageSqlCache::open_at(&db_path).expect("migrate v3 to v6");
+        let ver: u32 = cache
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, CACHE_SCHEMA_VERSION);
+
+        let loaded = cache.load_all_entries().expect("load migrated");
+        assert_eq!(loaded.len(), 2);
+        let claude = loaded
+            .get("/nonexistent/deleted-transcript.jsonl")
+            .expect("retained deleted transcript");
+        assert_eq!(claude.records.len(), 1);
+        assert_eq!(claude.records[0].model.as_ref(), "claude-opus-4-6");
+        assert_eq!(claude.records[0].totals.uncached_input_tokens, 500);
+        assert_eq!(claude.records[0].reported_cost_usd, Some(0.42));
+        assert_eq!(claude.records[0].speed, UsageSpeed::Fast);
+
+        let ag = loaded
+            .get("/nonexistent/state.vscdb")
+            .expect("retained ag unit");
+        let unit = ag.ag_unit.as_ref().expect("migrated ag_unit_blob");
+        assert_eq!(unit.candidates.len(), 1);
+        assert_eq!(unit.candidates[0].model_id, 7);
+        assert_eq!(unit.project.as_deref(), Some("/Users/dev/ag"));
     }
 }

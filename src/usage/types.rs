@@ -431,7 +431,7 @@ pub enum ProviderSourceState {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderSourceStatus {
     pub provider: UsageProviderKind,
     pub state: ProviderSourceState,
