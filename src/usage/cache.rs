@@ -11,7 +11,7 @@ use super::providers::pi::PiScanState;
 use super::settings::app_data_dir;
 use super::types::{UsageProviderKind, UsageRecord};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 3;
+pub const CACHE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct CachedFileEntry {
@@ -38,18 +38,39 @@ pub struct UsageSqlCache {
     conn: Connection,
 }
 
+fn is_corrupt_sqlite_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            )
+    )
+}
+
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 impl UsageSqlCache {
     pub fn open() -> rusqlite::Result<Self> {
         let path = usage_cache_db_path();
-        match Self::open_at(&path) {
+        Self::open_with_recovery(&path)
+    }
+
+    pub fn open_with_recovery(path: &Path) -> rusqlite::Result<Self> {
+        match Self::open_at(path) {
             Ok(cache) => Ok(cache),
-            Err(_) => {
-                // Recover cleanly if a previous DB file was truncated/corrupt
-                let _ = fs::remove_file(&path);
-                let _ = fs::remove_file(path.with_extension("db-wal"));
-                let _ = fs::remove_file(path.with_extension("db-shm"));
-                Self::open_at(&path)
+            Err(err) if is_corrupt_sqlite_error(&err) => {
+                let _ = fs::remove_file(path);
+                let _ = fs::remove_file(sqlite_sidecar_path(path, "-wal"));
+                let _ = fs::remove_file(sqlite_sidecar_path(path, "-shm"));
+                Self::open_at(path)
             }
+            Err(err) => Err(err),
         }
     }
 
@@ -85,6 +106,7 @@ impl UsageSqlCache {
                 file_size INTEGER NOT NULL,
                 mtime_ms INTEGER NOT NULL,
                 next_offset INTEGER NOT NULL,
+                scanned_since_ms INTEGER NOT NULL DEFAULT 0,
                 guard_hash INTEGER,
                 fingerprint TEXT,
                 codex_state_json TEXT,
@@ -100,7 +122,7 @@ impl UsageSqlCache {
 
     pub fn load_all_entries(&self) -> rusqlite::Result<HashMap<String, CachedFileEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT key, provider, file_size, mtime_ms, next_offset, guard_hash,
+            "SELECT key, provider, file_size, mtime_ms, next_offset, scanned_since_ms, guard_hash,
                     fingerprint, codex_state_json, pi_state_json, ag_unit_json,
                     records_json, updated_at_ms
              FROM cached_files",
@@ -111,19 +133,21 @@ impl UsageSqlCache {
             let file_size_raw: i64 = row.get(2)?;
             let mtime_ms: i64 = row.get(3)?;
             let next_offset_raw: i64 = row.get(4)?;
-            let guard_hash_raw: Option<i64> = row.get(5)?;
-            let fingerprint: Option<String> = row.get(6)?;
-            let codex_state_json: Option<String> = row.get(7)?;
-            let pi_state_json: Option<String> = row.get(8)?;
-            let ag_unit_json: Option<String> = row.get(9)?;
-            let records_json: String = row.get(10)?;
-            let updated_at_ms: i64 = row.get(11)?;
+            let scanned_since_ms: i64 = row.get(5)?;
+            let guard_hash_raw: Option<i64> = row.get(6)?;
+            let fingerprint: Option<String> = row.get(7)?;
+            let codex_state_json: Option<String> = row.get(8)?;
+            let pi_state_json: Option<String> = row.get(9)?;
+            let ag_unit_json: Option<String> = row.get(10)?;
+            let records_json: String = row.get(11)?;
+            let updated_at_ms: i64 = row.get(12)?;
             Ok((
                 key,
                 provider_raw,
                 file_size_raw,
                 mtime_ms,
                 next_offset_raw,
+                scanned_since_ms,
                 guard_hash_raw,
                 fingerprint,
                 codex_state_json,
@@ -142,6 +166,7 @@ impl UsageSqlCache {
                 file_size_raw,
                 mtime_ms,
                 next_offset_raw,
+                scanned_since_ms,
                 guard_hash_raw,
                 fingerprint,
                 codex_state_json,
@@ -177,7 +202,7 @@ impl UsageSqlCache {
                     file_size: file_size_raw.max(0) as u64,
                     mtime_ms,
                     next_offset: next_offset_raw.max(0) as u64,
-                    scanned_since_ms: 0,
+                    scanned_since_ms,
                     guard_hash: guard_hash_raw.map(|v| v as u64),
                     fingerprint,
                     codex_state,
@@ -199,15 +224,16 @@ impl UsageSqlCache {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO cached_files (
-                    key, provider, file_size, mtime_ms, next_offset, guard_hash,
+                    key, provider, file_size, mtime_ms, next_offset, scanned_since_ms, guard_hash,
                     fingerprint, codex_state_json, pi_state_json, ag_unit_json,
                     records_json, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(key) DO UPDATE SET
                     provider = excluded.provider,
                     file_size = excluded.file_size,
                     mtime_ms = excluded.mtime_ms,
                     next_offset = excluded.next_offset,
+                    scanned_since_ms = excluded.scanned_since_ms,
                     guard_hash = excluded.guard_hash,
                     fingerprint = excluded.fingerprint,
                     codex_state_json = excluded.codex_state_json,
@@ -237,6 +263,7 @@ impl UsageSqlCache {
                     entry.file_size.min(i64::MAX as u64) as i64,
                     entry.mtime_ms,
                     entry.next_offset.min(i64::MAX as u64) as i64,
+                    entry.scanned_since_ms,
                     entry.guard_hash.map(|v| v as i64),
                     entry.fingerprint,
                     codex_state_json,
@@ -303,6 +330,7 @@ impl UsageSqlCache {
             if empty_records && !Path::new(key).exists() {
                 deleted_keys.push(key.clone());
             } else if changed {
+                entry.scanned_since_ms = entry.scanned_since_ms.max(cutoff);
                 dirty_entries.push(entry.clone());
             }
         }
@@ -476,5 +504,106 @@ mod tests {
             .expect("prune");
         assert!(map.is_empty());
         assert!(cache.load_all_entries().expect("reload").is_empty());
+    }
+
+    #[test]
+    fn sqlite_cache_persists_scanned_since_ms_and_updates_it_on_prune() {
+        let dir = TestTempDir::new("scanned_since");
+        let db_path = dir.path().join("usage-cache.db");
+        let live_file = dir.path().join("live.jsonl");
+        fs::write(&live_file, "{}\n").unwrap();
+        let live_key = live_file.to_string_lossy().into_owned();
+
+        let now_ms = 1_795_200_000_000i64;
+        let old_ts = now_ms - 10 * DAY_MS;
+        let recent_ts = now_ms - DAY_MS;
+        let initial_since = now_ms - 30 * DAY_MS;
+
+        let mut map = HashMap::new();
+        map.insert(
+            live_key.clone(),
+            CachedFileEntry {
+                key: live_key.clone(),
+                provider: UsageProviderKind::Claude,
+                file_size: 3,
+                mtime_ms: recent_ts,
+                next_offset: 3,
+                scanned_since_ms: initial_since,
+                guard_hash: None,
+                fingerprint: None,
+                codex_state: None,
+                pi_state: None,
+                ag_unit: None,
+                records: vec![sample_record(old_ts), sample_record(recent_ts)],
+                updated_at_ms: recent_ts,
+            },
+        );
+
+        let mut cache = UsageSqlCache::open_at(&db_path).expect("open");
+        let entries_vec: Vec<_> = map.values().cloned().collect();
+        cache.upsert_batch(&entries_vec).expect("upsert");
+
+        let reloaded = cache.load_all_entries().expect("reload before prune");
+        assert_eq!(reloaded[&live_key].scanned_since_ms, initial_since);
+
+        cache
+            .prune_expired(&mut map, Some(5), now_ms)
+            .expect("prune");
+        let expected_cutoff = now_ms - 5 * DAY_MS;
+        assert_eq!(map[&live_key].records.len(), 1);
+        assert_eq!(map[&live_key].scanned_since_ms, expected_cutoff);
+
+        let after_prune = cache.load_all_entries().expect("reload after prune");
+        assert_eq!(after_prune[&live_key].scanned_since_ms, expected_cutoff);
+    }
+
+    #[test]
+    fn sqlite_cache_recovery_rebuilds_corrupt_db_without_deleting_busy_db() {
+        let dir = TestTempDir::new("recovery");
+        let corrupt_path = dir.path().join("corrupt.db");
+        fs::write(&corrupt_path, b"not a valid sqlite file at all").unwrap();
+
+        let recovered = UsageSqlCache::open_with_recovery(&corrupt_path).expect("recover corrupt");
+        assert!(recovered.load_all_entries().expect("empty").is_empty());
+
+        let live_path = dir.path().join("live.db");
+        {
+            let mut cache = UsageSqlCache::open_at(&live_path).expect("seed live");
+            cache
+                .upsert_batch(&[CachedFileEntry {
+                    key: "/tmp/keep.jsonl".into(),
+                    provider: UsageProviderKind::Claude,
+                    file_size: 10,
+                    mtime_ms: 1_795_000_000_000,
+                    next_offset: 10,
+                    scanned_since_ms: 0,
+                    guard_hash: None,
+                    fingerprint: None,
+                    codex_state: None,
+                    pi_state: None,
+                    ag_unit: None,
+                    records: vec![sample_record(1_795_000_000_000)],
+                    updated_at_ms: 1_795_000_000_000,
+                }])
+                .expect("upsert");
+        }
+
+        let locker = Connection::open(&live_path).expect("open locker");
+        locker
+            .execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE;
+                 BEGIN EXCLUSIVE;
+                 DELETE FROM cached_files WHERE key = '__nonexistent__';",
+            )
+            .expect("acquire exclusive lock");
+        let err = UsageSqlCache::open_with_recovery(&live_path);
+        assert!(err.is_err(), "busy lock should error instead of deleting");
+        locker
+            .execute_batch("ROLLBACK; PRAGMA locking_mode = NORMAL;")
+            .expect("release lock");
+        drop(locker);
+
+        let after = UsageSqlCache::open_at(&live_path).expect("reopen after lock");
+        assert_eq!(after.load_all_entries().expect("reload").len(), 1);
     }
 }

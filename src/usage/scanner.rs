@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use rune::Waker;
 
 use super::aggregate::{aggregate_records, merge_buckets, resolve_model_aliases};
-use super::cache::{CachedFileEntry, UsageSqlCache};
+use super::cache::{CachedFileEntry, UsageSqlCache, usage_cache_db_path};
 use super::format::{
     DAY_MS, enumerate_days, enumerate_hour_starts, enumerate_months, enumerate_weeks,
     local_day_string, local_today, make_window,
@@ -34,7 +34,10 @@ use super::providers::{
     pi::{PI_MARKERS, PiScanState, parse_pi_line, resolve_pi_dirs},
 };
 use super::settings::{AutoRefreshInterval, ModelPriceOverride};
-use super::transcript::{collect_transcript_files, db_wal_fingerprint, read_transcript_file};
+use super::transcript::{
+    collect_transcript_files, db_wal_fingerprint, read_transcript_file,
+    read_transcript_file_stateful,
+};
 use super::types::{
     ChartResolution, MergedUsage, ProviderSourceState, ProviderSourceStatus,
     UNASSIGNED_PROJECT_KEY, UsageProviderKind, UsageRecord, UsageWindow, ViewData, WindowPreset,
@@ -141,6 +144,17 @@ pub fn spawn_compute_worker(
     spawn_compute_worker_with(initial_query, mailbox, move || waker())
 }
 
+fn merge_completed_meta(
+    prev: Option<ScanCompletedMeta>,
+    mut next: ScanCompletedMeta,
+) -> ScanCompletedMeta {
+    if let Some(p) = prev {
+        next.scan_id = p.scan_id.max(next.scan_id);
+        next.silent = p.silent && next.silent;
+    }
+    next
+}
+
 fn spawn_compute_worker_with(
     initial_query: ViewQuery,
     mailbox: Arc<Mutex<UiMailbox>>,
@@ -197,12 +211,15 @@ fn spawn_compute_worker_with(
                         records_changed = true;
                         need_recompute = true;
                         now_ms_override = Some(scanned_at_ms);
-                        completed_meta = Some(ScanCompletedMeta {
-                            scan_id,
-                            statuses,
-                            silent,
-                            scanned_at_ms,
-                        });
+                        completed_meta = Some(merge_completed_meta(
+                            completed_meta.take(),
+                            ScanCompletedMeta {
+                                scan_id,
+                                statuses,
+                                silent,
+                                scanned_at_ms,
+                            },
+                        ));
                     }
                 };
 
@@ -238,7 +255,7 @@ fn spawn_compute_worker_with(
                     if let Ok(mut mb) = mailbox.lock() {
                         mb.snapshot = Some(snap);
                         if let Some(done) = completed_meta {
-                            mb.completed = Some(done);
+                            mb.completed = Some(merge_completed_meta(mb.completed.take(), done));
                         }
                         mb.dirty = true;
                     }
@@ -473,8 +490,41 @@ impl Drop for BackgroundScannerHandle {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ProviderDirs {
+    pub claude: Vec<PathBuf>,
+    pub codex: Vec<PathBuf>,
+    pub grok: Vec<PathBuf>,
+    pub pi: Vec<PathBuf>,
+    pub muse: Vec<PathBuf>,
+    pub antigravity: Vec<PathBuf>,
+    pub opencode: Vec<PathBuf>,
+}
+
+impl ProviderDirs {
+    pub fn from_home(home: &Path) -> Self {
+        Self {
+            claude: resolve_claude_dirs(home),
+            codex: resolve_codex_dirs(home),
+            grok: resolve_grok_dirs(home),
+            pi: resolve_pi_dirs(home),
+            muse: resolve_muse_dirs(home),
+            antigravity: resolve_antigravity_dirs(home),
+            opencode: resolve_opencode_dirs(home),
+        }
+    }
+}
+
+pub struct ScanCycleSummary {
+    pub records: Vec<UsageRecord>,
+    pub statuses: Vec<ProviderSourceStatus>,
+    pub cached_hits: usize,
+    pub work_items_executed: usize,
+    pub error_files: usize,
+}
+
 #[derive(Default)]
-struct PersistentScannerState {
+pub struct PersistentScannerState {
     sql_cache: Option<UsageSqlCache>,
     entries: HashMap<String, CachedFileEntry>,
     cache_loaded: bool,
@@ -483,6 +533,22 @@ struct PersistentScannerState {
     last_emitted_day: String,
     last_emitted_minute_bucket: i64,
     last_rates_fetch_at: Option<Instant>,
+}
+
+impl PersistentScannerState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn scan_isolated(
+        &mut self,
+        cache_path: &Path,
+        dirs: &ProviderDirs,
+        retention_days: Option<u32>,
+        now_ms: i64,
+    ) -> ScanCycleSummary {
+        run_scan_core(self, cache_path, dirs, retention_days, now_ms, None)
+    }
 }
 
 const RATES_REFRESH_COOLDOWN: Duration = Duration::from_secs(6 * 3600);
@@ -634,6 +700,15 @@ fn push_progress(
     waker();
 }
 
+struct LiveStreamCtx<'a> {
+    scan_id: u64,
+    silent: bool,
+    worker_tx: &'a mpsc::Sender<WorkerMsg>,
+    mailbox: &'a Arc<Mutex<UiMailbox>>,
+    waker: &'a Waker,
+    last_refreshed_at_ms: &'a Arc<AtomicI64>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_scan_cycle(
     state: &mut PersistentScannerState,
@@ -646,17 +721,43 @@ fn run_scan_cycle(
     last_refreshed_at_ms: &Arc<AtomicI64>,
 ) {
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let dirs = ProviderDirs::from_home(&home);
+    let cache_path = usage_cache_db_path();
+    let mut ctx = LiveStreamCtx {
+        scan_id,
+        silent,
+        worker_tx,
+        mailbox,
+        waker,
+        last_refreshed_at_ms,
+    };
+    let _ = run_scan_core(
+        state,
+        &cache_path,
+        &dirs,
+        retention_days,
+        now_ms,
+        Some(&mut ctx),
+    );
+}
+
+fn run_scan_core(
+    state: &mut PersistentScannerState,
+    cache_path: &Path,
+    dirs: &ProviderDirs,
+    retention_days: Option<u32>,
+    now_ms: i64,
+    mut live: Option<&mut LiveStreamCtx<'_>>,
+) -> ScanCycleSummary {
     let scan_since_ms = retention_days
         .map(|days| now_ms.saturating_sub((i64::from(days) + 5) * DAY_MS))
         .unwrap_or(0);
     let today_day = local_day_string(now_ms);
     let minute_bucket = now_ms.div_euclid(60_000);
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
 
-    // Open SQLite WAL cache & load existing entries once, keeping them hot in memory for fast
-    // background polling without re-deserializing the entire database every cycle.
     if !state.cache_loaded {
-        state.sql_cache = UsageSqlCache::open().ok();
+        state.sql_cache = UsageSqlCache::open_with_recovery(cache_path).ok();
         state.entries = state
             .sql_cache
             .as_ref()
@@ -669,10 +770,14 @@ fn run_scan_cycle(
             state.last_pruned_day = today_day.clone();
         }
 
-        if !state.entries.is_empty() {
+        if let Some(ref ctx) = live
+            && !state.entries.is_empty()
+        {
             let cached_records = assemble_all_records(&state.entries, scan_since_ms);
             if !cached_records.is_empty() {
-                let _ = worker_tx.send(WorkerMsg::RecordsSnapshot(Arc::new(cached_records)));
+                let _ = ctx
+                    .worker_tx
+                    .send(WorkerMsg::RecordsSnapshot(Arc::new(cached_records)));
             }
         }
     } else if retention_days.is_some()
@@ -683,28 +788,19 @@ fn run_scan_cycle(
         state.last_pruned_day = today_day.clone();
     }
 
-    // Discover targets across all 7 passive providers
-    let claude_dirs = resolve_claude_dirs(&home);
-    let codex_dirs = resolve_codex_dirs(&home);
-    let grok_dirs = resolve_grok_dirs(&home);
-    let pi_dirs = resolve_pi_dirs(&home);
-    let muse_dirs = resolve_muse_dirs(&home);
-    let ag_dirs = resolve_antigravity_dirs(&home);
-    let oc_dirs = resolve_opencode_dirs(&home);
-
     let (claude_disc, codex_disc, grok_disc, pi_disc, muse_disc, ag_disc, oc_targets) =
         std::thread::scope(|s| {
-            let h_claude = s.spawn(|| discover_transcript_dirs(&claude_dirs, None, scan_since_ms));
-            let h_codex = s.spawn(|| discover_transcript_dirs(&codex_dirs, None, scan_since_ms));
+            let h_claude = s.spawn(|| discover_transcript_dirs(&dirs.claude, None, scan_since_ms));
+            let h_codex = s.spawn(|| discover_transcript_dirs(&dirs.codex, None, scan_since_ms));
             let h_grok = s.spawn(|| {
-                discover_transcript_dirs(&grok_dirs, Some("updates.jsonl"), scan_since_ms)
+                discover_transcript_dirs(&dirs.grok, Some("updates.jsonl"), scan_since_ms)
             });
-            let h_pi = s.spawn(|| discover_transcript_dirs(&pi_dirs, None, scan_since_ms));
+            let h_pi = s.spawn(|| discover_transcript_dirs(&dirs.pi, None, scan_since_ms));
             let h_muse = s.spawn(|| {
-                discover_transcript_dirs(&muse_dirs, Some("session.jsonl"), scan_since_ms)
+                discover_transcript_dirs(&dirs.muse, Some("session.jsonl"), scan_since_ms)
             });
-            let h_ag = s.spawn(|| discover_antigravity_dbs(&ag_dirs));
-            let h_oc = s.spawn(|| discover_opencode_targets(&oc_dirs));
+            let h_ag = s.spawn(|| discover_antigravity_dbs(&dirs.antigravity));
+            let h_oc = s.spawn(|| discover_opencode_targets(&dirs.opencode));
             (
                 h_claude.join().unwrap_or_default(),
                 h_codex.join().unwrap_or_default(),
@@ -878,36 +974,50 @@ fn run_scan_cycle(
     let clock_rolled =
         state.last_emitted_day != today_day || state.last_emitted_minute_bucket != minute_bucket;
 
-    // Zero-waste fast path for idle silent background ticks when nothing changed on disk.
-    if silent && state.has_completed_once && work_items.is_empty() {
+    if let Some(ref ctx) = live
+        && ctx.silent
+        && state.has_completed_once
+        && work_items.is_empty()
+    {
         let done_ms = chrono::Utc::now().timestamp_millis();
-        last_refreshed_at_ms.store(done_ms, Ordering::Release);
+        ctx.last_refreshed_at_ms.store(done_ms, Ordering::Release);
         if clock_rolled {
             state.last_emitted_day = today_day;
             state.last_emitted_minute_bucket = minute_bucket;
-            let _ = worker_tx.send(WorkerMsg::RefreshClock { now_ms: done_ms });
+            let _ = ctx
+                .worker_tx
+                .send(WorkerMsg::RefreshClock { now_ms: done_ms });
         }
-        return;
+        return ScanCycleSummary {
+            records: Vec::new(),
+            statuses: Vec::new(),
+            cached_hits,
+            work_items_executed: 0,
+            error_files: 0,
+        };
     }
 
     let total_files = cached_hits + work_items.len();
+    let work_items_executed = work_items.len();
+    let mut error_files = 0usize;
 
-    // Sort uncached/changed files newest-first so recent sessions appear immediately
     work_items.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
 
-    if !silent && !work_items.is_empty() {
+    if let Some(ref ctx) = live
+        && !ctx.silent
+        && !work_items.is_empty()
+    {
         let initial_provider = work_items[0].kind.provider();
         push_progress(
-            mailbox,
-            waker,
-            scan_id,
+            ctx.mailbox,
+            ctx.waker,
+            ctx.scan_id,
             cached_hits,
             total_files,
             initial_provider,
         );
     }
 
-    // Parallel worker pool + coordinator streaming loop (reserve CPU headroom for UI/WindowServer)
     if !work_items.is_empty() {
         let next_idx = AtomicUsize::new(0);
         let worker_count = std::thread::available_parallelism()
@@ -949,6 +1059,7 @@ fn run_scan_cycle(
                 let track = tracks.entry(provider).or_default();
                 if outcome.had_error {
                     track.had_error = true;
+                    error_files += 1;
                 } else {
                     if let Some(ref st) = outcome.codex_state {
                         track.malformed_records += st.malformed_records;
@@ -966,38 +1077,42 @@ fn run_scan_cycle(
                     dirty_batch.clear();
                 }
 
-                if !silent && last_progress_at.elapsed() >= Duration::from_millis(100) {
-                    push_progress(
-                        mailbox,
-                        waker,
-                        scan_id,
-                        cached_hits + completed,
-                        total_files,
-                        provider,
-                    );
-                    last_progress_at = Instant::now();
-                }
-
-                let snapshot_interval = if emitted_initial_snapshot {
-                    Duration::from_millis(400)
-                } else {
-                    Duration::from_millis(150)
-                };
-                if !silent
-                    && dirty_since_snapshot
-                    && last_snapshot_at.elapsed() >= snapshot_interval
-                {
-                    if !dirty_batch.is_empty()
-                        && let Some(ref mut cache) = state.sql_cache
-                    {
-                        let _ = cache.upsert_batch(&dirty_batch);
-                        dirty_batch.clear();
+                if let Some(ref ctx) = live {
+                    if !ctx.silent && last_progress_at.elapsed() >= Duration::from_millis(100) {
+                        push_progress(
+                            ctx.mailbox,
+                            ctx.waker,
+                            ctx.scan_id,
+                            cached_hits + completed,
+                            total_files,
+                            provider,
+                        );
+                        last_progress_at = Instant::now();
                     }
-                    let snapshot = assemble_all_records(&state.entries, scan_since_ms);
-                    let _ = worker_tx.send(WorkerMsg::RecordsSnapshot(Arc::new(snapshot)));
-                    last_snapshot_at = Instant::now();
-                    emitted_initial_snapshot = true;
-                    dirty_since_snapshot = false;
+
+                    let snapshot_interval = if emitted_initial_snapshot {
+                        Duration::from_millis(400)
+                    } else {
+                        Duration::from_millis(150)
+                    };
+                    if !ctx.silent
+                        && dirty_since_snapshot
+                        && last_snapshot_at.elapsed() >= snapshot_interval
+                    {
+                        if !dirty_batch.is_empty()
+                            && let Some(ref mut cache) = state.sql_cache
+                        {
+                            let _ = cache.upsert_batch(&dirty_batch);
+                            dirty_batch.clear();
+                        }
+                        let snapshot = assemble_all_records(&state.entries, scan_since_ms);
+                        let _ = ctx
+                            .worker_tx
+                            .send(WorkerMsg::RecordsSnapshot(Arc::new(snapshot)));
+                        last_snapshot_at = Instant::now();
+                        emitted_initial_snapshot = true;
+                        dirty_since_snapshot = false;
+                    }
                 }
             }
 
@@ -1011,20 +1126,41 @@ fn run_scan_cycle(
 
     let statuses = build_statuses(&tracks);
     let all_records = assemble_all_records(&state.entries, scan_since_ms);
-    let done_ms = chrono::Utc::now().timestamp_millis();
+    let done_ms = if live.is_some() {
+        chrono::Utc::now().timestamp_millis()
+    } else {
+        now_ms
+    };
 
     state.has_completed_once = true;
     state.last_emitted_day = local_day_string(done_ms);
     state.last_emitted_minute_bucket = done_ms.div_euclid(60_000);
-    last_refreshed_at_ms.store(done_ms, Ordering::Release);
 
-    let _ = worker_tx.send(WorkerMsg::ScanCompleted {
-        scan_id,
-        records: Arc::new(all_records),
+    if let Some(ctx) = live.take() {
+        ctx.last_refreshed_at_ms.store(done_ms, Ordering::Release);
+        let _ = ctx.worker_tx.send(WorkerMsg::ScanCompleted {
+            scan_id: ctx.scan_id,
+            records: Arc::new(all_records),
+            statuses,
+            scanned_at_ms: done_ms,
+            silent: ctx.silent,
+        });
+        return ScanCycleSummary {
+            records: Vec::new(),
+            statuses: Vec::new(),
+            cached_hits,
+            work_items_executed,
+            error_files,
+        };
+    }
+
+    ScanCycleSummary {
+        records: all_records,
         statuses,
-        scanned_at_ms: done_ms,
-        silent,
-    });
+        cached_hits,
+        work_items_executed,
+        error_files,
+    }
 }
 
 #[derive(Default)]
@@ -1088,9 +1224,7 @@ fn plan_transcript_provider(
         let existing = entries.get(&key).filter(|c| c.provider == provider);
         let can_reuse_checkpoint = existing.is_some_and(|c| c.scanned_since_ms <= scan_since_ms);
         let unchanged = can_reuse_checkpoint
-            && existing.is_some_and(|c| {
-                c.file_size == size && c.mtime_ms == mtime && c.next_offset == size
-            });
+            && existing.is_some_and(|c| c.file_size == size && c.mtime_ms == mtime);
 
         if unchanged {
             if matches!(kind, TaskKind::Codex)
@@ -1221,8 +1355,8 @@ where
         Ok(res) => WorkerOutcome {
             kind: item.kind,
             key: item.key.clone(),
-            file_size: item.file_size,
-            mtime_ms: item.mtime_ms,
+            file_size: res.file_size,
+            mtime_ms: res.mtime_ms,
             next_offset: res.next_offset,
             guard_hash: res.guard_hash,
             fingerprint: None,
@@ -1237,62 +1371,60 @@ where
     }
 }
 
-fn execute_codex_item(item: &WorkItem) -> WorkerOutcome {
-    let mut state = item.codex_state.clone().unwrap_or_default();
-    let mut fresh_state = CodexScanState::default();
-    let can_resume = item.resume_offset > 0 && item.resume_guard.is_some();
-
-    let attempt = if can_resume {
-        read_transcript_file(
-            &item.path,
-            CODEX_MARKERS,
-            item.resume_offset,
-            item.resume_guard,
-            |line| parse_codex_line(line, &mut state),
-        )
+fn execute_stateful_transcript<S, F>(
+    item: &WorkItem,
+    markers: &[&str],
+    prior_state: Option<&S>,
+    mut parse_line: F,
+) -> Result<(crate::usage::transcript::TranscriptReadResult, S, bool), std::io::Error>
+where
+    S: Clone + Default,
+    F: FnMut(&str, &mut S) -> Vec<UsageRecord>,
+{
+    let can_resume = item.resume_offset > 0 && item.resume_guard.is_some() && prior_state.is_some();
+    let mut state = if can_resume {
+        prior_state.cloned().unwrap_or_default()
     } else {
-        read_transcript_file(&item.path, CODEX_MARKERS, 0, None, |line| {
-            parse_codex_line(line, &mut fresh_state)
-        })
+        S::default()
     };
+    let (resume_offset, resume_guard) = if can_resume {
+        (item.resume_offset, item.resume_guard)
+    } else {
+        (0, None)
+    };
+    let res = read_transcript_file_stateful(
+        &item.path,
+        markers,
+        resume_offset,
+        resume_guard,
+        &mut state,
+        |st| *st = S::default(),
+        |line, st| parse_line(line, st),
+    )?;
+    let reset = !can_resume || res.reset_occurred;
+    Ok((res, state, reset))
+}
 
-    match attempt {
-        Ok(res) if res.reset_occurred && can_resume => {
-            let mut rerun_state = CodexScanState::default();
-            match read_transcript_file(&item.path, CODEX_MARKERS, 0, None, |line| {
-                parse_codex_line(line, &mut rerun_state)
-            }) {
-                Ok(full) => WorkerOutcome {
-                    kind: item.kind,
-                    key: item.key.clone(),
-                    file_size: item.file_size,
-                    mtime_ms: item.mtime_ms,
-                    next_offset: full.next_offset,
-                    guard_hash: full.guard_hash,
-                    fingerprint: None,
-                    codex_state: Some(rerun_state),
-                    pi_state: None,
-                    ag_unit: None,
-                    delta_records: full.records,
-                    reset_occurred: true,
-                    had_error: false,
-                },
-                Err(_) => error_outcome(item),
-            }
-        }
-        Ok(res) => WorkerOutcome {
+fn execute_codex_item(item: &WorkItem) -> WorkerOutcome {
+    match execute_stateful_transcript(
+        item,
+        CODEX_MARKERS,
+        item.codex_state.as_ref(),
+        parse_codex_line,
+    ) {
+        Ok((res, state, reset_occurred)) => WorkerOutcome {
             kind: item.kind,
             key: item.key.clone(),
-            file_size: item.file_size,
-            mtime_ms: item.mtime_ms,
+            file_size: res.file_size,
+            mtime_ms: res.mtime_ms,
             next_offset: res.next_offset,
             guard_hash: res.guard_hash,
             fingerprint: None,
-            codex_state: Some(if can_resume { state } else { fresh_state }),
+            codex_state: Some(state),
             pi_state: None,
             ag_unit: None,
             delta_records: res.records,
-            reset_occurred: !can_resume || res.reset_occurred,
+            reset_occurred,
             had_error: false,
         },
         Err(_) => error_outcome(item),
@@ -1300,61 +1432,20 @@ fn execute_codex_item(item: &WorkItem) -> WorkerOutcome {
 }
 
 fn execute_pi_item(item: &WorkItem) -> WorkerOutcome {
-    let mut state = item.pi_state.clone().unwrap_or_default();
-    let mut fresh_state = PiScanState::default();
-    let can_resume = item.resume_offset > 0 && item.resume_guard.is_some();
-
-    let attempt = if can_resume {
-        read_transcript_file(
-            &item.path,
-            PI_MARKERS,
-            item.resume_offset,
-            item.resume_guard,
-            |line| parse_pi_line(line, &mut state),
-        )
-    } else {
-        read_transcript_file(&item.path, PI_MARKERS, 0, None, |line| {
-            parse_pi_line(line, &mut fresh_state)
-        })
-    };
-
-    match attempt {
-        Ok(res) if res.reset_occurred && can_resume => {
-            let mut rerun_state = PiScanState::default();
-            match read_transcript_file(&item.path, PI_MARKERS, 0, None, |line| {
-                parse_pi_line(line, &mut rerun_state)
-            }) {
-                Ok(full) => WorkerOutcome {
-                    kind: item.kind,
-                    key: item.key.clone(),
-                    file_size: item.file_size,
-                    mtime_ms: item.mtime_ms,
-                    next_offset: full.next_offset,
-                    guard_hash: full.guard_hash,
-                    fingerprint: None,
-                    codex_state: None,
-                    pi_state: Some(rerun_state),
-                    ag_unit: None,
-                    delta_records: full.records,
-                    reset_occurred: true,
-                    had_error: false,
-                },
-                Err(_) => error_outcome(item),
-            }
-        }
-        Ok(res) => WorkerOutcome {
+    match execute_stateful_transcript(item, PI_MARKERS, item.pi_state.as_ref(), parse_pi_line) {
+        Ok((res, state, reset_occurred)) => WorkerOutcome {
             kind: item.kind,
             key: item.key.clone(),
-            file_size: item.file_size,
-            mtime_ms: item.mtime_ms,
+            file_size: res.file_size,
+            mtime_ms: res.mtime_ms,
             next_offset: res.next_offset,
             guard_hash: res.guard_hash,
             fingerprint: None,
             codex_state: None,
-            pi_state: Some(if can_resume { state } else { fresh_state }),
+            pi_state: Some(state),
             ag_unit: None,
             delta_records: res.records,
-            reset_occurred: !can_resume || res.reset_occurred,
+            reset_occurred,
             had_error: false,
         },
         Err(_) => error_outcome(item),
@@ -2125,5 +2216,174 @@ mod tests {
         );
         assert_eq!(snap.view.merged.sessions, 2);
         assert_eq!(snap.view.merged.total_tokens, 3_200);
+    }
+
+    #[test]
+    fn compute_worker_preserves_non_silent_scan_id_when_coalesced_with_silent_completion() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let initial_query = ViewQuery {
+            query_gen: 1,
+            window_preset: WindowPreset::Days7,
+            custom_since_day: None,
+            custom_until_day: None,
+            hidden_providers: BTreeSet::new(),
+            selected_projects: BTreeSet::new(),
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+        };
+        let mailbox = Arc::new(Mutex::new(UiMailbox::default()));
+        let worker = spawn_compute_worker_with(initial_query, mailbox.clone(), || {});
+        let tx = worker.sender();
+
+        let _ = tx.send(WorkerMsg::ScanCompleted {
+            scan_id: 9,
+            records: Arc::new(Vec::new()),
+            statuses: Vec::new(),
+            scanned_at_ms: now_ms,
+            silent: false,
+        });
+        let _ = tx.send(WorkerMsg::ScanCompleted {
+            scan_id: 0,
+            records: Arc::new(Vec::new()),
+            statuses: Vec::new(),
+            scanned_at_ms: now_ms + 50,
+            silent: true,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let done = loop {
+            if let Ok(mut mb) = mailbox.lock()
+                && let Some(c) = mb.completed.take()
+                && c.scanned_at_ms >= now_ms + 50
+            {
+                break c;
+            }
+            assert!(Instant::now() < deadline, "worker timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        assert_eq!(done.scan_id, 9);
+        assert!(!done.silent);
+    }
+
+    #[test]
+    fn isolated_scan_handles_cold_warm_missing_codex_state_and_widened_retention() {
+        let root =
+            std::env::temp_dir().join(format!("ai_usage_scanner_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let claude_dir = root.join("claude").join("proj-a");
+        let codex_dir = root.join("codex");
+        let oc_dir = root.join("opencode");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&oc_dir).unwrap();
+
+        let now_ms = 1_795_200_000_000i64;
+        let old_ms = now_ms - 40 * DAY_MS;
+        let recent_ms = now_ms - DAY_MS;
+
+        // Claude file with permanent trailing partial non-JSON fragment
+        let claude_path = claude_dir.join("sess.jsonl");
+        fs::write(
+            &claude_path,
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp\":{recent_ms},\"sessionId\":\"c1\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":500,\"output_tokens\":100}}}}}}\n{{\"partial"
+            ),
+        )
+        .unwrap();
+
+        // Codex file
+        let codex_path = codex_dir.join("rollout.jsonl");
+        fs::write(
+            &codex_path,
+            format!(
+                concat!(
+                    "{{\"type\":\"session_meta\",\"timestamp\":{ts},\"payload\":{{\"id\":\"cx1\",\"cwd\":\"/tmp/repo\"}}}}\n",
+                    "{{\"type\":\"turn_context\",\"timestamp\":{ts},\"payload\":{{\"model\":\"gpt-5.3-codex\"}}}}\n",
+                    "{{\"type\":\"token_usage_record\",\"timestamp\":{ts},\"payload\":{{\"response_id\":\"r1\",\"usage\":{{\"input_tokens\":400,\"cached_input_tokens\":100,\"output_tokens\":50,\"total_tokens\":450}}}}}}\n"
+                ),
+                ts = recent_ms
+            ),
+        )
+        .unwrap();
+
+        // OpenCode SQLite DB with one old (40d ago) and one recent (1d ago) message
+        let oc_db = oc_dir.join("opencode.db");
+        {
+            let conn = rusqlite::Connection::open(&oc_db).unwrap();
+            conn.execute(
+                "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT)",
+                [],
+            )
+            .unwrap();
+            let old_json = format!(
+                "{{\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{old_ms}}},\"tokens\":{{\"input\":1000,\"output\":200}}}}"
+            );
+            let new_json = format!(
+                "{{\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{recent_ms}}},\"tokens\":{{\"input\":300,\"output\":50}}}}"
+            );
+            conn.execute(
+                "INSERT INTO message VALUES ('old-1', 'oc-s1', ?1, ?2)",
+                rusqlite::params![old_ms, old_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message VALUES ('new-1', 'oc-s1', ?1, ?2)",
+                rusqlite::params![recent_ms, new_json],
+            )
+            .unwrap();
+        }
+
+        let cache_path = root.join("usage-cache.db");
+        let dirs = ProviderDirs {
+            claude: vec![root.join("claude")],
+            codex: vec![codex_dir],
+            opencode: vec![oc_dir],
+            ..Default::default()
+        };
+
+        // 1. Cold scan with 10-day retention -> skips 40d-old OpenCode record.
+        let mut st = PersistentScannerState::new();
+        let cold = st.scan_isolated(&cache_path, &dirs, Some(10), now_ms);
+        assert_eq!(cold.error_files, 0);
+        assert_eq!(cold.records.len(), 3); // claude + codex + recent opencode
+
+        // 2. Warm scan with same retention -> 0 work items even though claude has partial trailing line!
+        let warm = st.scan_isolated(&cache_path, &dirs, Some(10), now_ms);
+        assert_eq!(warm.work_items_executed, 0);
+        assert_eq!(warm.cached_hits, 3);
+
+        // 3. Reopen from fresh PersistentScannerState (simulating app restart) and widen retention to None:
+        // persisted scanned_since_ms must force OpenCode DB rescan and recover the 40d-old record!
+        let mut reopened = PersistentScannerState::new();
+        let widened = reopened.scan_isolated(&cache_path, &dirs, None, now_ms);
+        assert_eq!(widened.records.len(), 4);
+
+        // 4. Corrupt/drop codex_state in cache while keeping resume_offset > 0, append a new turn:
+        // scanner must fall back to full reread from offset 0 instead of dropping the appended turn.
+        let codex_key = canonical_key(&codex_path);
+        reopened.entries.get_mut(&codex_key).unwrap().codex_state = None;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&codex_path)
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            f,
+            "{{\"type\":\"token_usage_record\",\"timestamp\":{ts},\"payload\":{{\"response_id\":\"r2\",\"usage\":{{\"input_tokens\":200,\"cached_input_tokens\":0,\"output_tokens\":25,\"total_tokens\":225}}}}}}",
+            ts = recent_ms + 1000
+        )
+        .unwrap();
+        drop(f);
+
+        let after_append = reopened.scan_isolated(&cache_path, &dirs, None, now_ms);
+        let codex_recs: Vec<_> = after_append
+            .records
+            .iter()
+            .filter(|r| r.provider == UsageProviderKind::Codex)
+            .collect();
+        assert_eq!(codex_recs.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

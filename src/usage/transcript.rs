@@ -116,11 +116,10 @@ pub fn collect_transcript_files(
     Ok((out, had_error))
 }
 
-pub fn compute_guard_hash(path: &Path, offset: u64) -> Option<u64> {
-    if offset == 0 || is_zst_path(path) {
+fn compute_guard_hash_from_file(file: &mut File, offset: u64) -> Option<u64> {
+    if offset == 0 {
         return None;
     }
-    let mut file = File::open(path).ok()?;
     let start = offset.saturating_sub(GUARD_BYTES as u64);
     let len = (offset - start) as usize;
     file.seek(SeekFrom::Start(start)).ok()?;
@@ -132,13 +131,13 @@ pub fn compute_guard_hash(path: &Path, offset: u64) -> Option<u64> {
 #[derive(Debug, Clone)]
 pub struct TranscriptReadResult {
     pub records: Vec<UsageRecord>,
+    pub file_size: u64,
+    pub mtime_ms: i64,
     pub next_offset: u64,
     pub guard_hash: Option<u64>,
     pub reset_occurred: bool,
 }
 
-/// Streams a `.jsonl` or `.jsonl.zst` file line by line, skipping lines that lack any of `markers`.
-/// Supports resuming plain `.jsonl` files from `resume_offset` when `resume_guard` still matches.
 pub fn read_transcript_file<F>(
     path: &Path,
     markers: &[&str],
@@ -149,26 +148,51 @@ pub fn read_transcript_file<F>(
 where
     F: FnMut(&str) -> Vec<UsageRecord>,
 {
+    let mut unit = ();
+    read_transcript_file_stateful(
+        path,
+        markers,
+        resume_offset,
+        resume_guard,
+        &mut unit,
+        |_| {},
+        |line, _| parse_line(line),
+    )
+}
+
+pub fn read_transcript_file_stateful<S, R, F>(
+    path: &Path,
+    markers: &[&str],
+    resume_offset: u64,
+    resume_guard: Option<u64>,
+    state: &mut S,
+    mut on_reset: R,
+    mut parse_line: F,
+) -> io::Result<TranscriptReadResult>
+where
+    R: FnMut(&mut S),
+    F: FnMut(&str, &mut S) -> Vec<UsageRecord>,
+{
     let zst = is_zst_path(path);
     let mut file = File::open(path)?;
-    let file_len = file.metadata()?.len();
+    let meta = file.metadata()?;
+    let file_len = meta.len();
+    let mtime_ms = file_mtime_ms(&meta);
 
     let mut can_resume = false;
     if !zst
         && resume_offset > 0
         && resume_offset <= file_len
         && let Some(expected_hash) = resume_guard
+        && compute_guard_hash_from_file(&mut file, resume_offset) == Some(expected_hash)
     {
-        let start = resume_offset.saturating_sub(GUARD_BYTES as u64);
-        let len = (resume_offset - start) as usize;
-        file.seek(SeekFrom::Start(start))?;
-        let mut buf = vec![0u8; len];
-        if file.read_exact(&mut buf).is_ok() && fnv1a_64(&buf) == expected_hash {
-            can_resume = true;
-        }
+        can_resume = true;
     }
 
-    let reset_occurred = resume_offset > 0 && !can_resume;
+    let reset_occurred = zst || (resume_offset > 0 && !can_resume);
+    if reset_occurred {
+        on_reset(state);
+    }
     let start_offset = if can_resume { resume_offset } else { 0 };
     file.seek(SeekFrom::Start(start_offset))?;
 
@@ -188,13 +212,15 @@ where
             if let Ok(line) = std::str::from_utf8(&line_buf) {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() && has_any_marker(trimmed, markers) {
-                    records.extend(parse_line(trimmed));
+                    records.extend(parse_line(trimmed, state));
                 }
             }
         }
         next_offset = file_len;
         return Ok(TranscriptReadResult {
             records,
+            file_size: file_len,
+            mtime_ms,
             next_offset,
             guard_hash: None,
             reset_occurred: true,
@@ -209,8 +235,11 @@ where
             break;
         }
         let ended_with_nl = line_buf.ends_with(b"\n");
-        let parsed = std::str::from_utf8(&line_buf).ok().map(|s| s.trim());
+        let parsed = std::str::from_utf8(&line_buf).ok().map(str::trim);
         let Some(trimmed) = parsed else {
+            if !ended_with_nl {
+                break;
+            }
             next_offset += n as u64;
             continue;
         };
@@ -218,20 +247,21 @@ where
             next_offset += n as u64;
             continue;
         }
-        // If the final line is missing a newline and isn't valid JSON yet (active writer), leave
-        // next_offset before it so the next scan reads the completed line cleanly.
         if !ended_with_nl && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_err() {
             break;
         }
         if has_any_marker(trimmed, markers) {
-            records.extend(parse_line(trimmed));
+            records.extend(parse_line(trimmed, state));
         }
         next_offset += n as u64;
     }
 
-    let guard_hash = compute_guard_hash(path, next_offset);
+    let mut file = reader.into_inner();
+    let guard_hash = compute_guard_hash_from_file(&mut file, next_offset);
     Ok(TranscriptReadResult {
         records,
+        file_size: file_len,
+        mtime_ms,
         next_offset,
         guard_hash,
         reset_occurred,
@@ -243,4 +273,151 @@ fn has_any_marker(line: &str, markers: &[&str]) -> bool {
         return true;
     }
     markers.iter().any(|m| line.contains(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage::types::{UsageProviderKind, UsageSpeed, UsageTokenTotals};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ai_usage_transcript_test_{tag}_{}_{}",
+                std::process::id(),
+                n
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create tempdir");
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn parse_simple_marker_line(line: &str) -> Vec<UsageRecord> {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Vec::new();
+        };
+        let Some(tok) = v.get("tok").and_then(serde_json::Value::as_u64) else {
+            return Vec::new();
+        };
+        vec![UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: 1_795_000_000_000,
+            model: "claude-opus-5-5".into(),
+            rate_model: None,
+            session_id: "s1".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: tok,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        }]
+    }
+
+    #[test]
+    fn incremental_resume_handles_append_reset_and_partial_utf8_or_json() {
+        let dir = TestTempDir::new("resume");
+        let path = dir.path().join("session.jsonl");
+
+        // Write one complete line + trailing incomplete UTF-8 multibyte sequence without newline.
+        let mut initial = b"{\"tok\":100}\n{\"tok\":200,\"note\":\"".to_vec();
+        initial.extend_from_slice(&[0xF0, 0x9F]); // first half of a 4-byte emoji
+        fs::write(&path, &initial).unwrap();
+
+        let first = read_transcript_file(&path, &["\"tok\""], 0, None, parse_simple_marker_line)
+            .expect("first read");
+        assert_eq!(first.records.len(), 1);
+        assert_eq!(first.records[0].totals.uncached_input_tokens, 100);
+        assert_eq!(first.next_offset, b"{\"tok\":100}\n".len() as u64);
+        assert!(first.guard_hash.is_some());
+
+        // Complete the UTF-8 character and finish the JSON line.
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&[0x98, 0x80]).unwrap();
+        f.write_all(b"\"}\n").unwrap();
+        drop(f);
+
+        let mut resets = 0usize;
+        let second = read_transcript_file_stateful(
+            &path,
+            &["\"tok\""],
+            first.next_offset,
+            first.guard_hash,
+            &mut resets,
+            |r| *r += 1,
+            |line, _| parse_simple_marker_line(line),
+        )
+        .expect("second read");
+        assert_eq!(resets, 0);
+        assert!(!second.reset_occurred);
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].totals.uncached_input_tokens, 200);
+
+        // Overwrite file from start -> guard mismatches -> on_reset fires once in single pass.
+        fs::write(&path, "{\"tok\":300}\n{\"tok\":400}\n").unwrap();
+        let mut counts = (resets, 0usize);
+        let third = read_transcript_file_stateful(
+            &path,
+            &["\"tok\""],
+            second.next_offset,
+            second.guard_hash,
+            &mut counts,
+            |c| c.0 += 1,
+            |line, c| {
+                c.1 += 1;
+                parse_simple_marker_line(line)
+            },
+        )
+        .expect("third read after rewrite");
+        assert_eq!(counts.0, 1);
+        assert!(third.reset_occurred);
+        assert_eq!(counts.1, 2);
+        assert_eq!(third.records.len(), 2);
+        assert_eq!(third.records[1].totals.uncached_input_tokens, 400);
+    }
+
+    #[test]
+    fn reads_zst_transcript_and_collects_matching_files() {
+        let dir = TestTempDir::new("zst");
+        let zst_path = dir.path().join("archived.jsonl.zst");
+        let payload = "{\"tok\":500}\n{\"ignored\":1}\n{\"tok\":700}\n";
+        let compressed = zstd::stream::encode_all(payload.as_bytes(), 3).expect("zstd encode");
+        fs::write(&zst_path, &compressed).unwrap();
+        fs::write(dir.path().join("other.txt"), "skip").unwrap();
+
+        let (files, had_err) = collect_transcript_files(dir.path(), None, 0).expect("collect");
+        assert!(!had_err);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, zst_path);
+
+        let res = read_transcript_file(&zst_path, &["\"tok\""], 0, None, parse_simple_marker_line)
+            .expect("read zst");
+        assert!(res.reset_occurred);
+        assert_eq!(res.guard_hash, None);
+        assert_eq!(res.records.len(), 2);
+        assert_eq!(res.records[0].totals.uncached_input_tokens, 500);
+        assert_eq!(res.records[1].totals.uncached_input_tokens, 700);
+    }
 }
