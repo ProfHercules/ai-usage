@@ -870,7 +870,7 @@ fn run_scan_core(
             track.had_error = true;
         }
         for (path, size, mtime) in ag_disc.dbs {
-            let key = canonical_key(&path);
+            let key = path.to_string_lossy().into_owned();
             track.files_scanned += 1;
             let fp = db_wal_fingerprint(&path);
             let unchanged = state.entries.get(&key).is_some_and(|c| {
@@ -909,7 +909,7 @@ fn run_scan_core(
         let mut seen = HashSet::new();
 
         for (path, size, mtime) in oc_targets.dbs {
-            let key = canonical_key(&path);
+            let key = path.to_string_lossy().into_owned();
             if !seen.insert(key.clone()) {
                 continue;
             }
@@ -940,7 +940,7 @@ fn run_scan_core(
         }
 
         for (path, size, mtime) in oc_targets.json_files {
-            let key = canonical_key(&path);
+            let key = path.to_string_lossy().into_owned();
             if !seen.insert(key.clone()) {
                 continue;
             }
@@ -1024,7 +1024,7 @@ fn run_scan_core(
             .map(|n| n.get())
             .unwrap_or(4)
             .saturating_sub(1)
-            .clamp(2, 6)
+            .clamp(2, 8)
             .min(work_items.len());
         let (res_tx, res_rx) = mpsc::channel::<WorkerOutcome>();
 
@@ -1047,7 +1047,7 @@ fn run_scan_core(
             drop(res_tx);
 
             let mut completed = 0usize;
-            let mut dirty_batch: Vec<CachedFileEntry> = Vec::new();
+            let mut dirty_keys: Vec<String> = Vec::new();
             let mut last_progress_at = Instant::now();
             let mut last_snapshot_at = Instant::now();
             let mut emitted_initial_snapshot = false;
@@ -1064,17 +1064,17 @@ fn run_scan_core(
                     if let Some(ref st) = outcome.codex_state {
                         track.malformed_records += st.malformed_records;
                     }
-                    let updated_entry =
+                    let updated_key =
                         apply_outcome(&mut state.entries, outcome, scan_since_ms, now_ms);
-                    dirty_batch.push(updated_entry);
+                    dirty_keys.push(updated_key);
                     dirty_since_snapshot = true;
                 }
 
-                if dirty_batch.len() >= 64
+                if dirty_keys.len() >= 256
                     && let Some(ref mut cache) = state.sql_cache
                 {
-                    let _ = cache.upsert_batch(&dirty_batch);
-                    dirty_batch.clear();
+                    let _ = cache.upsert_keys(&dirty_keys, &state.entries);
+                    dirty_keys.clear();
                 }
 
                 if let Some(ref ctx) = live {
@@ -1099,11 +1099,11 @@ fn run_scan_core(
                         && dirty_since_snapshot
                         && last_snapshot_at.elapsed() >= snapshot_interval
                     {
-                        if !dirty_batch.is_empty()
+                        if !dirty_keys.is_empty()
                             && let Some(ref mut cache) = state.sql_cache
                         {
-                            let _ = cache.upsert_batch(&dirty_batch);
-                            dirty_batch.clear();
+                            let _ = cache.upsert_keys(&dirty_keys, &state.entries);
+                            dirty_keys.clear();
                         }
                         let snapshot = assemble_all_records(&state.entries, scan_since_ms);
                         let _ = ctx
@@ -1116,10 +1116,10 @@ fn run_scan_core(
                 }
             }
 
-            if !dirty_batch.is_empty()
+            if !dirty_keys.is_empty()
                 && let Some(ref mut cache) = state.sql_cache
             {
-                let _ = cache.upsert_batch(&dirty_batch);
+                let _ = cache.upsert_keys(&dirty_keys, &state.entries);
             }
         });
     }
@@ -1165,7 +1165,7 @@ fn run_scan_core(
 
 #[derive(Default)]
 struct DiscoveredTranscripts {
-    files: Vec<(PathBuf, u64, i64)>,
+    files: Vec<(PathBuf, String, u64, i64)>,
     any_dir_found: bool,
     had_error: bool,
 }
@@ -1178,16 +1178,17 @@ fn discover_transcript_dirs(
     let mut out = DiscoveredTranscripts::default();
     let mut visited = HashSet::new();
     for dir in dirs {
-        match collect_transcript_files(dir, exact_file_name, since_ms) {
+        let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        match collect_transcript_files(&canon_dir, exact_file_name, since_ms) {
             Ok((files, had_err)) => {
                 out.any_dir_found = true;
                 if had_err {
                     out.had_error = true;
                 }
                 for (path, size, mtime) in files {
-                    let key = canonical_key(&path);
-                    if visited.insert(key) {
-                        out.files.push((path, size, mtime));
+                    let key = path.to_string_lossy().into_owned();
+                    if visited.insert(key.clone()) {
+                        out.files.push((path, key, size, mtime));
                     }
                 }
             }
@@ -1217,8 +1218,7 @@ fn plan_transcript_provider(
         track.had_error = true;
     }
 
-    for (path, size, mtime) in discovered.files {
-        let key = canonical_key(&path);
+    for (path, key, size, mtime) in discovered.files {
         track.files_scanned += 1;
 
         let existing = entries.get(&key).filter(|c| c.provider == provider);
@@ -1475,20 +1475,29 @@ fn apply_outcome(
     outcome: WorkerOutcome,
     scanned_since_ms: i64,
     updated_at_ms: i64,
-) -> CachedFileEntry {
+) -> String {
     let provider = outcome.kind.provider();
-    let records = if outcome.reset_occurred {
-        outcome.delta_records
-    } else if let Some(existing) = entries.get(&outcome.key) {
-        let mut combined = existing.records.clone();
-        combined.extend(outcome.delta_records);
-        combined
-    } else {
-        outcome.delta_records
-    };
+    let key = outcome.key;
+    if !outcome.reset_occurred
+        && let Some(existing) = entries.get_mut(&key)
+    {
+        existing.provider = provider;
+        existing.file_size = outcome.file_size;
+        existing.mtime_ms = outcome.mtime_ms;
+        existing.next_offset = outcome.next_offset;
+        existing.scanned_since_ms = scanned_since_ms;
+        existing.guard_hash = outcome.guard_hash;
+        existing.fingerprint = outcome.fingerprint;
+        existing.codex_state = outcome.codex_state;
+        existing.pi_state = outcome.pi_state;
+        existing.ag_unit = outcome.ag_unit;
+        existing.records.extend(outcome.delta_records);
+        existing.updated_at_ms = updated_at_ms;
+        return key;
+    }
 
     let entry = CachedFileEntry {
-        key: outcome.key.clone(),
+        key: key.clone(),
         provider,
         file_size: outcome.file_size,
         mtime_ms: outcome.mtime_ms,
@@ -1499,11 +1508,11 @@ fn apply_outcome(
         codex_state: outcome.codex_state,
         pi_state: outcome.pi_state,
         ag_unit: outcome.ag_unit,
-        records,
+        records: outcome.delta_records,
         updated_at_ms,
     };
-    entries.insert(outcome.key, entry.clone());
-    entry
+    entries.insert(key.clone(), entry);
+    key
 }
 
 fn assemble_all_records(
@@ -1626,6 +1635,7 @@ fn build_statuses(tracks: &HashMap<UsageProviderKind, ProviderTrack>) -> Vec<Pro
         .collect()
 }
 
+#[cfg(test)]
 fn canonical_key(path: &Path) -> String {
     fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())

@@ -344,8 +344,9 @@ pub fn discover_opencode_targets(dirs: &[PathBuf]) -> OpenCodeTargets {
             continue;
         }
         any_dir_found = true;
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
 
-        match fs::read_dir(root) {
+        match fs::read_dir(&canon_root) {
             Ok(entries) => {
                 let mut db_names: Vec<PathBuf> = Vec::new();
                 for entry in entries {
@@ -378,9 +379,10 @@ pub fn discover_opencode_targets(dirs: &[PathBuf]) -> OpenCodeTargets {
             Err(_) => had_error = true,
         }
 
-        let legacy_dir = root.join("storage").join("message");
+        let legacy_dir = canon_root.join("storage").join("message");
         if legacy_dir.exists() {
-            for item in WalkDir::new(&legacy_dir).follow_links(false) {
+            let canon_legacy = fs::canonicalize(&legacy_dir).unwrap_or(legacy_dir);
+            for item in WalkDir::new(&canon_legacy).follow_links(false) {
                 let entry = match item {
                     Ok(e) => e,
                     Err(_) => {

@@ -475,6 +475,20 @@ impl UsageSqlCache {
     }
 
     pub fn upsert_batch(&mut self, entries: &[CachedFileEntry]) -> rusqlite::Result<()> {
+        let refs: Vec<&CachedFileEntry> = entries.iter().collect();
+        self.upsert_refs(&refs)
+    }
+
+    pub fn upsert_keys(
+        &mut self,
+        keys: &[String],
+        entries: &HashMap<String, CachedFileEntry>,
+    ) -> rusqlite::Result<()> {
+        let refs: Vec<&CachedFileEntry> = keys.iter().filter_map(|k| entries.get(k)).collect();
+        self.upsert_refs(&refs)
+    }
+
+    fn upsert_refs(&mut self, entries: &[&CachedFileEntry]) -> rusqlite::Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -500,7 +514,7 @@ impl UsageSqlCache {
                     records_blob = excluded.records_blob,
                     updated_at_ms = excluded.updated_at_ms",
             )?;
-            for entry in entries {
+            for &entry in entries {
                 let records_blob = encode_records_bin(&entry.records);
                 let codex_state_json = entry
                     .codex_state

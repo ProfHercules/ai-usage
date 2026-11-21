@@ -835,7 +835,8 @@ pub fn discover_antigravity_dbs(dirs: &[PathBuf]) -> AntigravityDiscovery {
             continue;
         }
         any_dir_found = true;
-        for item in WalkDir::new(root).follow_links(false) {
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        for item in WalkDir::new(&canon_root).follow_links(false) {
             let entry = match item {
                 Ok(e) => e,
                 Err(_) => {
@@ -854,8 +855,7 @@ pub fn discover_antigravity_dbs(dirs: &[PathBuf]) -> AntigravityDiscovery {
                 continue;
             }
             let path = entry.into_path();
-            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if !visited.insert(canonical) {
+            if !visited.insert(path.clone()) {
                 continue;
             }
             match entry_meta(&path) {
