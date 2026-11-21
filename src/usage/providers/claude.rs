@@ -205,9 +205,7 @@ pub fn parse_claude_line(line: &str, fallback_project: Option<&str>) -> Vec<Usag
                     .map_or(0, |c| token_count_f64(c.ephemeral_1h_input_tokens)),
                 reported_cost_usd: None,
                 speed,
-                dedupe_key: dedupe_key
-                    .as_ref()
-                    .map(|k| format!("{k}:advisor:{index}")),
+                dedupe_key: dedupe_key.as_ref().map(|k| format!("{k}:advisor:{index}")),
             });
         }
     }
@@ -251,12 +249,18 @@ mod tests {
         let recs = parse_claude_line(line, None);
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[0].model, "claude-opus-5-5");
-        assert_eq!(recs[0].project.as_deref(), Some("/Users/alice/dev/ai_usage"));
+        assert_eq!(
+            recs[0].project.as_deref(),
+            Some("/Users/alice/dev/ai_usage")
+        );
         assert_eq!(recs[0].dedupe_key.as_deref(), Some("msg-1:req-1"));
         assert_eq!(recs[0].cache_creation_1h_tokens, 150);
         assert_eq!(recs[0].speed, UsageSpeed::Fast);
         assert_eq!(recs[1].model, "claude-sonnet-5-5");
-        assert_eq!(recs[1].project.as_deref(), Some("/Users/alice/dev/ai_usage"));
+        assert_eq!(
+            recs[1].project.as_deref(),
+            Some("/Users/alice/dev/ai_usage")
+        );
         assert_eq!(recs[1].dedupe_key.as_deref(), Some("msg-1:req-1:advisor:0"));
     }
 

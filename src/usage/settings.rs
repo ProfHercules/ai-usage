@@ -143,6 +143,8 @@ fn default_display_scale() -> f64 {
     1.0
 }
 
+pub type DisplayRect = ((i32, i32), (u32, u32));
+
 #[allow(dead_code)]
 impl SavedWindowPlacement {
     pub fn logical_size(&self) -> (f32, f32) {
@@ -156,15 +158,8 @@ impl SavedWindowPlacement {
         (width, height)
     }
 
-    pub fn clamp_to_displays(
-        &self,
-        displays: &[((i32, i32), (u32, u32))],
-    ) -> Option<SavedWindowPlacement> {
-        if self.width == 0
-            || self.height == 0
-            || !self.scale.is_finite()
-            || self.scale <= 0.0
-        {
+    pub fn clamp_to_displays(&self, displays: &[DisplayRect]) -> Option<SavedWindowPlacement> {
+        if self.width == 0 || self.height == 0 || !self.scale.is_finite() || self.scale <= 0.0 {
             return None;
         }
 
@@ -423,7 +418,11 @@ mod tests {
         assert_eq!(settings.window, WindowPreset::Days30);
         assert_eq!(settings.custom_since_day.as_deref(), Some("2026-01-01"));
         assert_eq!(settings.custom_until_day.as_deref(), Some("2026-01-31"));
-        assert!(settings.hidden_providers.contains(&UsageProviderKind::Codex));
+        assert!(
+            settings
+                .hidden_providers
+                .contains(&UsageProviderKind::Codex)
+        );
         assert_eq!(settings.retention_days, Some(90));
 
         // New fields default cleanly & migrate implicit v1 tray default
@@ -545,7 +544,10 @@ mod tests {
 
     #[test]
     fn auto_refresh_interval_durations_labels_and_cycle() {
-        assert_eq!(AutoRefreshInterval::default(), AutoRefreshInterval::Seconds30);
+        assert_eq!(
+            AutoRefreshInterval::default(),
+            AutoRefreshInterval::Seconds30
+        );
         assert_eq!(AutoRefreshInterval::Off.duration(), None);
         assert_eq!(
             AutoRefreshInterval::Seconds15.duration(),
@@ -566,12 +568,7 @@ mod tests {
         assert_eq!(AutoRefreshInterval::Seconds30.label(), "Every 30s");
         assert_eq!(AutoRefreshInterval::Seconds30.short_label(), "30s");
         assert_eq!(
-            AutoRefreshInterval::Off
-                .next()
-                .next()
-                .next()
-                .next()
-                .next(),
+            AutoRefreshInterval::Off.next().next().next().next().next(),
             AutoRefreshInterval::Off
         );
     }

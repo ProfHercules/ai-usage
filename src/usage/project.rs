@@ -55,18 +55,24 @@ impl ProjectRootResolver {
         resolved
     }
 
-    pub fn is_home_path(&self, path: &str) -> bool {
-        let cleaned = clean_lexical_path(Path::new(path));
-        self.home.as_ref().is_some_and(|h| h.as_path() == cleaned.as_path())
-    }
-
     fn is_forbidden_root(&self, path: &Path) -> bool {
         if path.as_os_str().is_empty() || path == Path::new("/") {
             return true;
         }
-        self.home
-            .as_ref()
-            .is_some_and(|h| h.as_path() == path)
+        if self.home.as_ref().is_some_and(|h| h.starts_with(path)) {
+            return true;
+        }
+        let normals: Vec<&OsStr> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        matches!(
+            normals.as_slice(),
+            [root] | [root, _] if *root == OsStr::new("Users") || *root == OsStr::new("home")
+        )
     }
 
     fn compute_root(&self, raw_path: &str) -> String {
@@ -162,25 +168,14 @@ impl ProjectRootResolver {
 
     fn strip_agent_worktree_suffix(&self, path: &Path) -> Option<String> {
         let comps: Vec<Component<'_>> = path.components().collect();
-        let norm_at = |i: usize| -> Option<&str> {
-            match comps.get(i) {
-                Some(Component::Normal(os)) => os.to_str(),
-                _ => None,
-            }
-        };
-
-        for i in 0..comps.len() {
-            let Some(seg) = norm_at(i) else { continue };
-            let next = norm_at(i + 1);
-            let is_marker = matches!(
-                (seg, next),
-                (".claude", Some("worktrees" | "program"))
-                    | (".codex", Some("worktrees"))
-                    | (".cursor", Some("worktrees"))
-                    | (".git", Some("worktrees"))
-                    | (".worktrees", _)
-            );
-            if !is_marker {
+        for (i, comp) in comps.iter().enumerate() {
+            let Component::Normal(os) = comp else {
+                continue;
+            };
+            let Some(seg) = os.to_str() else {
+                continue;
+            };
+            if !seg.starts_with('.') || seg == "." || seg == ".." {
                 continue;
             }
             let mut prefix = PathBuf::new();
@@ -261,8 +256,11 @@ mod tests {
         fn new(tag: &str) -> Self {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("ai_usage_proj_test_{tag}_{}_{}", std::process::id(), n));
+            let dir = std::env::temp_dir().join(format!(
+                "ai_usage_proj_test_{tag}_{}_{}",
+                std::process::id(),
+                n
+            ));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).expect("create tempdir");
             Self(dir)
@@ -348,7 +346,8 @@ mod tests {
 
     #[test]
     fn pure_fallback_strips_agent_worktree_markers() {
-        let mut resolver = ProjectRootResolver::with_home(Some(PathBuf::from("/Users/alice")), false);
+        let mut resolver =
+            ProjectRootResolver::with_home(Some(PathBuf::from("/Users/alice")), false);
         assert_eq!(
             resolver.resolve("/home/agent/dev/re-wave/.claude/worktrees/docs/my-branch"),
             "/home/agent/dev/re-wave"
@@ -365,6 +364,26 @@ mod tests {
         assert_eq!(
             resolver.resolve("/Users/alice/.claude/worktrees/scratch"),
             "/Users/alice/.claude/worktrees/scratch"
+        );
+    }
+
+    #[test]
+    fn preserves_independent_nested_git_repo_under_dot_dir() {
+        let dir = TestTempDir::new("nested_independent_repo");
+        let home = dir.path().join("home");
+        let parent_repo = home.join("work").join("app");
+        let plugin_repo = parent_repo.join(".tools").join("plugin");
+        fs::create_dir_all(parent_repo.join(".git")).unwrap();
+        fs::create_dir_all(plugin_repo.join(".git")).unwrap();
+
+        let mut resolver = ProjectRootResolver::with_home(Some(home), true);
+        assert_eq!(
+            resolver.resolve(&plugin_repo.to_string_lossy()),
+            path_to_clean_string(&plugin_repo)
+        );
+        assert_eq!(
+            resolver.resolve(&parent_repo.to_string_lossy()),
+            path_to_clean_string(&parent_repo)
         );
     }
 }

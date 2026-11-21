@@ -56,7 +56,11 @@ pub fn parse_opencode_message(
     let cache = usage.get("cache").and_then(Value::as_object);
     let model_ref = msg.get("model").and_then(Value::as_object);
     let model = model_ref
-        .and_then(|m| m.get("id").or_else(|| m.get("modelID")).and_then(Value::as_str))
+        .and_then(|m| {
+            m.get("id")
+                .or_else(|| m.get("modelID"))
+                .and_then(Value::as_str)
+        })
         .or_else(|| msg.get("modelID").and_then(Value::as_str))
         .unwrap_or("")
         .to_string();
@@ -88,9 +92,11 @@ pub fn parse_opencode_message(
         return None;
     }
 
-    let id = fallback_id
-        .filter(|s| !s.is_empty())
-        .or_else(|| msg.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()));
+    let id = fallback_id.filter(|s| !s.is_empty()).or_else(|| {
+        msg.get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    });
     let session_id = fallback_session_id
         .filter(|s| !s.is_empty())
         .or_else(|| msg.get("sessionID").and_then(Value::as_str))
@@ -169,10 +175,12 @@ pub fn opencode_db_fingerprint(path: &Path) -> Option<String> {
     Some(format!("{main_part}/{wal_part}"))
 }
 
+#[derive(Default)]
 pub struct OpenCodeTargets {
     pub dbs: Vec<(PathBuf, u64, i64)>,
     pub json_files: Vec<(PathBuf, u64, i64)>,
     pub any_dir_found: bool,
+    pub had_error: bool,
 }
 
 pub fn discover_opencode_targets(dirs: &[PathBuf]) -> OpenCodeTargets {
@@ -233,6 +241,7 @@ pub fn discover_opencode_targets(dirs: &[PathBuf]) -> OpenCodeTargets {
         dbs,
         json_files,
         any_dir_found,
+        had_error: false,
     }
 }
 
@@ -395,13 +404,9 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             let Some(data) = data else { continue };
             let sid_str = session_id.as_deref().unwrap_or("");
             let proj = session_dirs.get(sid_str).map(String::as_str);
-            let Some(rec) = parse_opencode_message(
-                &data,
-                id.as_deref(),
-                session_id.as_deref(),
-                created,
-                proj,
-            ) else {
+            let Some(rec) =
+                parse_opencode_message(&data, id.as_deref(), session_id.as_deref(), created, proj)
+            else {
                 continue;
             };
             if let Some(seq_num) = seq {

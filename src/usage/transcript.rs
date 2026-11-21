@@ -48,13 +48,18 @@ pub fn is_zst_path(path: &Path) -> bool {
         .is_some_and(|n| n.ends_with(".zst"))
 }
 
+pub type DiscoveredFile = (PathBuf, u64, i64);
+
 pub fn collect_transcript_files(
     dir: &Path,
     exact_file_name: Option<&str>,
     since_ms: i64,
-) -> io::Result<Vec<(PathBuf, u64, i64)>> {
+) -> io::Result<(Vec<DiscoveredFile>, bool)> {
     if !dir.exists() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "directory not found"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "directory not found",
+        ));
     }
     let cutoff = if since_ms <= 0 {
         i64::MIN
@@ -62,7 +67,15 @@ pub fn collect_transcript_files(
         since_ms.saturating_sub(MTIME_SLACK_MS)
     };
     let mut out = Vec::new();
-    for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+    let mut had_error = false;
+    for item in WalkDir::new(dir).follow_links(false) {
+        let entry = match item {
+            Ok(e) => e,
+            Err(_) => {
+                had_error = true;
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -77,6 +90,7 @@ pub fn collect_transcript_files(
             continue;
         }
         let Ok(meta) = entry.metadata() else {
+            had_error = true;
             continue;
         };
         let mtime = file_mtime_ms(&meta);
@@ -86,7 +100,7 @@ pub fn collect_transcript_files(
         out.push((entry.into_path(), meta.len(), mtime));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
+    Ok((out, had_error))
 }
 
 pub fn compute_guard_hash(path: &Path, offset: u64) -> Option<u64> {
@@ -127,15 +141,17 @@ where
     let file_len = file.metadata()?.len();
 
     let mut can_resume = false;
-    if !zst && resume_offset > 0 && resume_offset <= file_len {
-        if let Some(expected_hash) = resume_guard {
-            let start = resume_offset.saturating_sub(GUARD_BYTES as u64);
-            let len = (resume_offset - start) as usize;
-            file.seek(SeekFrom::Start(start))?;
-            let mut buf = vec![0u8; len];
-            if file.read_exact(&mut buf).is_ok() && fnv1a_64(&buf) == expected_hash {
-                can_resume = true;
-            }
+    if !zst
+        && resume_offset > 0
+        && resume_offset <= file_len
+        && let Some(expected_hash) = resume_guard
+    {
+        let start = resume_offset.saturating_sub(GUARD_BYTES as u64);
+        let len = (resume_offset - start) as usize;
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; len];
+        if file.read_exact(&mut buf).is_ok() && fnv1a_64(&buf) == expected_hash {
+            can_resume = true;
         }
     }
 
@@ -191,9 +207,7 @@ where
         }
         // If the final line is missing a newline and isn't valid JSON yet (active writer), leave
         // next_offset before it so the next scan reads the completed line cleanly.
-        if !ended_with_nl
-            && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_err()
-        {
+        if !ended_with_nl && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_err() {
             break;
         }
         if has_any_marker(trimmed, markers) {

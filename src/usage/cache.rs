@@ -13,33 +13,6 @@ use super::types::{UsageProviderKind, UsageRecord};
 
 pub const CACHE_SCHEMA_VERSION: u32 = 3;
 
-fn provider_to_str(provider: UsageProviderKind) -> &'static str {
-    match provider {
-        UsageProviderKind::Claude => "claude",
-        UsageProviderKind::Codex => "codex",
-        UsageProviderKind::Antigravity => "antigravity",
-        UsageProviderKind::OpenCode => "opencode",
-        UsageProviderKind::Grok => "grok",
-        UsageProviderKind::Pi => "pi",
-        UsageProviderKind::Muse => "muse",
-        UsageProviderKind::Cursor => "cursor",
-    }
-}
-
-fn provider_from_str(s: &str) -> Option<UsageProviderKind> {
-    match s {
-        "claude" => Some(UsageProviderKind::Claude),
-        "codex" => Some(UsageProviderKind::Codex),
-        "antigravity" => Some(UsageProviderKind::Antigravity),
-        "opencode" => Some(UsageProviderKind::OpenCode),
-        "grok" => Some(UsageProviderKind::Grok),
-        "pi" => Some(UsageProviderKind::Pi),
-        "muse" => Some(UsageProviderKind::Muse),
-        "cursor" => Some(UsageProviderKind::Cursor),
-        _ => None,
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct CachedFileEntry {
     pub key: String,
@@ -47,6 +20,7 @@ pub struct CachedFileEntry {
     pub file_size: u64,
     pub mtime_ms: i64,
     pub next_offset: u64,
+    pub scanned_since_ms: i64,
     pub guard_hash: Option<u64>,
     pub fingerprint: Option<String>,
     pub codex_state: Option<CodexScanState>,
@@ -179,7 +153,7 @@ impl UsageSqlCache {
             else {
                 continue;
             };
-            let Some(provider) = provider_from_str(&provider_raw) else {
+            let Some(provider) = UsageProviderKind::from_id(&provider_raw) else {
                 continue;
             };
             let Ok(records) = serde_json::from_str::<Vec<UsageRecord>>(&records_json) else {
@@ -203,6 +177,7 @@ impl UsageSqlCache {
                     file_size: file_size_raw.max(0) as u64,
                     mtime_ms,
                     next_offset: next_offset_raw.max(0) as u64,
+                    scanned_since_ms: 0,
                     guard_hash: guard_hash_raw.map(|v| v as u64),
                     fingerprint,
                     codex_state,
@@ -258,7 +233,7 @@ impl UsageSqlCache {
                     .and_then(|s| serde_json::to_string(s).ok());
                 stmt.execute(params![
                     entry.key,
-                    provider_to_str(entry.provider),
+                    entry.provider.id(),
                     entry.file_size.min(i64::MAX as u64) as i64,
                     entry.mtime_ms,
                     entry.next_offset.min(i64::MAX as u64) as i64,
@@ -357,8 +332,11 @@ mod tests {
         fn new(tag: &str) -> Self {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("ai_usage_cache_test_{tag}_{}_{}", std::process::id(), n));
+            let dir = std::env::temp_dir().join(format!(
+                "ai_usage_cache_test_{tag}_{}_{}",
+                std::process::id(),
+                n
+            ));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).expect("create tempdir");
             Self(dir)
@@ -408,6 +386,7 @@ mod tests {
             file_size: 4096,
             mtime_ms: 1_795_000_000_000,
             next_offset: 4096,
+            scanned_since_ms: 0,
             guard_hash: Some(guard),
             fingerprint: None,
             codex_state: Some(CodexScanState {
@@ -478,6 +457,7 @@ mod tests {
                 file_size: 100,
                 mtime_ms: old_ts,
                 next_offset: 100,
+                scanned_since_ms: 0,
                 guard_hash: None,
                 fingerprint: None,
                 codex_state: None,

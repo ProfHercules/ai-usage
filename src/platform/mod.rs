@@ -303,7 +303,10 @@ mod tests {
     fn format_tray_title_handles_all_display_modes() {
         let mut snap = sample_snapshot();
 
-        assert_eq!(TraySnapshot::default().tray_display, TrayDisplayMode::ActiveWindow);
+        assert_eq!(
+            TraySnapshot::default().tray_display,
+            TrayDisplayMode::ActiveWindow
+        );
         assert_eq!(format_tray_title(&snap), " $312.75");
 
         snap.metric = UsageMetric::Tokens;

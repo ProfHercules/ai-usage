@@ -28,11 +28,7 @@ pub fn render_share_bar(
         .w_full()
         .justify_between()
         .center_y()
-        .child(
-            text(title)
-                .font(tnum(13.5, 500.0, 18.0))
-                .color(theme.text),
-        );
+        .child(text(title).font(tnum(13.5, 500.0, 18.0)).color(theme.text));
     if let Some(aside_el) = aside {
         header = header.child(aside_el);
     }

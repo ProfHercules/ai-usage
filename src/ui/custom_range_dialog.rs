@@ -2,8 +2,9 @@ use chrono::{Datelike, Duration, NaiveDate};
 use rune::{El, TextEdit, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, TextInput};
 
-use crate::usage::format::{local_today, parse_ymd};
+use crate::usage::format::{local_day_string, local_today, parse_ymd};
 
+use super::UsageApp;
 use super::theme::{UsageTheme, tnum};
 
 #[derive(Default)]
@@ -43,8 +44,7 @@ fn preset_ranges(now_ms: i64, earliest_day: Option<&str>) -> [(&'static str, Str
     let today = local_today(now_ms);
     let fmt = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
 
-    let this_month_start =
-        NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+    let this_month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
     let prev_month_end = this_month_start - Duration::days(1);
     let prev_month_start =
         NaiveDate::from_ymd_opt(prev_month_end.year(), prev_month_end.month(), 1)
@@ -67,21 +67,15 @@ fn preset_ranges(now_ms: i64, earliest_day: Option<&str>) -> [(&'static str, Str
     ]
 }
 
-pub fn build_custom_range_dialog<S: 'static>(
-    form: &CustomRangeForm,
-    now_ms: i64,
-    earliest_day: Option<&str>,
-    theme: &UsageTheme,
-    layer: &mut Vec<El>,
-    get_form: fn(&mut S) -> &mut CustomRangeForm,
-    on_close: impl Fn(&mut S) + Clone + 'static,
-    on_apply: impl Fn(&mut S) + 'static,
-) {
+pub fn build_custom_range_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<El>) {
+    let form = &state.custom_range_form;
     if !form.open {
         return;
     }
 
-    let presets = preset_ranges(now_ms, earliest_day);
+    let now_ms = state.reference_now_ms();
+    let earliest_day = state.earliest_record_ms().map(local_day_string);
+    let presets = preset_ranges(now_ms, earliest_day.as_deref());
     let make_chip = |label: &'static str, since: String, until: String| {
         row()
             .key(format!("preset-chip-{label}"))
@@ -92,17 +86,12 @@ pub fn build_custom_range_dialog<S: 'static>(
             .fill(theme.seg_track)
             .border(1.0, theme.border_subtle)
             .hover(theme.seg_active)
-            .on_press(move |s: &mut S| {
-                let f = get_form(s);
-                f.since = TextEdit::new(&since);
-                f.until = TextEdit::new(&until);
-                f.error = None;
+            .on_press(move |s: &mut UsageApp| {
+                s.custom_range_form.since = TextEdit::new(&since);
+                s.custom_range_form.until = TextEdit::new(&until);
+                s.custom_range_form.error = None;
             })
-            .child(
-                text(label)
-                    .font(tnum(11.5, 500.0, 14.0))
-                    .color(theme.text),
-            )
+            .child(text(label).font(tnum(11.5, 500.0, 14.0)).color(theme.text))
     };
 
     let [p0, p1, p2, p3, p4, p5] = presets;
@@ -146,7 +135,7 @@ pub fn build_custom_range_dialog<S: 'static>(
             TextInput::new(&form.since)
                 .placeholder("YYYY-MM-DD")
                 .width(None)
-                .on_edit(move |s: &mut S| &mut get_form(s).since)
+                .on_edit(|s: &mut UsageApp| &mut s.custom_range_form.since)
                 .build(&theme.kit)
                 .key("custom-range-since"),
         );
@@ -160,7 +149,7 @@ pub fn build_custom_range_dialog<S: 'static>(
             TextInput::new(&form.until)
                 .placeholder("YYYY-MM-DD")
                 .width(None)
-                .on_edit(move |s: &mut S| &mut get_form(s).until)
+                .on_edit(|s: &mut UsageApp| &mut s.custom_range_form.until)
                 .build(&theme.kit)
                 .key("custom-range-until"),
         );
@@ -181,7 +170,10 @@ pub fn build_custom_range_dialog<S: 'static>(
         );
     }
 
-    let cancel_cb = on_close.clone();
+    let close_dialog = |s: &mut UsageApp| {
+        s.custom_range_form.open = false;
+        s.custom_range_form.error = None;
+    };
     body = body.child(
         row()
             .w_full()
@@ -192,14 +184,17 @@ pub fn build_custom_range_dialog<S: 'static>(
                 Button::new("Cancel")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut S| cancel_cb(s))
+                    .on_press(close_dialog)
                     .build(&theme.kit),
             )
             .child(
                 Button::new("Apply range")
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
-                    .on_press(on_apply)
+                    .on_press(|s: &mut UsageApp| match s.custom_range_form.parse_dates() {
+                        Ok((since_day, until_day)) => s.apply_custom_range(since_day, until_day),
+                        Err(msg) => s.custom_range_form.error = Some(msg),
+                    })
                     .build(&theme.kit),
             ),
     );
@@ -210,6 +205,6 @@ pub fn build_custom_range_dialog<S: 'static>(
         .width(460.0)
         .fit()
         .child(body)
-        .on_close(on_close)
+        .on_close(close_dialog)
         .build(&theme.kit, layer);
 }

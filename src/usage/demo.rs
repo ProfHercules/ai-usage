@@ -153,7 +153,8 @@ pub fn demo_records() -> Vec<UsageRecord> {
             } else {
                 ((sessions_count as f64 * frac).round() as usize).max(1)
             };
-            let day_sessions = day_sessions.min(sessions_count.saturating_sub(emitted_sessions).max(1));
+            let day_sessions =
+                day_sessions.min(sessions_count.saturating_sub(emitted_sessions).max(1));
 
             let day_cost = total_cost * frac;
             let day_u = (uncached as f64 * frac).round() as u64;

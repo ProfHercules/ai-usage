@@ -169,7 +169,11 @@ pub fn format_month_axis(ym: &str) -> String {
         return ym.to_ascii_uppercase();
     };
     if (1..=12).contains(&m) {
-        format!("{} {:02}", MONTHS_SHORT[m - 1].to_ascii_uppercase(), y.rem_euclid(100))
+        format!(
+            "{} {:02}",
+            MONTHS_SHORT[m - 1].to_ascii_uppercase(),
+            y.rem_euclid(100)
+        )
     } else {
         ym.to_ascii_uppercase()
     }
@@ -604,7 +608,10 @@ mod tests {
 
     #[test]
     fn window_resolutions_and_custom_ranges() {
-        let now_ms = chrono::Utc.with_ymd_and_hms(2026, 11, 20, 12, 8, 30).unwrap().timestamp_millis();
+        let now_ms = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 20, 12, 8, 30)
+            .unwrap()
+            .timestamp_millis();
         let w_24h = make_window(WindowPreset::Past24h, now_ms, None, None, None);
         assert_eq!(w_24h.resolution, ChartResolution::Hour);
         let since_24h = w_24h.since_time_ms.unwrap();
@@ -622,7 +629,12 @@ mod tests {
         let w_all = make_window(
             WindowPreset::AllTime,
             now_ms,
-            Some(chrono::Utc.with_ymd_and_hms(2023, 5, 1, 0, 0, 0).unwrap().timestamp_millis()),
+            Some(
+                chrono::Utc
+                    .with_ymd_and_hms(2023, 5, 1, 0, 0, 0)
+                    .unwrap()
+                    .timestamp_millis(),
+            ),
             None,
             None,
         );

@@ -198,7 +198,7 @@ fn fallback_model_id(id: u64) -> Option<&'static str> {
         1320 => "gemini-3.8-flash-low",
         1322 => "gemini-3.8-flash-tiered",
         1402 => "claude-opus-5-5",
-        1417 | 1418 | 1419 => "gemini-4-argon",
+        1417..=1419 => "gemini-4-argon",
         _ => return None,
     })
 }
@@ -260,10 +260,7 @@ fn normalize_model_name(name: &str) -> String {
     } else {
         lower
     };
-    let normalized: String = collapsed
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-");
+    let normalized: String = collapsed.split_whitespace().collect::<Vec<_>>().join("-");
 
     if let Some(rest) = normalized.strip_prefix("claude-") {
         let parts: Vec<&str> = rest.splitn(3, '-').collect();
@@ -464,7 +461,11 @@ fn decode_metadata_zero_copy(bytes: &[u8], step: bool) -> Result<MetadataEntry, 
     Ok(MetadataEntry {
         model: pick_best_model_name(&name_a, &name_b),
         model_id,
-        timestamp_ms: if step { ts_field_8.or(ts_field_1) } else { ts_gen },
+        timestamp_ms: if step {
+            ts_field_8.or(ts_field_1)
+        } else {
+            ts_gen
+        },
         usages,
     })
 }
@@ -513,12 +514,19 @@ pub struct AntigravityCandidate {
     pub timestamp_quality: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AntigravityDbCacheUnit {
     pub candidates: Vec<AntigravityCandidate>,
     pub models: HashMap<u64, Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct AntigravityDiscovery {
+    pub dbs: Vec<(PathBuf, u64, i64)>,
+    pub any_dir_found: bool,
+    pub had_error: bool,
 }
 
 pub fn antigravity_db_fingerprint(path: &Path) -> Option<String> {
@@ -534,7 +542,7 @@ pub fn antigravity_db_fingerprint(path: &Path) -> Option<String> {
     Some(format!("{main_part}/{wal_part}"))
 }
 
-pub fn read_antigravity_db_unit(path: &Path) -> Option<AntigravityDbCacheUnit> {
+pub fn read_antigravity_db_unit(path: &Path) -> Result<AntigravityDbCacheUnit, String> {
     let fallback_ts = fs::metadata(path).map(|m| file_mtime_ms(&m)).unwrap_or(0);
     let session_id = path
         .file_stem()
@@ -544,29 +552,33 @@ pub fn read_antigravity_db_unit(path: &Path) -> Option<AntigravityDbCacheUnit> {
     read_database(path, &session_id, fallback_ts)
 }
 
-fn read_database(path: &Path, session_id: &str, fallback_ts: i64) -> Option<AntigravityDbCacheUnit> {
+fn read_database(
+    path: &Path,
+    session_id: &str,
+    fallback_ts: i64,
+) -> Result<AntigravityDbCacheUnit, String> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .ok()?;
+    .map_err(|e| e.to_string())?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
 
     let mut tables = HashSet::new();
     {
         let mut stmt = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .ok()?;
+            .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
-            .ok()?;
-        for name in rows.flatten() {
-            tables.insert(name);
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            tables.insert(row.map_err(|e| e.to_string())?);
         }
     }
 
     if !tables.contains("gen_metadata") && !tables.contains("steps") {
-        return None;
+        return Ok(AntigravityDbCacheUnit::default());
     }
 
     let mut generations: Vec<(i64, MetadataEntry)> = Vec::new();
@@ -603,8 +615,8 @@ fn read_database(path: &Path, session_id: &str, fallback_ts: i64) -> Option<Anti
 
     let mut steps: Vec<(i64, MetadataEntry)> = Vec::new();
     if tables.contains("steps")
-        && let Ok(mut stmt) =
-            conn.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY rowid")
+        && let Ok(mut stmt) = conn
+            .prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY rowid")
         && let Ok(rows) = stmt.query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
         })
@@ -628,10 +640,9 @@ fn read_database(path: &Path, session_id: &str, fallback_ts: i64) -> Option<Anti
         generations.iter().map(|(idx, e)| (*idx, e)).collect();
 
     let mut candidates = Vec::new();
-    for (is_step, source_name, list) in [
-        (true, "step", &steps),
-        (false, "generation", &generations),
-    ] {
+    for (is_step, source_name, list) in
+        [(true, "step", &steps), (false, "generation", &generations)]
+    {
         for (index, (idx, entry)) in list.iter().enumerate() {
             for (usage_idx, usage) in entry.usages.iter().enumerate() {
                 let model_id = if usage.model_id > 0 {
@@ -717,7 +728,7 @@ fn read_database(path: &Path, session_id: &str, fallback_ts: i64) -> Option<Anti
         }
     }
 
-    Some(AntigravityDbCacheUnit {
+    Ok(AntigravityDbCacheUnit {
         candidates,
         models,
         project: trajectory_project,
@@ -787,17 +798,25 @@ pub fn resolve_antigravity_dirs(home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-pub fn discover_antigravity_dbs(dirs: &[PathBuf]) -> (Vec<(PathBuf, u64, i64)>, bool) {
+pub fn discover_antigravity_dbs(dirs: &[PathBuf]) -> AntigravityDiscovery {
     let mut visited = HashSet::new();
     let mut dbs = Vec::new();
     let mut any_dir_found = false;
+    let mut had_error = false;
 
     for root in dirs {
         if !root.exists() {
             continue;
         }
         any_dir_found = true;
-        for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
+        for item in WalkDir::new(root).follow_links(false) {
+            let entry = match item {
+                Ok(e) => e,
+                Err(_) => {
+                    had_error = true;
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -813,13 +832,18 @@ pub fn discover_antigravity_dbs(dirs: &[PathBuf]) -> (Vec<(PathBuf, u64, i64)>, 
             if !visited.insert(canonical) {
                 continue;
             }
-            if let Ok(meta) = entry_meta(&path) {
-                dbs.push((path, meta.0, meta.1));
+            match entry_meta(&path) {
+                Ok(meta) => dbs.push((path, meta.0, meta.1)),
+                Err(_) => had_error = true,
             }
         }
     }
     dbs.sort_by(|a, b| a.0.cmp(&b.0));
-    (dbs, any_dir_found)
+    AntigravityDiscovery {
+        dbs,
+        any_dir_found,
+        had_error,
+    }
 }
 
 fn entry_meta(path: &Path) -> std::io::Result<(u64, i64)> {
@@ -863,16 +887,17 @@ fn uf_merge(groups: &mut [Group], left: usize, right: usize) -> usize {
     let target = &mut groups[a];
 
     let first_is_target = target.owner < source_owner;
-    let (best_model, best_model_quality) =
-        if source.model_quality > target.candidate.model_quality {
-            (source.record.model.clone(), source.model_quality)
-        } else if source.model_quality < target.candidate.model_quality {
-            (target.candidate.record.model.clone(), target.candidate.model_quality)
-        } else if first_is_target {
-            (target.candidate.record.model.clone(), target.candidate.model_quality)
-        } else {
-            (source.record.model.clone(), source.model_quality)
-        };
+    let (best_model, best_model_quality) = if source.model_quality > target.candidate.model_quality
+    {
+        (source.record.model.clone(), source.model_quality)
+    } else if source.model_quality < target.candidate.model_quality || first_is_target {
+        (
+            target.candidate.record.model.clone(),
+            target.candidate.model_quality,
+        )
+    } else {
+        (source.record.model.clone(), source.model_quality)
+    };
 
     let source_better_time = source.timestamp_quality > target.candidate.timestamp_quality
         || (source.timestamp_quality == target.candidate.timestamp_quality
@@ -880,7 +905,10 @@ fn uf_merge(groups: &mut [Group], left: usize, right: usize) -> usize {
     let (best_ts, best_ts_quality) = if source_better_time {
         (source.record.timestamp_ms, source.timestamp_quality)
     } else {
-        (target.candidate.record.timestamp_ms, target.candidate.timestamp_quality)
+        (
+            target.candidate.record.timestamp_ms,
+            target.candidate.timestamp_quality,
+        )
     };
 
     let x = target.candidate.record.totals;
@@ -1008,11 +1036,11 @@ pub struct AntigravityScanOutput {
 
 #[cfg(test)]
 pub fn scan_antigravity_dirs(dirs: &[PathBuf], since_ms: i64) -> AntigravityScanOutput {
-    let (dbs, any_dir_found) = discover_antigravity_dbs(dirs);
+    let disc = discover_antigravity_dbs(dirs);
     let mut units = Vec::new();
     let mut files_scanned = 0usize;
-    for (db_path, _, _) in &dbs {
-        if let Some(unit) = read_antigravity_db_unit(db_path) {
+    for (db_path, _, _) in &disc.dbs {
+        if let Ok(unit) = read_antigravity_db_unit(db_path) {
             files_scanned += 1;
             units.push(unit);
         }
@@ -1022,7 +1050,7 @@ pub fn scan_antigravity_dirs(dirs: &[PathBuf], since_ms: i64) -> AntigravityScan
     AntigravityScanOutput {
         records,
         files_scanned,
-        any_dir_found,
+        any_dir_found: disc.any_dir_found,
     }
 }
 
@@ -1045,7 +1073,7 @@ mod tests {
     }
 
     fn encode_field_varint(field: u32, v: u64, out: &mut Vec<u8>) {
-        encode_varint((u64::from(field) << 3) | 0, out);
+        encode_varint(u64::from(field) << 3, out);
         encode_varint(v, out);
     }
 
@@ -1103,20 +1131,32 @@ mod tests {
         encode_field_bytes(1, &ws, &mut traj);
         encode_field_bytes(2, &ts, &mut traj);
 
-        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)", [&gen_root])
-            .unwrap();
-        conn.execute("INSERT INTO steps (idx, metadata) VALUES (0, ?1)", [&step_root])
-            .unwrap();
-        conn.execute("INSERT INTO trajectory_metadata_blob (data) VALUES (?1)", [&traj])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
+            [&gen_root],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, metadata) VALUES (0, ?1)",
+            [&step_root],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO trajectory_metadata_blob (data) VALUES (?1)",
+            [&traj],
+        )
+        .unwrap();
         drop(conn);
 
-        let out = scan_antigravity_dirs(&[dir.clone()], 0);
+        let out = scan_antigravity_dirs(std::slice::from_ref(&dir), 0);
         assert!(out.any_dir_found);
         assert_eq!(out.files_scanned, 1);
         assert_eq!(out.records.len(), 1);
         assert_eq!(out.records[0].model, "gemini-4-neon");
-        assert_eq!(out.records[0].project.as_deref(), Some("/Users/alice/dev/ag-proj"));
+        assert_eq!(
+            out.records[0].project.as_deref(),
+            Some("/Users/alice/dev/ag-proj")
+        );
         assert_eq!(out.records[0].totals.uncached_input_tokens, 1200);
         assert_eq!(out.records[0].totals.cached_input_tokens, 5000);
         assert_eq!(out.records[0].totals.cache_creation_tokens, 50);
@@ -1127,10 +1167,8 @@ mod tests {
 
     #[test]
     fn resolves_t3_managed_antigravity_profile_conversation_dirs() {
-        let fake_home = std::env::temp_dir().join(format!(
-            "ai_usage_ag_t3_home_{}",
-            std::process::id()
-        ));
+        let fake_home =
+            std::env::temp_dir().join(format!("ai_usage_ag_t3_home_{}", std::process::id()));
         let _ = fs::remove_dir_all(&fake_home);
         let conv_dir = fake_home
             .join(".t3")

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ use super::providers::{
     grok::{GROK_MARKERS, parse_grok_line, resolve_grok_dirs},
     muse::{MUSE_MARKERS, parse_muse_line, resolve_muse_dirs},
     opencode::{
-        OpenCodeTargets, discover_opencode_targets, opencode_db_fingerprint, parse_opencode_message,
+        discover_opencode_targets, opencode_db_fingerprint, parse_opencode_message,
         read_opencode_db_records, resolve_opencode_dirs,
     },
     pi::{PI_MARKERS, PiScanState, parse_pi_line, resolve_pi_dirs},
@@ -36,8 +36,8 @@ use super::providers::{
 use super::settings::{AutoRefreshInterval, ModelPriceOverride};
 use super::transcript::{collect_transcript_files, read_transcript_file};
 use super::types::{
-    ChartResolution, MergedUsage, ProjectTotals, ProviderSourceState, ProviderSourceStatus,
-    UNASSIGNED_PROJECT_KEY, UsageBucket, UsageProviderKind, UsageRecord, UsageWindow, WindowPreset,
+    ChartResolution, MergedUsage, ProviderSourceState, ProviderSourceStatus,
+    UNASSIGNED_PROJECT_KEY, UsageProviderKind, UsageRecord, UsageWindow, ViewData, WindowPreset,
 };
 
 #[derive(Debug, Clone)]
@@ -54,18 +54,10 @@ pub struct ViewQuery {
 
 pub struct ComputedSnapshot {
     pub query_gen: u64,
-    pub window: UsageWindow,
-    pub periods: Vec<String>,
-    pub hours: Vec<i64>,
-    pub buckets: Vec<UsageBucket>,
-    pub merged: MergedUsage,
-    pub all_projects: Vec<ProjectTotals>,
+    pub view: ViewData,
     pub earliest_record_ms: Option<i64>,
     pub providers_with_data: BTreeSet<UsageProviderKind>,
     pub has_records: bool,
-    pub today_cost_usd: f64,
-    pub today_tokens: u64,
-    pub today_sessions: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -231,8 +223,8 @@ fn spawn_compute_worker_with(
                 }
 
                 if need_recompute {
-                    let now_ms = now_ms_override
-                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                    let now_ms =
+                        now_ms_override.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
                     last_clock_day = local_day_string(now_ms);
                     let snap = compute_snapshot(
                         &records,
@@ -276,12 +268,16 @@ fn compute_snapshot(
     );
     let periods = periods_for_window(&window);
     let hours = hours_for_window(&window);
+    let aliases = resolve_model_aliases(&query.model_aliases);
     let overrides = if query.price_overrides.is_empty() {
         None
     } else {
-        Some(RateTable::from_overrides(&query.price_overrides))
+        Some(RateTable::from_overrides_with_base(
+            &query.price_overrides,
+            rates,
+            &aliases,
+        ))
     };
-    let aliases = resolve_model_aliases(&query.model_aliases);
     let buckets = aggregate_records(
         records,
         &window,
@@ -331,18 +327,20 @@ fn compute_snapshot(
 
     ComputedSnapshot {
         query_gen: query.query_gen,
-        window,
-        periods,
-        hours,
-        buckets,
-        merged,
-        all_projects,
+        view: ViewData {
+            window,
+            periods,
+            hours,
+            buckets,
+            merged,
+            all_projects,
+            today_cost_usd: today_merged.cost_usd,
+            today_tokens: today_merged.total_tokens,
+            today_sessions: today_merged.sessions,
+        },
         earliest_record_ms,
         providers_with_data: providers_with_data.clone(),
         has_records: !records.is_empty(),
-        today_cost_usd: today_merged.cost_usd,
-        today_tokens: today_merged.total_tokens,
-        today_sessions: today_merged.sessions,
     }
 }
 
@@ -425,7 +423,6 @@ enum ScannerCmd {
 pub struct BackgroundScannerHandle {
     tx: mpsc::Sender<ScannerCmd>,
     last_refreshed_at_ms: Arc<AtomicI64>,
-    background_busy: Arc<AtomicBool>,
 }
 
 impl BackgroundScannerHandle {
@@ -447,11 +444,6 @@ impl BackgroundScannerHandle {
     pub fn last_refreshed_at_ms(&self) -> Option<i64> {
         let v = self.last_refreshed_at_ms.load(Ordering::Acquire);
         (v > 0).then_some(v)
-    }
-
-    #[allow(dead_code)]
-    pub fn is_background_refreshing(&self) -> bool {
-        self.background_busy.load(Ordering::Acquire)
     }
 }
 
@@ -484,9 +476,7 @@ pub fn spawn_background_scanner(
 ) -> BackgroundScannerHandle {
     let (tx, rx) = mpsc::channel::<ScannerCmd>();
     let last_refreshed_at_ms = Arc::new(AtomicI64::new(0));
-    let background_busy = Arc::new(AtomicBool::new(false));
     let last_refreshed_thread = last_refreshed_at_ms.clone();
-    let busy_thread = background_busy.clone();
 
     let _ = std::thread::Builder::new()
         .name("ai-usage-scanner".into())
@@ -561,7 +551,6 @@ pub fn spawn_background_scanner(
                 }
 
                 if let Some((scan_id, fetch_rates, silent)) = pending_scan {
-                    busy_thread.store(true, Ordering::Release);
                     let should_fetch_rates = fetch_rates
                         || state
                             .last_rates_fetch_at
@@ -580,7 +569,6 @@ pub fn spawn_background_scanner(
                         &waker,
                         &last_refreshed_thread,
                     );
-                    busy_thread.store(false, Ordering::Release);
                     next_auto_scan_at = auto_refresh.duration().map(|d| Instant::now() + d);
                 } else if interval_changed {
                     next_auto_scan_at = auto_refresh.duration().map(|d| Instant::now() + d);
@@ -591,7 +579,6 @@ pub fn spawn_background_scanner(
     BackgroundScannerHandle {
         tx,
         last_refreshed_at_ms,
-        background_busy,
     }
 }
 
@@ -601,9 +588,7 @@ fn spawn_rates_loader(tx_rates: mpsc::Sender<WorkerMsg>) {
         .spawn(move || {
             let (cached, fresh) = load_cached_rates();
             let _ = tx_rates.send(WorkerMsg::Rates(Arc::new(cached)));
-            if !fresh
-                && let Some(remote) = fetch_remote_rates()
-            {
+            if !fresh && let Some(remote) = fetch_remote_rates() {
                 let _ = tx_rates.send(WorkerMsg::Rates(Arc::new(remote)));
             }
         });
@@ -687,38 +672,29 @@ fn run_scan_cycle(
     let ag_dirs = resolve_antigravity_dirs(&home);
     let oc_dirs = resolve_opencode_dirs(&home);
 
-    let (
-        claude_disc,
-        codex_disc,
-        grok_disc,
-        pi_disc,
-        muse_disc,
-        ag_disc,
-        oc_targets,
-    ) = std::thread::scope(|s| {
-        let h_claude = s.spawn(|| discover_transcript_dirs(&claude_dirs, None, scan_since_ms));
-        let h_codex = s.spawn(|| discover_transcript_dirs(&codex_dirs, None, scan_since_ms));
-        let h_grok =
-            s.spawn(|| discover_transcript_dirs(&grok_dirs, Some("updates.jsonl"), scan_since_ms));
-        let h_pi = s.spawn(|| discover_transcript_dirs(&pi_dirs, None, scan_since_ms));
-        let h_muse =
-            s.spawn(|| discover_transcript_dirs(&muse_dirs, Some("session.jsonl"), scan_since_ms));
-        let h_ag = s.spawn(|| discover_antigravity_dbs(&ag_dirs));
-        let h_oc = s.spawn(|| discover_opencode_targets(&oc_dirs));
-        (
-            h_claude.join().unwrap_or_default(),
-            h_codex.join().unwrap_or_default(),
-            h_grok.join().unwrap_or_default(),
-            h_pi.join().unwrap_or_default(),
-            h_muse.join().unwrap_or_default(),
-            h_ag.join().unwrap_or_else(|_| (Vec::new(), false)),
-            h_oc.join().unwrap_or(OpenCodeTargets {
-                dbs: Vec::new(),
-                json_files: Vec::new(),
-                any_dir_found: false,
-            }),
-        )
-    });
+    let (claude_disc, codex_disc, grok_disc, pi_disc, muse_disc, ag_disc, oc_targets) =
+        std::thread::scope(|s| {
+            let h_claude = s.spawn(|| discover_transcript_dirs(&claude_dirs, None, scan_since_ms));
+            let h_codex = s.spawn(|| discover_transcript_dirs(&codex_dirs, None, scan_since_ms));
+            let h_grok = s.spawn(|| {
+                discover_transcript_dirs(&grok_dirs, Some("updates.jsonl"), scan_since_ms)
+            });
+            let h_pi = s.spawn(|| discover_transcript_dirs(&pi_dirs, None, scan_since_ms));
+            let h_muse = s.spawn(|| {
+                discover_transcript_dirs(&muse_dirs, Some("session.jsonl"), scan_since_ms)
+            });
+            let h_ag = s.spawn(|| discover_antigravity_dbs(&ag_dirs));
+            let h_oc = s.spawn(|| discover_opencode_targets(&oc_dirs));
+            (
+                h_claude.join().unwrap_or_default(),
+                h_codex.join().unwrap_or_default(),
+                h_grok.join().unwrap_or_default(),
+                h_pi.join().unwrap_or_default(),
+                h_muse.join().unwrap_or_default(),
+                h_ag.join().unwrap_or_default(),
+                h_oc.join().unwrap_or_default(),
+            )
+        });
 
     let mut tracks: HashMap<UsageProviderKind, ProviderTrack> = HashMap::new();
     let mut work_items: Vec<WorkItem> = Vec::new();
@@ -727,6 +703,7 @@ fn run_scan_cycle(
     plan_transcript_provider(
         TaskKind::Claude,
         claude_disc,
+        scan_since_ms,
         &state.entries,
         &mut tracks,
         &mut work_items,
@@ -735,6 +712,7 @@ fn run_scan_cycle(
     plan_transcript_provider(
         TaskKind::Codex,
         codex_disc,
+        scan_since_ms,
         &state.entries,
         &mut tracks,
         &mut work_items,
@@ -743,6 +721,7 @@ fn run_scan_cycle(
     plan_transcript_provider(
         TaskKind::Grok,
         grok_disc,
+        scan_since_ms,
         &state.entries,
         &mut tracks,
         &mut work_items,
@@ -751,6 +730,7 @@ fn run_scan_cycle(
     plan_transcript_provider(
         TaskKind::Pi,
         pi_disc,
+        scan_since_ms,
         &state.entries,
         &mut tracks,
         &mut work_items,
@@ -759,6 +739,7 @@ fn run_scan_cycle(
     plan_transcript_provider(
         TaskKind::Muse,
         muse_disc,
+        scan_since_ms,
         &state.entries,
         &mut tracks,
         &mut work_items,
@@ -768,8 +749,11 @@ fn run_scan_cycle(
     // Antigravity SQLite DBs
     {
         let track = tracks.entry(UsageProviderKind::Antigravity).or_default();
-        track.any_dir_found = ag_disc.1;
-        for (path, size, mtime) in ag_disc.0 {
+        track.any_dir_found = ag_disc.any_dir_found;
+        if ag_disc.had_error {
+            track.had_error = true;
+        }
+        for (path, size, mtime) in ag_disc.dbs {
             let key = canonical_key(&path);
             track.files_scanned += 1;
             let fp = antigravity_db_fingerprint(&path);
@@ -778,6 +762,7 @@ fn run_scan_cycle(
                     && fp.is_some()
                     && c.fingerprint == fp
                     && c.ag_unit.is_some()
+                    && c.scanned_since_ms <= scan_since_ms
             });
             if unchanged {
                 cached_hits += 1;
@@ -802,6 +787,9 @@ fn run_scan_cycle(
     {
         let track = tracks.entry(UsageProviderKind::OpenCode).or_default();
         track.any_dir_found = oc_targets.any_dir_found;
+        if oc_targets.had_error {
+            track.had_error = true;
+        }
         let mut seen = HashSet::new();
 
         for (path, size, mtime) in oc_targets.dbs {
@@ -815,6 +803,7 @@ fn run_scan_cycle(
                 c.provider == UsageProviderKind::OpenCode
                     && fp.is_some()
                     && c.fingerprint == fp
+                    && c.scanned_since_ms <= scan_since_ms
             });
             if unchanged {
                 cached_hits += 1;
@@ -845,6 +834,7 @@ fn run_scan_cycle(
                     && c.file_size == size
                     && c.mtime_ms == mtime
                     && c.next_offset == size
+                    && c.scanned_since_ms <= scan_since_ms
             });
             if unchanged {
                 cached_hits += 1;
@@ -883,7 +873,7 @@ fn run_scan_cycle(
     let total_files = cached_hits + work_items.len();
 
     // Sort uncached/changed files newest-first so recent sessions appear immediately
-    work_items.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+    work_items.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
 
     if !silent && !work_items.is_empty() {
         let initial_provider = work_items[0].kind.provider();
@@ -943,7 +933,8 @@ fn run_scan_cycle(
                     if let Some(ref st) = outcome.codex_state {
                         track.malformed_records += st.malformed_records;
                     }
-                    let updated_entry = apply_outcome(&mut state.entries, outcome, now_ms);
+                    let updated_entry =
+                        apply_outcome(&mut state.entries, outcome, scan_since_ms, now_ms);
                     dirty_batch.push(updated_entry);
                     dirty_since_snapshot = true;
                 }
@@ -1032,8 +1023,11 @@ fn discover_transcript_dirs(
     let mut visited = HashSet::new();
     for dir in dirs {
         match collect_transcript_files(dir, exact_file_name, since_ms) {
-            Ok(files) => {
+            Ok((files, had_err)) => {
                 out.any_dir_found = true;
+                if had_err {
+                    out.had_error = true;
+                }
                 for (path, size, mtime) in files {
                     let key = canonical_key(&path);
                     if visited.insert(key) {
@@ -1054,6 +1048,7 @@ fn discover_transcript_dirs(
 fn plan_transcript_provider(
     kind: TaskKind,
     discovered: DiscoveredTranscripts,
+    scan_since_ms: i64,
     entries: &HashMap<String, CachedFileEntry>,
     tracks: &mut HashMap<UsageProviderKind, ProviderTrack>,
     work_items: &mut Vec<WorkItem>,
@@ -1071,9 +1066,11 @@ fn plan_transcript_provider(
         track.files_scanned += 1;
 
         let existing = entries.get(&key).filter(|c| c.provider == provider);
-        let unchanged = existing.is_some_and(|c| {
-            c.file_size == size && c.mtime_ms == mtime && c.next_offset == size
-        });
+        let can_reuse_checkpoint = existing.is_some_and(|c| c.scanned_since_ms <= scan_since_ms);
+        let unchanged = can_reuse_checkpoint
+            && existing.is_some_and(|c| {
+                c.file_size == size && c.mtime_ms == mtime && c.next_offset == size
+            });
 
         if unchanged {
             if matches!(kind, TaskKind::Codex)
@@ -1085,10 +1082,11 @@ fn plan_transcript_provider(
             continue;
         }
 
-        let resume_offset = existing.map_or(0, |c| c.next_offset);
-        let resume_guard = existing.and_then(|c| c.guard_hash);
-        let codex_state = existing.and_then(|c| c.codex_state.clone());
-        let pi_state = existing.and_then(|c| c.pi_state.clone());
+        let resume_source = existing.filter(|_| can_reuse_checkpoint);
+        let resume_offset = resume_source.map_or(0, |c| c.next_offset);
+        let resume_guard = resume_source.and_then(|c| c.guard_hash);
+        let codex_state = resume_source.and_then(|c| c.codex_state.clone());
+        let pi_state = resume_source.and_then(|c| c.pi_state.clone());
 
         work_items.push(WorkItem {
             kind,
@@ -1123,7 +1121,7 @@ fn execute_work_item(item: &WorkItem, scan_since_ms: i64) -> WorkerOutcome {
         TaskKind::Codex => execute_codex_item(item),
         TaskKind::Pi => execute_pi_item(item),
         TaskKind::AntigravityDb => match read_antigravity_db_unit(&item.path) {
-            Some(unit) => WorkerOutcome {
+            Ok(unit) => WorkerOutcome {
                 kind: item.kind,
                 key: item.key.clone(),
                 file_size: item.file_size,
@@ -1138,7 +1136,7 @@ fn execute_work_item(item: &WorkItem, scan_since_ms: i64) -> WorkerOutcome {
                 reset_occurred: true,
                 had_error: false,
             },
-            None => error_outcome(item),
+            Err(_) => error_outcome(item),
         },
         TaskKind::OpenCodeDb => match read_opencode_db_records(&item.path, scan_since_ms) {
             Ok(records) => WorkerOutcome {
@@ -1364,6 +1362,7 @@ fn error_outcome(item: &WorkItem) -> WorkerOutcome {
 fn apply_outcome(
     entries: &mut HashMap<String, CachedFileEntry>,
     outcome: WorkerOutcome,
+    scanned_since_ms: i64,
     updated_at_ms: i64,
 ) -> CachedFileEntry {
     let provider = outcome.kind.provider();
@@ -1383,6 +1382,7 @@ fn apply_outcome(
         file_size: outcome.file_size,
         mtime_ms: outcome.mtime_ms,
         next_offset: outcome.next_offset,
+        scanned_since_ms,
         guard_hash: outcome.guard_hash,
         fingerprint: outcome.fingerprint,
         codex_state: outcome.codex_state,
@@ -1439,7 +1439,8 @@ fn assemble_all_records(
             UsageProviderKind::Codex => {
                 for rec in &entry.records {
                     if !rec.session_id.is_empty()
-                        && let Some((winner_path, _, _)) = codex_session_winners.get(&rec.session_id)
+                        && let Some((winner_path, _, _)) =
+                            codex_session_winners.get(&rec.session_id)
                         && winner_path != path
                     {
                         continue;
@@ -1472,17 +1473,9 @@ fn assemble_all_records(
 }
 
 fn build_statuses(tracks: &HashMap<UsageProviderKind, ProviderTrack>) -> Vec<ProviderSourceStatus> {
-    let ordered = [
-        UsageProviderKind::Claude,
-        UsageProviderKind::Codex,
-        UsageProviderKind::Antigravity,
-        UsageProviderKind::OpenCode,
-        UsageProviderKind::Grok,
-        UsageProviderKind::Pi,
-        UsageProviderKind::Muse,
-    ];
-    ordered
-        .into_iter()
+    UsageProviderKind::LOCAL_SCANNED
+        .iter()
+        .copied()
         .map(|provider| {
             let track = tracks.get(&provider);
             let any_dir = track.is_some_and(|t| t.any_dir_found);
@@ -1615,13 +1608,16 @@ mod tests {
         assert!(woken.load(Ordering::Acquire));
         assert_eq!(done.scan_id, 42);
         assert_eq!(snap.query_gen, 7);
-        assert_eq!(snap.merged.sessions, 2);
-        assert_eq!(snap.merged.total_tokens, 5_200);
-        assert_eq!(snap.today_sessions, 2);
-        assert_eq!(snap.today_tokens, 5_200);
-        assert!((snap.today_cost_usd - 6.0).abs() < 1e-6);
-        assert!(snap.providers_with_data.contains(&UsageProviderKind::Claude));
-        assert_eq!(snap.window.preset, WindowPreset::Days30);
+        assert_eq!(snap.view.merged.sessions, 2);
+        assert_eq!(snap.view.merged.total_tokens, 5_200);
+        assert_eq!(snap.view.today_sessions, 2);
+        assert_eq!(snap.view.today_tokens, 5_200);
+        assert!((snap.view.today_cost_usd - 6.0).abs() < 1e-6);
+        assert!(
+            snap.providers_with_data
+                .contains(&UsageProviderKind::Claude)
+        );
+        assert_eq!(snap.view.window.preset, WindowPreset::Days30);
 
         // Sending RefreshClock for tomorrow rolls Today totals over to zero without rescanning
         let tomorrow_ms = now_ms + DAY_MS;
@@ -1638,9 +1634,9 @@ mod tests {
             assert!(Instant::now() < deadline, "clock refresh timed out");
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(rolled_snap.today_tokens, 0);
-        assert_eq!(rolled_snap.today_sessions, 0);
-        assert_eq!(rolled_snap.merged.total_tokens, 5_200);
+        assert_eq!(rolled_snap.view.today_tokens, 0);
+        assert_eq!(rolled_snap.view.today_sessions, 0);
+        assert_eq!(rolled_snap.view.merged.total_tokens, 5_200);
     }
 
     #[test]
@@ -1707,10 +1703,8 @@ mod tests {
         let records = vec![today_rec, hidden_today_rec, old_rec];
         let rates = RateTable::built_in_fallback();
         let mut resolver = ProjectRootResolver::pure();
-        let providers_with_data = BTreeSet::from([
-            UsageProviderKind::Claude,
-            UsageProviderKind::Codex,
-        ]);
+        let providers_with_data =
+            BTreeSet::from([UsageProviderKind::Claude, UsageProviderKind::Codex]);
 
         // View a past custom range that does NOT include today, with Codex hidden
         let past_day = local_today(now_ms - 15 * DAY_MS)
@@ -1739,13 +1733,13 @@ mod tests {
 
         assert_eq!(snap.query_gen, 3);
         // Active window reflects only the past day
-        assert_eq!(snap.merged.total_tokens, 5_000);
-        assert!((snap.merged.cost_usd - 7.0).abs() < 1e-6);
+        assert_eq!(snap.view.merged.total_tokens, 5_000);
+        assert!((snap.view.merged.cost_usd - 7.0).abs() < 1e-6);
 
         // Today totals still reflect today's Claude record, excluding hidden Codex and old records
-        assert_eq!(snap.today_tokens, 2_000);
-        assert_eq!(snap.today_sessions, 1);
-        assert!((snap.today_cost_usd - 2.5).abs() < 1e-6);
+        assert_eq!(snap.view.today_tokens, 2_000);
+        assert_eq!(snap.view.today_sessions, 1);
+        assert!((snap.view.today_cost_usd - 2.5).abs() < 1e-6);
     }
 
     #[test]
@@ -1801,11 +1795,12 @@ mod tests {
             &mut resolver,
         );
         assert_eq!(snap.query_gen, 9);
-        assert_eq!(snap.all_projects.len(), 3);
-        assert_eq!(snap.merged.total_tokens, 3_000);
-        assert_eq!(snap.merged.sessions, 2);
-        assert_eq!(snap.merged.projects.len(), 2);
+        assert_eq!(snap.view.all_projects.len(), 3);
+        assert_eq!(snap.view.merged.total_tokens, 3_000);
+        assert_eq!(snap.view.merged.sessions, 2);
+        assert_eq!(snap.view.merged.projects.len(), 2);
         let merged_keys: Vec<&str> = snap
+            .view
             .merged
             .projects
             .iter()
@@ -1814,11 +1809,17 @@ mod tests {
         assert!(merged_keys.contains(&"/Users/demo/dev/wave"));
         assert!(merged_keys.contains(&"/Users/demo/dev/wave-rewrite"));
         assert!(!merged_keys.contains(&"/Users/demo/dev/other"));
-        let token_share_sum: f64 = snap.merged.projects.iter().map(|p| p.token_share).sum();
-        let cost_share_sum: f64 = snap.merged.projects.iter().map(|p| p.cost_share).sum();
+        let token_share_sum: f64 = snap
+            .view
+            .merged
+            .projects
+            .iter()
+            .map(|p| p.token_share)
+            .sum();
+        let cost_share_sum: f64 = snap.view.merged.projects.iter().map(|p| p.cost_share).sum();
         assert!((token_share_sum - 1.0).abs() < 1e-6);
         assert!((cost_share_sum - 1.0).abs() < 1e-6);
-        for proj in &snap.merged.projects {
+        for proj in &snap.view.merged.projects {
             let expected_tok = if proj.project_key == "/Users/demo/dev/wave-rewrite" {
                 2.0 / 3.0
             } else {
@@ -1828,8 +1829,8 @@ mod tests {
             assert!((proj.cost_share - 0.5).abs() < 1e-6);
         }
         // Today totals also track active project & provider filters
-        assert_eq!(snap.today_tokens, 3_000);
-        assert_eq!(snap.today_sessions, 2);
+        assert_eq!(snap.view.today_tokens, 3_000);
+        assert_eq!(snap.view.today_sessions, 2);
     }
 
     #[test]
@@ -1857,10 +1858,34 @@ mod tests {
             }
         };
         let records = vec![
-            mk(UsageProviderKind::Claude, "/Users/demo/dev/wave", 1_000, 1.0, "s1"),
-            mk(UsageProviderKind::Codex, "/Users/demo/dev/wave", 3_000, 3.0, "s2"),
-            mk(UsageProviderKind::Codex, "/Users/demo/dev/codex-only", 5_000, 5.0, "s3"),
-            mk(UsageProviderKind::Claude, "/Users/demo/dev/other", 2_000, 2.0, "s4"),
+            mk(
+                UsageProviderKind::Claude,
+                "/Users/demo/dev/wave",
+                1_000,
+                1.0,
+                "s1",
+            ),
+            mk(
+                UsageProviderKind::Codex,
+                "/Users/demo/dev/wave",
+                3_000,
+                3.0,
+                "s2",
+            ),
+            mk(
+                UsageProviderKind::Codex,
+                "/Users/demo/dev/codex-only",
+                5_000,
+                5.0,
+                "s3",
+            ),
+            mk(
+                UsageProviderKind::Claude,
+                "/Users/demo/dev/other",
+                2_000,
+                2.0,
+                "s4",
+            ),
         ];
         let rates = RateTable::built_in_fallback();
         let mut resolver = ProjectRootResolver::pure();
@@ -1889,14 +1914,17 @@ mod tests {
             &mut resolver,
         );
         // `all_projects` excludes hidden Codex provider too
-        assert_eq!(snap.all_projects.len(), 2);
+        assert_eq!(snap.view.all_projects.len(), 2);
         // `merged.projects` intersects active providers + selected_projects -> only `/Users/demo/dev/wave`
-        assert_eq!(snap.merged.projects.len(), 1);
-        assert_eq!(snap.merged.projects[0].project_key, "/Users/demo/dev/wave");
-        assert_eq!(snap.merged.projects[0].total_tokens, 1_000);
-        assert!((snap.merged.projects[0].cost_usd - 1.0).abs() < 1e-6);
-        assert!((snap.merged.projects[0].token_share - 1.0).abs() < 1e-6);
-        assert!((snap.merged.projects[0].cost_share - 1.0).abs() < 1e-6);
+        assert_eq!(snap.view.merged.projects.len(), 1);
+        assert_eq!(
+            snap.view.merged.projects[0].project_key,
+            "/Users/demo/dev/wave"
+        );
+        assert_eq!(snap.view.merged.projects[0].total_tokens, 1_000);
+        assert!((snap.view.merged.projects[0].cost_usd - 1.0).abs() < 1e-6);
+        assert!((snap.view.merged.projects[0].token_share - 1.0).abs() < 1e-6);
+        assert!((snap.view.merged.projects[0].cost_share - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1927,6 +1955,7 @@ mod tests {
             file_size: 100,
             mtime_ms: now_ms,
             next_offset: 100,
+            scanned_since_ms: 0,
             guard_hash: None,
             fingerprint: None,
             codex_state: None,
@@ -2018,6 +2047,7 @@ mod tests {
             file_size: 100,
             mtime_ms: now_ms,
             next_offset: 100,
+            scanned_since_ms: 0,
             guard_hash: None,
             fingerprint: None,
             codex_state: None,
@@ -2073,7 +2103,7 @@ mod tests {
             &providers_with_data,
             &mut resolver,
         );
-        assert_eq!(snap.merged.sessions, 2);
-        assert_eq!(snap.merged.total_tokens, 3_200);
+        assert_eq!(snap.view.merged.sessions, 2);
+        assert_eq!(snap.view.merged.total_tokens, 3_200);
     }
 }

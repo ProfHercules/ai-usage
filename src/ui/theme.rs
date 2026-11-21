@@ -13,7 +13,6 @@ pub const fn provider_palette_index(provider: UsageProviderKind) -> usize {
         UsageProviderKind::Grok => 4,
         UsageProviderKind::Pi => 5,
         UsageProviderKind::Muse => 6,
-        UsageProviderKind::Cursor => 7,
     }
 }
 
@@ -38,7 +37,7 @@ pub struct UsageTheme {
     pub seg_border: Color,
     pub row_hover: Color,
     pub accent: Color,
-    pub provider_palette: Option<[Color; 8]>,
+    pub provider_palette: Option<[Color; 7]>,
 }
 
 impl UsageTheme {
@@ -274,7 +273,6 @@ impl UsageTheme {
             UsageProviderKind::Grok => self.text.alpha(0.72),
             UsageProviderKind::Pi => hex("#4d9f8a").unwrap(),
             UsageProviderKind::Muse => hex("#0866ff").unwrap(),
-            UsageProviderKind::Cursor => hex("#8b8b8b").unwrap(),
         }
     }
 

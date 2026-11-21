@@ -320,9 +320,7 @@ pub fn build_project_picker<S: 'static>(
     if !query.is_empty() && !filtered.is_empty() {
         let match_count = filtered.len();
         let matching_keys: Vec<String> = filtered.iter().map(|p| p.project_key.clone()).collect();
-        let all_matched_selected = matching_keys
-            .iter()
-            .all(|k| selected_projects.contains(k));
+        let all_matched_selected = matching_keys.iter().all(|k| selected_projects.contains(k));
         action_pills = action_pills.child(
             row()
                 .key("project-picker-select-matches")
@@ -330,7 +328,11 @@ pub fn build_project_picker<S: 'static>(
                 .px(8.0)
                 .center()
                 .radius(6.0)
-                .fill(theme.accent.alpha(if all_matched_selected { 0.09 } else { 0.18 }))
+                .fill(
+                    theme
+                        .accent
+                        .alpha(if all_matched_selected { 0.09 } else { 0.18 }),
+                )
                 .border(
                     1.0,
                     theme
@@ -387,29 +389,20 @@ pub fn build_project_picker<S: 'static>(
     let mut rows_col = col().w_full().padding(6.0).gap(2.0);
     if all_projects.is_empty() {
         rows_col = rows_col.child(
-            row()
-                .w_full()
-                .py(28.0)
-                .center()
-                .child(
-                    text("No projects in this time range")
-                        .font(tnum(12.0, 400.0, 16.0))
-                        .color(theme.text_muted),
-                ),
+            row().w_full().py(28.0).center().child(
+                text("No projects in this time range")
+                    .font(tnum(12.0, 400.0, 16.0))
+                    .color(theme.text_muted),
+            ),
         );
     } else if filtered.is_empty() {
         rows_col = rows_col.child(
-            row()
-                .w_full()
-                .py(28.0)
-                .px(12.0)
-                .center()
-                .child(
-                    text(format!("No projects matching \"{query}\""))
-                        .font(tnum(12.0, 400.0, 16.0))
-                        .color(theme.text_muted)
-                        .truncate(),
-                ),
+            row().w_full().py(28.0).px(12.0).center().child(
+                text(format!("No projects matching \"{query}\""))
+                    .font(tnum(12.0, 400.0, 16.0))
+                    .color(theme.text_muted)
+                    .truncate(),
+            ),
         );
     } else {
         for proj in &filtered {
@@ -614,7 +607,13 @@ mod tests {
     use super::*;
     use crate::usage::types::{UsageProviderKind, UsageTokenTotals};
 
-    fn make_project(key: &str, name: &str, path: Option<&str>, tokens: u64, cost: f64) -> ProjectTotals {
+    fn make_project(
+        key: &str,
+        name: &str,
+        path: Option<&str>,
+        tokens: u64,
+        cost: f64,
+    ) -> ProjectTotals {
         ProjectTotals {
             project_key: key.to_string(),
             display_name: name.to_string(),
@@ -633,9 +632,21 @@ mod tests {
     #[test]
     fn breadcrumb_label_covers_empty_single_and_multi_selection() {
         let projects = vec![
-            make_project("/dev/wave-rewrite", "wave-rewrite", Some("~/dev/wave-rewrite"), 5_000, 120.0),
+            make_project(
+                "/dev/wave-rewrite",
+                "wave-rewrite",
+                Some("~/dev/wave-rewrite"),
+                5_000,
+                120.0,
+            ),
             make_project("/dev/wave", "wave", Some("~/dev/wave"), 3_000, 80.0),
-            make_project("/dev/re-wave", "re-wave", Some("~/dev/re-wave"), 1_000, 20.0),
+            make_project(
+                "/dev/re-wave",
+                "re-wave",
+                Some("~/dev/re-wave"),
+                1_000,
+                20.0,
+            ),
         ];
 
         let empty = BTreeSet::new();
@@ -651,13 +662,22 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        assert_eq!(project_breadcrumb_label(&multi, &projects), "wave-rewrite +2");
+        assert_eq!(
+            project_breadcrumb_label(&multi, &projects),
+            "wave-rewrite +2"
+        );
 
         // Fallback when selected project isn't in current window's `all_projects`
-        let unassigned: BTreeSet<String> = [UNASSIGNED_PROJECT_KEY.to_string()].into_iter().collect();
-        assert_eq!(project_breadcrumb_label(&unassigned, &projects), "Unassigned");
+        let unassigned: BTreeSet<String> =
+            [UNASSIGNED_PROJECT_KEY.to_string()].into_iter().collect();
+        assert_eq!(
+            project_breadcrumb_label(&unassigned, &projects),
+            "Unassigned"
+        );
 
-        let missing: BTreeSet<String> = ["/Users/alice/work/legacy-app".to_string()].into_iter().collect();
+        let missing: BTreeSet<String> = ["/Users/alice/work/legacy-app".to_string()]
+            .into_iter()
+            .collect();
         assert_eq!(project_breadcrumb_label(&missing, &projects), "legacy-app");
     }
 
@@ -670,8 +690,20 @@ mod tests {
             5_000,
             100.0,
         );
-        let wave = make_project("/Users/alice/dev/wave", "wave", Some("~/dev/wave"), 3_000, 60.0);
-        let re_wave = make_project("/Users/alice/labs/re-wave", "re-wave", Some("~/labs/re-wave"), 1_000, 20.0);
+        let wave = make_project(
+            "/Users/alice/dev/wave",
+            "wave",
+            Some("~/dev/wave"),
+            3_000,
+            60.0,
+        );
+        let re_wave = make_project(
+            "/Users/alice/labs/re-wave",
+            "re-wave",
+            Some("~/labs/re-wave"),
+            1_000,
+            20.0,
+        );
         let billing = make_project(
             "/Users/alice/work/billing-engine",
             "billing-engine",

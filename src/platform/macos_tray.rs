@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFont,
@@ -91,7 +93,10 @@ fn command_from_tag(tag: NSInteger) -> Option<TrayCommand> {
             .contains(&t) =>
         {
             let idx = (t - TAG_WINDOW_BASE) as usize;
-            MENU_WINDOW_PRESETS.get(idx).copied().map(TrayCommand::SetWindow)
+            MENU_WINDOW_PRESETS
+                .get(idx)
+                .copied()
+                .map(TrayCommand::SetWindow)
         }
         t if t == TAG_DISPLAY_BASE => Some(TrayCommand::SetTrayDisplay(TrayDisplayMode::TodayCost)),
         t if t == TAG_DISPLAY_BASE + 1 => {
@@ -219,9 +224,8 @@ impl MacTrayController {
         button.setToolTip(Some(&NSString::from_str("AI Usage")));
 
         // SAFETY: `NSFontWeightRegular` is an immutable AppKit constant linked from AppKit.
-        let font = NSFont::monospacedDigitSystemFontOfSize_weight(12.0, unsafe {
-            NSFontWeightRegular
-        });
+        let font =
+            NSFont::monospacedDigitSystemFontOfSize_weight(12.0, unsafe { NSFontWeightRegular });
         button.setFont(Some(&font));
 
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("AI Usage"));
@@ -277,7 +281,10 @@ impl MacTrayController {
         self.rebuild_menu(mtm, snap);
     }
 
-    fn status_item_screen_geometry(&self, mtm: MainThreadMarker) -> Option<(NSRect, NSRect, NSRect)> {
+    fn status_item_screen_geometry(
+        &self,
+        mtm: MainThreadMarker,
+    ) -> Option<(NSRect, NSRect, NSRect)> {
         let button = self.status_item.button(mtm)?;
         let btn_window = button.window()?;
         let rect_in_win = button.convertRect_toView(button.bounds(), None);
@@ -386,10 +393,8 @@ impl MacTrayController {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         // 3. Auto-Refresh submenu.
-        let refresh_menu = NSMenu::initWithTitle(
-            NSMenu::alloc(mtm),
-            &NSString::from_str("Auto-Refresh"),
-        );
+        let refresh_menu =
+            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Auto-Refresh"));
         refresh_menu.setAutoenablesItems(false);
         for &interval in AutoRefreshInterval::ALL {
             refresh_menu.addItem(&self.make_action_item(
@@ -437,10 +442,8 @@ impl MacTrayController {
         menu.addItem(&make_submenu_item(mtm, "Time Range", &range_menu));
 
         // 6. Menu Bar Display submenu.
-        let display_menu = NSMenu::initWithTitle(
-            NSMenu::alloc(mtm),
-            &NSString::from_str("Menu Bar Display"),
-        );
+        let display_menu =
+            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Menu Bar Display"));
         display_menu.setAutoenablesItems(false);
         for &mode in TrayDisplayMode::ALL {
             display_menu.addItem(&self.make_action_item(
@@ -547,11 +550,7 @@ fn make_disabled_row(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem>
     item
 }
 
-fn make_submenu_item(
-    mtm: MainThreadMarker,
-    title: &str,
-    submenu: &NSMenu,
-) -> Retained<NSMenuItem> {
+fn make_submenu_item(mtm: MainThreadMarker, title: &str, submenu: &NSMenu) -> Retained<NSMenuItem> {
     // SAFETY: Passing `None` as selector creates a standard submenu container item.
     let item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -572,8 +571,14 @@ mod tests {
 
     #[test]
     fn menu_action_tags_round_trip() {
-        assert_eq!(command_from_tag(TAG_SHOW_WINDOW), Some(TrayCommand::ShowWindow));
-        assert_eq!(command_from_tag(TAG_HIDE_WINDOW), Some(TrayCommand::HideWindow));
+        assert_eq!(
+            command_from_tag(TAG_SHOW_WINDOW),
+            Some(TrayCommand::ShowWindow)
+        );
+        assert_eq!(
+            command_from_tag(TAG_HIDE_WINDOW),
+            Some(TrayCommand::HideWindow)
+        );
         assert_eq!(command_from_tag(TAG_REFRESH), Some(TrayCommand::Refresh));
         assert_eq!(command_from_tag(TAG_QUIT), Some(TrayCommand::Quit));
         assert_eq!(

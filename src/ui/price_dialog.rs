@@ -5,6 +5,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, TextInput};
 
 use crate::usage::settings::ModelPriceOverride;
 
+use super::UsageApp;
 use super::theme::{UsageTheme, tnum};
 
 #[derive(Default)]
@@ -75,10 +76,8 @@ impl PriceDialogForm {
         let cr_str = self.cache_read_per_m.text.trim();
         let cw_str = self.cache_write_per_m.text.trim();
 
-        let has_any_price = !in_str.is_empty()
-            || !out_str.is_empty()
-            || !cr_str.is_empty()
-            || !cw_str.is_empty();
+        let has_any_price =
+            !in_str.is_empty() || !out_str.is_empty() || !cr_str.is_empty() || !cw_str.is_empty();
 
         let price = if has_any_price {
             let parse_num = |raw: &str, label: &str| -> Result<f64, String> {
@@ -119,21 +118,13 @@ impl PriceDialogForm {
     }
 }
 
-pub fn build_price_dialog<S: 'static>(
-    form: &PriceDialogForm,
-    overrides: &BTreeMap<String, ModelPriceOverride>,
-    aliases: &BTreeMap<String, String>,
-    theme: &UsageTheme,
-    layer: &mut Vec<El>,
-    get_form: fn(&mut S) -> &mut PriceDialogForm,
-    on_close: impl Fn(&mut S) + Clone + 'static,
-    on_save: impl Fn(&mut S) + 'static,
-    on_pick_existing: impl Fn(&mut S, String) + Clone + 'static,
-    on_delete_existing: impl Fn(&mut S, String) + Clone + 'static,
-) {
+pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<El>) {
+    let form = &state.price_form;
     if !form.open {
         return;
     }
+    let overrides = &state.settings.price_overrides;
+    let aliases = &state.settings.model_aliases;
 
     let field_label = |label: &str| {
         text(label)
@@ -150,7 +141,7 @@ pub fn build_price_dialog<S: 'static>(
             TextInput::new(&form.model)
                 .placeholder("e.g. claude-opus-5-5")
                 .width(None)
-                .on_edit(move |s: &mut S| &mut get_form(s).model)
+                .on_edit(|s: &mut UsageApp| &mut s.price_form.model)
                 .build(&theme.kit)
                 .key("price-model-input"),
         );
@@ -164,7 +155,7 @@ pub fn build_price_dialog<S: 'static>(
             TextInput::new(&form.alias_target)
                 .placeholder("e.g. claude-opus-4-6")
                 .width(None)
-                .on_edit(move |s: &mut S| &mut get_form(s).alias_target)
+                .on_edit(|s: &mut UsageApp| &mut s.price_form.alias_target)
                 .build(&theme.kit)
                 .key("price-alias-input"),
         );
@@ -182,7 +173,7 @@ pub fn build_price_dialog<S: 'static>(
                     TextInput::new(&form.input_per_m)
                         .placeholder("5.00")
                         .width(None)
-                        .on_edit(move |s: &mut S| &mut get_form(s).input_per_m)
+                        .on_edit(|s: &mut UsageApp| &mut s.price_form.input_per_m)
                         .build(&theme.kit)
                         .key("price-input-rate"),
                 ),
@@ -197,7 +188,7 @@ pub fn build_price_dialog<S: 'static>(
                     TextInput::new(&form.output_per_m)
                         .placeholder("25.00")
                         .width(None)
-                        .on_edit(move |s: &mut S| &mut get_form(s).output_per_m)
+                        .on_edit(|s: &mut UsageApp| &mut s.price_form.output_per_m)
                         .build(&theme.kit)
                         .key("price-output-rate"),
                 ),
@@ -212,7 +203,7 @@ pub fn build_price_dialog<S: 'static>(
                     TextInput::new(&form.cache_read_per_m)
                         .placeholder("0.50")
                         .width(None)
-                        .on_edit(move |s: &mut S| &mut get_form(s).cache_read_per_m)
+                        .on_edit(|s: &mut UsageApp| &mut s.price_form.cache_read_per_m)
                         .build(&theme.kit)
                         .key("price-cr-rate"),
                 ),
@@ -227,7 +218,7 @@ pub fn build_price_dialog<S: 'static>(
                     TextInput::new(&form.cache_write_per_m)
                         .placeholder("6.25")
                         .width(None)
-                        .on_edit(move |s: &mut S| &mut get_form(s).cache_write_per_m)
+                        .on_edit(|s: &mut UsageApp| &mut s.price_form.cache_write_per_m)
                         .build(&theme.kit)
                         .key("price-cw-rate"),
                 ),
@@ -236,7 +227,13 @@ pub fn build_price_dialog<S: 'static>(
     let mut form_col = col()
         .w_full()
         .gap(12.0)
-        .child(row().w_full().gap(10.0).child(model_input).child(alias_input))
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .child(model_input)
+                .child(alias_input),
+        )
         .child(rate_row);
 
     if let Some(ref err) = form.error {
@@ -248,25 +245,47 @@ pub fn build_price_dialog<S: 'static>(
     }
 
     form_col = form_col.child(
-        row()
-            .w_full()
-            .justify_end()
-            .gap(8.0)
-            .child(
-                Button::new("Save price / alias")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(on_save)
-                    .build(&theme.kit),
-            ),
+        row().w_full().justify_end().gap(8.0).child(
+            Button::new("Save price / alias")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut UsageApp| match s.price_form.parse_submission() {
+                    Ok((model, alias, price)) => {
+                        match alias {
+                            Some(target) => {
+                                s.settings.model_aliases.insert(model.clone(), target);
+                            }
+                            None => {
+                                s.settings.model_aliases.remove(&model);
+                            }
+                        }
+                        match price {
+                            Some(ov) => {
+                                s.settings.price_overrides.insert(model.clone(), ov);
+                            }
+                            None => {
+                                s.settings.price_overrides.remove(&model);
+                            }
+                        }
+                        s.save_settings_if_live();
+                        s.price_form.error = None;
+                        s.price_form.open_for(
+                            None,
+                            &s.settings.price_overrides,
+                            &s.settings.model_aliases,
+                        );
+                        s.recompute();
+                    }
+                    Err(msg) => {
+                        s.price_form.error = Some(msg);
+                    }
+                })
+                .build(&theme.kit),
+        ),
     );
 
     // Existing saved rules
-    let mut keys: Vec<String> = overrides
-        .keys()
-        .chain(aliases.keys())
-        .cloned()
-        .collect();
+    let mut keys: Vec<String> = overrides.keys().chain(aliases.keys()).cloned().collect();
     keys.sort();
     keys.dedup();
 
@@ -294,8 +313,6 @@ pub fn build_price_dialog<S: 'static>(
                     ov.input_per_million, ov.output_per_million
                 ));
             }
-            let pick_fn = on_pick_existing.clone();
-            let del_fn = on_delete_existing.clone();
             let n1 = name.clone();
             let n2 = name.clone();
             list_col = list_col.child(
@@ -333,14 +350,25 @@ pub fn build_price_dialog<S: 'static>(
                                 Button::new("Edit")
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
-                                    .on_press(move |s: &mut S| pick_fn(s, n1.clone()))
+                                    .on_press(move |s: &mut UsageApp| {
+                                        s.price_form.open_for(
+                                            Some(&n1),
+                                            &s.settings.price_overrides,
+                                            &s.settings.model_aliases,
+                                        );
+                                    })
                                     .build(&theme.kit),
                             )
                             .child(
                                 Button::new("Remove")
                                     .variant(ButtonVariant::Danger)
                                     .control_size(ControlSize::Small)
-                                    .on_press(move |s: &mut S| del_fn(s, n2.clone()))
+                                    .on_press(move |s: &mut UsageApp| {
+                                        s.settings.price_overrides.remove(&n2);
+                                        s.settings.model_aliases.remove(&n2);
+                                        s.save_settings_if_live();
+                                        s.recompute();
+                                    })
                                     .build(&theme.kit),
                             ),
                     ),
@@ -369,6 +397,6 @@ pub fn build_price_dialog<S: 'static>(
         .width(580.0)
         .fit()
         .child(body)
-        .on_close(on_close)
+        .on_close(|s: &mut UsageApp| s.price_form.open = false)
         .build(&theme.kit, layer);
 }

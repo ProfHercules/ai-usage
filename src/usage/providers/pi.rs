@@ -129,14 +129,25 @@ pub fn parse_pi_line(line: &str, state: &mut PiScanState) -> Vec<UsageRecord> {
                 .map(str::to_string);
             (
                 msg.usage,
-                msg.provider.as_deref().filter(|s| !s.is_empty()).map(str::to_string),
+                msg.provider
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 rm,
             )
         }
         "usage" | "compaction" | "branch_summary" => (
             entry.usage,
-            entry.provider.as_deref().filter(|s| !s.is_empty()).map(str::to_string),
-            entry.model.as_deref().filter(|s| !s.is_empty()).map(str::to_string),
+            entry
+                .provider
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            entry
+                .model
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         ),
         _ => return Vec::new(),
     };

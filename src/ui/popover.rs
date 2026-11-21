@@ -43,8 +43,6 @@ const POPOVER_WINDOW_PRESETS: [WindowPreset; 5] = [
 
 #[derive(Clone)]
 pub struct PopoverSnapshot {
-    #[allow(dead_code)]
-    pub theme: ThemePreset,
     pub metric: UsageMetric,
     pub chart_mode: ChartMode,
     pub window: UsageWindow,
@@ -74,7 +72,6 @@ impl Default for PopoverSnapshot {
         let periods = periods_for_window(&window);
         let hours = hours_for_window(&window);
         Self {
-            theme: ThemePreset::default(),
             metric: UsageMetric::Tokens,
             chart_mode: ChartMode::Periodic,
             window,
@@ -326,8 +323,14 @@ impl PopoverState {
             since_time_ms: None,
             until_time_ms: None,
         };
-        let today_buckets =
-            aggregate_records(&records, &today_window, &rates, None, &aliases, &mut resolver);
+        let today_buckets = aggregate_records(
+            &records,
+            &today_window,
+            &rates,
+            None,
+            &aliases,
+            &mut resolver,
+        );
         let today_merged = merge_buckets(&today_buckets, &Default::default(), |_| true);
 
         self.now_ms = demo_now;
@@ -335,7 +338,6 @@ impl PopoverState {
         self.appearance_override = Some(theme != ThemePreset::Light);
         self.contrast_override = Some(false);
         self.data = PopoverSnapshot {
-            theme,
             metric,
             chart_mode: ChartMode::Periodic,
             window,
@@ -471,8 +473,7 @@ pub fn popover_view(state: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
         card = card.min_h(530.0);
     }
 
-    el()
-        .key("popover-root")
+    el().key("popover-root")
         .w(POPOVER_WIDTH)
         .radius(16.0)
         .continuous_corners()
@@ -751,8 +752,7 @@ fn render_popover_hero(data: &PopoverSnapshot, glass: &GlassPalette) -> El {
 
     let mut today_label_row = row().center_y().gap(5.0);
     if today_has_activity {
-        today_label_row =
-            today_label_row.child(el().size(5.5, 5.5).radius(3.0).fill(glass.accent));
+        today_label_row = today_label_row.child(el().size(5.5, 5.5).radius(3.0).fill(glass.accent));
     }
     today_label_row = today_label_row.child(
         text("TODAY")
@@ -1267,11 +1267,7 @@ fn top_model_name(data: &PopoverSnapshot) -> Option<String> {
             .models
             .iter()
             .max_by(|a, b| a.cost_usd.total_cmp(&b.cost_usd)),
-        UsageMetric::Tokens => data
-            .merged
-            .models
-            .iter()
-            .max_by_key(|m| m.total_tokens),
+        UsageMetric::Tokens => data.merged.models.iter().max_by_key(|m| m.total_tokens),
     };
     best.map(|m| m.model.clone())
 }
@@ -1292,17 +1288,29 @@ fn short_sessions(count: u64) -> String {
 pub fn popover_scenes() -> &'static [(&'static str, fn(&mut PopoverState))] {
     &[
         ("demo", |s| {
-            s.load_demo(UsageMetric::Tokens, ThemePreset::IrisDark, WindowPreset::Days7);
+            s.load_demo(
+                UsageMetric::Tokens,
+                ThemePreset::IrisDark,
+                WindowPreset::Days7,
+            );
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
         }),
         ("demo-cost", |s| {
-            s.load_demo(UsageMetric::Cost, ThemePreset::IrisDark, WindowPreset::Days7);
+            s.load_demo(
+                UsageMetric::Cost,
+                ThemePreset::IrisDark,
+                WindowPreset::Days7,
+            );
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
         }),
         ("demo-hover", |s| {
-            s.load_demo(UsageMetric::Cost, ThemePreset::IrisDark, WindowPreset::Days7);
+            s.load_demo(
+                UsageMetric::Cost,
+                ThemePreset::IrisDark,
+                WindowPreset::Days7,
+            );
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
             s.hover = Some(ChartHover {
@@ -1312,7 +1320,11 @@ pub fn popover_scenes() -> &'static [(&'static str, fn(&mut PopoverState))] {
             });
         }),
         ("demo-24h", |s| {
-            s.load_demo(UsageMetric::Cost, ThemePreset::IrisDark, WindowPreset::Past24h);
+            s.load_demo(
+                UsageMetric::Cost,
+                ThemePreset::IrisDark,
+                WindowPreset::Past24h,
+            );
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
             let demo_now = s.now_ms;
@@ -1374,16 +1386,18 @@ pub fn popover_scenes() -> &'static [(&'static str, fn(&mut PopoverState))] {
                 &mut resolver,
             );
             s.data.merged = merge_buckets(&buckets, &Default::default(), |_| true);
-            s.data.active_providers = vec![
-                UsageProviderKind::Claude,
-                UsageProviderKind::Antigravity,
-            ];
+            s.data.active_providers =
+                vec![UsageProviderKind::Claude, UsageProviderKind::Antigravity];
             s.data.today_cost_usd = s.data.merged.cost_usd * 0.72;
             s.data.today_tokens = (s.data.merged.total_tokens as f64 * 0.72) as u64;
             s.data.today_sessions = 18;
         }),
         ("demo-menu", |s| {
-            s.load_demo(UsageMetric::Cost, ThemePreset::IrisDark, WindowPreset::Days7);
+            s.load_demo(
+                UsageMetric::Cost,
+                ThemePreset::IrisDark,
+                WindowPreset::Days7,
+            );
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
             s.menu_open = true;
@@ -1394,7 +1408,11 @@ pub fn popover_scenes() -> &'static [(&'static str, fn(&mut PopoverState))] {
             s.contrast_override = Some(false);
         }),
         ("demo-contrast", |s| {
-            s.load_demo(UsageMetric::Cost, ThemePreset::IrisDark, WindowPreset::Days7);
+            s.load_demo(
+                UsageMetric::Cost,
+                ThemePreset::IrisDark,
+                WindowPreset::Days7,
+            );
             s.appearance_override = Some(true);
             s.contrast_override = Some(true);
         }),
@@ -1404,7 +1422,11 @@ pub fn popover_scenes() -> &'static [(&'static str, fn(&mut PopoverState))] {
             s.contrast_override = Some(true);
         }),
         ("demo-empty", |s| {
-            s.load_demo(UsageMetric::Cost, ThemePreset::IrisDark, WindowPreset::Days7);
+            s.load_demo(
+                UsageMetric::Cost,
+                ThemePreset::IrisDark,
+                WindowPreset::Days7,
+            );
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
             s.data.merged = MergedUsage::default();
@@ -1428,7 +1450,12 @@ mod tests {
             "Refreshing usage…"
         );
         assert_eq!(
-            format_freshness_label(Some(now - 10_000), now, false, AutoRefreshInterval::Seconds30),
+            format_freshness_label(
+                Some(now - 10_000),
+                now,
+                false,
+                AutoRefreshInterval::Seconds30
+            ),
             "Updated just now · Auto 30s"
         );
         assert_eq!(

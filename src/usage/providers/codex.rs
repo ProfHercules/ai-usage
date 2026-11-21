@@ -83,7 +83,9 @@ pub struct CodexTokenUsage {
 
 impl CodexTokenUsage {
     fn is_valid(&self) -> bool {
-        self.cached_input_tokens.saturating_add(self.cache_write_input_tokens) <= self.input_tokens
+        self.cached_input_tokens
+            .saturating_add(self.cache_write_input_tokens)
+            <= self.input_tokens
             && self.reasoning_output_tokens <= self.output_tokens
             && self.total_tokens >= self.input_tokens.saturating_add(self.output_tokens)
     }
@@ -91,7 +93,9 @@ impl CodexTokenUsage {
     fn checked_sub(&self, other: &Self) -> Option<Self> {
         let diff = Self {
             input_tokens: self.input_tokens.checked_sub(other.input_tokens)?,
-            cached_input_tokens: self.cached_input_tokens.checked_sub(other.cached_input_tokens)?,
+            cached_input_tokens: self
+                .cached_input_tokens
+                .checked_sub(other.cached_input_tokens)?,
             cache_write_input_tokens: self
                 .cache_write_input_tokens
                 .checked_sub(other.cache_write_input_tokens)?,
@@ -107,7 +111,9 @@ impl CodexTokenUsage {
     fn checked_add(&self, other: &Self) -> Option<Self> {
         let sum = Self {
             input_tokens: self.input_tokens.checked_add(other.input_tokens)?,
-            cached_input_tokens: self.cached_input_tokens.checked_add(other.cached_input_tokens)?,
+            cached_input_tokens: self
+                .cached_input_tokens
+                .checked_add(other.cached_input_tokens)?,
             cache_write_input_tokens: self
                 .cache_write_input_tokens
                 .checked_add(other.cache_write_input_tokens)?,
@@ -285,7 +291,10 @@ fn rebase_usage(state: &mut CodexScanState, cumulative: CodexTokenUsage, timesta
     }
 }
 
-fn advance_usage(previous: Option<CodexTokenUsage>, last: CodexTokenUsage) -> Option<CodexTokenUsage> {
+fn advance_usage(
+    previous: Option<CodexTokenUsage>,
+    last: CodexTokenUsage,
+) -> Option<CodexTokenUsage> {
     match previous {
         None => Some(last),
         Some(prev) => prev.checked_add(&last),
@@ -698,7 +707,10 @@ mod tests {
         }
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].model, "gpt-6.2-astra");
-        assert_eq!(all[0].project.as_deref(), Some("/Users/alice/dev/codex-repo"));
+        assert_eq!(
+            all[0].project.as_deref(),
+            Some("/Users/alice/dev/codex-repo")
+        );
         assert_eq!(all[0].totals.uncached_input_tokens, 500);
         assert_eq!(all[0].totals.cached_input_tokens, 1500);
         assert_eq!(all[0].totals.output_tokens, 300);
@@ -743,10 +755,8 @@ mod tests {
 
     #[test]
     fn resolves_codex_sessions_and_archived_sessions_dirs() {
-        let fake_home = std::env::temp_dir().join(format!(
-            "ai_usage_codex_archived_{}",
-            std::process::id()
-        ));
+        let fake_home =
+            std::env::temp_dir().join(format!("ai_usage_codex_archived_{}", std::process::id()));
         let _ = fs::remove_dir_all(&fake_home);
         let sessions = fake_home.join(".codex").join("sessions");
         let archived = fake_home.join(".codex").join("archived_sessions");

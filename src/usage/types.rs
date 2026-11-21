@@ -13,7 +13,6 @@ pub enum UsageProviderKind {
     Grok,
     Pi,
     Muse,
-    Cursor,
 }
 
 impl UsageProviderKind {
@@ -36,7 +35,19 @@ impl UsageProviderKind {
             Self::Grok => "grok",
             Self::Pi => "pi",
             Self::Muse => "muse",
-            Self::Cursor => "cursor",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "claude" => Some(Self::Claude),
+            "antigravity" => Some(Self::Antigravity),
+            "codex" => Some(Self::Codex),
+            "opencode" => Some(Self::OpenCode),
+            "grok" => Some(Self::Grok),
+            "pi" => Some(Self::Pi),
+            "muse" => Some(Self::Muse),
+            _ => None,
         }
     }
 
@@ -49,7 +60,6 @@ impl UsageProviderKind {
             Self::Grok => "Grok Build",
             Self::Pi => "Pi",
             Self::Muse => "Muse Code",
-            Self::Cursor => "Cursor",
         }
     }
 }
@@ -463,4 +473,17 @@ impl MergedUsage {
     pub fn provider_totals(&self, provider: UsageProviderKind) -> Option<&ProviderTotals> {
         self.providers.iter().find(|p| p.provider == provider)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ViewData {
+    pub window: UsageWindow,
+    pub periods: Vec<String>,
+    pub hours: Vec<i64>,
+    pub buckets: Vec<UsageBucket>,
+    pub merged: MergedUsage,
+    pub all_projects: Vec<ProjectTotals>,
+    pub today_cost_usd: f64,
+    pub today_tokens: u64,
+    pub today_sessions: u64,
 }

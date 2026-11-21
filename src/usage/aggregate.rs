@@ -3,9 +3,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use super::format::{
-    HOUR_MS, LocalDayCache, month_key, parse_ymd, shorten_home_path,
-};
+use super::format::{HOUR_MS, LocalDayCache, month_key, parse_ymd, shorten_home_path};
 use super::pricing::{CostSource, RateTable, cache_savings_usd, price_usage};
 use super::project::ProjectRootResolver;
 use super::providers::antigravity::antigravity_rate_model;
@@ -90,10 +88,7 @@ fn smallest_grok_copy(held: &UsageRecord, copy: &UsageRecord) -> UsageRecord {
     merged
 }
 
-fn map_record_model(
-    mut record: UsageRecord,
-    aliases: &HashMap<String, String>,
-) -> UsageRecord {
+fn map_record_model(mut record: UsageRecord, aliases: &HashMap<String, String>) -> UsageRecord {
     let trimmed = record.model.trim();
     if let Some(target) = aliases.get(trimmed) {
         record.model = target.clone();
@@ -102,9 +97,7 @@ fn map_record_model(
                 let rm = antigravity_rate_model(target);
                 (rm != *target).then_some(rm)
             }
-            UsageProviderKind::Pi => target
-                .find('/')
-                .map(|idx| target[idx + 1..].to_string()),
+            UsageProviderKind::Pi => target.find('/').map(|idx| target[idx + 1..].to_string()),
             _ => None,
         };
     }
@@ -238,8 +231,6 @@ pub fn aggregate_records(
         accumulate_into_buckets(&mut buckets, bkey, &rec, rates, overrides);
     }
 
-    collapse_dot_dir_project_buckets(&mut buckets, project_resolver);
-
     buckets
         .into_values()
         .map(|b| UsageBucket {
@@ -272,23 +263,25 @@ fn accumulate_into_buckets(
     let priced = price_usage(rates, rec, overrides);
     let savings = cache_savings_usd(rates, rec, overrides);
 
-    let bucket = buckets.entry(bkey.clone()).or_insert_with(|| MutableBucket {
-        day: bkey.day,
-        hour_start_ms: bkey.hour_start_ms,
-        provider: bkey.provider,
-        model: bkey.model,
-        project: bkey.project,
-        totals: UsageTokenTotals::default(),
-        cost_usd: 0.0,
-        cache_savings_usd: 0.0,
-        category_cost: CategoryCost::default(),
-        speed_cost: SpeedCost::default(),
-        records: 0,
-        unpriced_records: 0,
-        unpriced_tokens: 0,
-        provider_reported_records: 0,
-        sessions: HashSet::new(),
-    });
+    let bucket = buckets
+        .entry(bkey.clone())
+        .or_insert_with(|| MutableBucket {
+            day: bkey.day,
+            hour_start_ms: bkey.hour_start_ms,
+            provider: bkey.provider,
+            model: bkey.model,
+            project: bkey.project,
+            totals: UsageTokenTotals::default(),
+            cost_usd: 0.0,
+            cache_savings_usd: 0.0,
+            category_cost: CategoryCost::default(),
+            speed_cost: SpeedCost::default(),
+            records: 0,
+            unpriced_records: 0,
+            unpriced_tokens: 0,
+            provider_reported_records: 0,
+            sessions: HashSet::new(),
+        });
 
     bucket.totals.add_assign(rec.totals);
     bucket.cost_usd += priced.cost_usd;
@@ -319,69 +312,6 @@ fn accumulate_into_buckets(
     }
     if !rec.session_id.is_empty() {
         bucket.sessions.insert(rec.session_id.clone());
-    }
-}
-
-fn collapse_dot_dir_project_buckets(
-    buckets: &mut HashMap<BucketKey, MutableBucket>,
-    resolver: &ProjectRootResolver,
-) {
-    let mut distinct: Vec<String> = buckets
-        .keys()
-        .filter_map(|k| k.project.as_ref())
-        .cloned()
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    if distinct.len() < 2 || !distinct.iter().any(|p| p.contains("/.")) {
-        return;
-    }
-    distinct.sort_by_key(|p| p.len());
-
-    let mut remap: HashMap<String, String> = HashMap::new();
-    for pk in &distinct {
-        for cand in &distinct {
-            if cand.len() >= pk.len() {
-                break;
-            }
-            if cand == "/" || resolver.is_home_path(cand) {
-                continue;
-            }
-            if pk.starts_with(cand.as_str())
-                && pk.as_bytes().get(cand.len()) == Some(&b'/')
-                && pk.as_bytes().get(cand.len() + 1) == Some(&b'.')
-            {
-                remap.insert(pk.clone(), cand.clone());
-                break;
-            }
-        }
-    }
-    if remap.is_empty() {
-        return;
-    }
-
-    let drained: Vec<(BucketKey, MutableBucket)> = buckets.drain().collect();
-    for (mut bkey, mut src) in drained {
-        if let Some(ref p) = bkey.project
-            && let Some(target) = remap.get(p)
-        {
-            bkey.project = Some(target.clone());
-            src.project = Some(target.clone());
-        }
-        if let Some(dst) = buckets.get_mut(&bkey) {
-            dst.totals.add_assign(src.totals);
-            dst.cost_usd += src.cost_usd;
-            dst.cache_savings_usd += src.cache_savings_usd;
-            dst.category_cost.add_assign(src.category_cost);
-            dst.speed_cost.add_assign(src.speed_cost);
-            dst.records += src.records;
-            dst.unpriced_records += src.unpriced_records;
-            dst.unpriced_tokens = dst.unpriced_tokens.saturating_add(src.unpriced_tokens);
-            dst.provider_reported_records += src.provider_reported_records;
-            dst.sessions.extend(src.sessions);
-        } else {
-            buckets.insert(bkey, src);
-        }
     }
 }
 
@@ -461,12 +391,14 @@ where
             .saturating_sub(bucket.unpriced_records);
         cost_quality.model_priced_records += priced_by_model;
 
-        let prov = by_provider.entry(bucket.provider).or_insert_with(|| ProvAcc {
-            cost_usd: 0.0,
-            total_tokens: 0,
-            records: 0,
-            sessions: HashSet::new(),
-        });
+        let prov = by_provider
+            .entry(bucket.provider)
+            .or_insert_with(|| ProvAcc {
+                cost_usd: 0.0,
+                total_tokens: 0,
+                records: 0,
+                sessions: HashSet::new(),
+            });
         prov.cost_usd += bucket.cost_usd;
         prov.total_tokens = prov.total_tokens.saturating_add(b_tokens);
         prov.records += bucket.records;
@@ -743,7 +675,14 @@ mod tests {
         r2.totals.cached_input_tokens = 1200;
 
         let mut resolver = ProjectRootResolver::pure();
-        let buckets = aggregate_records(&[r1, r2], &window, &rates, None, &HashMap::new(), &mut resolver);
+        let buckets = aggregate_records(
+            &[r1, r2],
+            &window,
+            &rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
         let merged = merge_buckets(&buckets, &BTreeSet::new(), |_| true);
         assert_eq!(merged.records, 1);
         assert_eq!(merged.totals.output_tokens, 250);
@@ -787,7 +726,14 @@ mod tests {
         ];
 
         let mut resolver = ProjectRootResolver::pure();
-        let buckets = aggregate_records(&records, &window, &rates, None, &HashMap::new(), &mut resolver);
+        let buckets = aggregate_records(
+            &records,
+            &window,
+            &rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
         let merged = merge_buckets(&buckets, &BTreeSet::new(), |_| true);
         assert_eq!(merged.projects.len(), 4);
         assert_eq!(merged.projects[0].display_name, "dev/app");
@@ -883,10 +829,8 @@ mod tests {
             .timestamp_millis();
         let window = make_window(WindowPreset::Days7, now_ms, None, None, None);
         let rates = RateTable::built_in_fallback();
-        let mut resolver = ProjectRootResolver::with_home(
-            Some(std::path::PathBuf::from("/Users/alice")),
-            false,
-        );
+        let mut resolver =
+            ProjectRootResolver::with_home(Some(std::path::PathBuf::from("/Users/alice")), false);
 
         let old_ts = now_ms - 40 * 86_400_000;
         let in_win_ts = now_ms - 10_000;
@@ -925,7 +869,14 @@ mod tests {
             ),
         ];
 
-        let buckets = aggregate_records(&records, &window, &rates, None, &HashMap::new(), &mut resolver);
+        let buckets = aggregate_records(
+            &records,
+            &window,
+            &rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
         let merged = merge_buckets(&buckets, &BTreeSet::new(), |_| true);
         assert_eq!(merged.records, 3);
         assert_eq!(merged.projects.len(), 1);

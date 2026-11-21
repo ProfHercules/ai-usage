@@ -22,13 +22,11 @@ use rune_kit::{Menu, MenuItem, root as kit_root};
 
 use crate::platform::{MacTrayController, TrayCommand, TraySnapshot};
 use crate::usage::aggregate::{aggregate_records, merge_buckets, resolve_model_aliases};
-use crate::usage::demo::{
-    demo_6m_records, demo_6m_window, demo_rates, demo_statuses, demo_window,
-};
+use crate::usage::demo::{demo_6m_records, demo_6m_window, demo_rates, demo_statuses, demo_window};
 use crate::usage::format::{
     format_count, format_day_short_with_year, format_hour_short, format_month_short,
-    format_percent, format_tokens, format_tokens_f64, format_usd, format_week_short,
-    local_day_string, make_window, window_range_label,
+    format_percent, format_tokens, format_tokens_f64, format_usd, format_week_short, local_today,
+    make_window, window_range_label,
 };
 use crate::usage::pricing::RateTable;
 use crate::usage::project::ProjectRootResolver;
@@ -40,16 +38,16 @@ use crate::usage::settings::{
     AppSettings, AutoRefreshInterval, SavedWindowPlacement, ThemePreset, TrayDisplayMode,
 };
 use crate::usage::types::{
-    BreakdownMode, ChartMode, ChartResolution, MergedUsage, ProjectTotals, ProviderSourceState,
-    ProviderSourceStatus, UNASSIGNED_PROJECT_KEY, UsageBucket, UsageMetric, UsageProviderKind,
-    UsageRecord, UsageWindow, WindowPreset,
+    BreakdownMode, ChartMode, ChartResolution, MergedUsage, ProviderSourceState,
+    ProviderSourceStatus, UNASSIGNED_PROJECT_KEY, UsageMetric, UsageProviderKind, UsageRecord,
+    UsageWindow, ViewData, WindowPreset,
 };
 
 use self::chart::{ChartHover, ChartPeriods, ChartProps, render_provider_chart};
 use self::custom_range_dialog::{CustomRangeForm, build_custom_range_dialog};
 use self::icons::{
-    ANTIGRAVITY_PNG_BYTES, CHEVRON_DOWN_ICON, CLOSE_ICON, FOLDER_ICON, PALETTE_ICON,
-    REFRESH_ICON, SLIDERS_ICON, provider_icon_el,
+    ANTIGRAVITY_PNG_BYTES, CHEVRON_DOWN_ICON, CLOSE_ICON, FOLDER_ICON, PALETTE_ICON, REFRESH_ICON,
+    SLIDERS_ICON, provider_icon_el,
 };
 use self::model_dialog::{build_model_dialog, render_speed_premium};
 use self::popover::{POPOVER_WIDTH, PopoverSnapshot, PopoverState};
@@ -60,8 +58,7 @@ use self::theme::{UsageTheme, tnum};
 
 pub struct UsageApp {
     pub settings: AppSettings,
-    pub window: UsageWindow,
-    pub breakdown: BreakdownMode,
+    pub view: ViewData,
     pub is_scanning: bool,
     pub has_scanned_once: bool,
     pub has_hydrated_data: bool,
@@ -73,16 +70,8 @@ pub struct UsageApp {
     pub demo_records: Vec<UsageRecord>,
     pub statuses: Vec<ProviderSourceStatus>,
     pub rates: Arc<RateTable>,
-    pub buckets: Vec<UsageBucket>,
-    pub merged: MergedUsage,
-    pub all_projects: Vec<ProjectTotals>,
     pub earliest_record_ms: Option<i64>,
     pub providers_with_data: BTreeSet<UsageProviderKind>,
-    pub periods: Vec<String>,
-    pub hours: Vec<i64>,
-    pub today_cost_usd: f64,
-    pub today_tokens: u64,
-    pub today_sessions: u64,
 
     // Rebuilding / shimmer state
     pub pending_query_gen: u64,
@@ -94,7 +83,6 @@ pub struct UsageApp {
     pub project_picker: ProjectPickerState,
     pub provider_menu_open: bool,
     pub theme_menu_open: bool,
-    pub selected_projects: BTreeSet<String>,
     pub selected_model: Option<(UsageProviderKind, String)>,
     pub price_form: PriceDialogForm,
     pub custom_range_form: CustomRangeForm,
@@ -146,16 +134,23 @@ impl UsageApp {
         );
         let periods = periods_for_window(&window);
         let hours = hours_for_window(&window);
-        let breakdown = settings.breakdown;
-        let selected_projects = settings.selected_projects.clone();
         let (popover_app_handle, popover_window_handle) = match popover_handles {
             Some((ah, wh)) => (Some(ah), Some(wh)),
             None => (None, None),
         };
         Self {
             settings,
-            window,
-            breakdown,
+            view: ViewData {
+                window,
+                periods,
+                hours,
+                buckets: Vec::new(),
+                merged: MergedUsage::default(),
+                all_projects: Vec::new(),
+                today_cost_usd: 0.0,
+                today_tokens: 0,
+                today_sessions: 0,
+            },
             is_scanning: false,
             has_scanned_once: false,
             has_hydrated_data: false,
@@ -167,16 +162,8 @@ impl UsageApp {
             demo_records: Vec::new(),
             statuses: Vec::new(),
             rates: Arc::new(RateTable::built_in_fallback()),
-            buckets: Vec::new(),
-            merged: MergedUsage::default(),
-            all_projects: Vec::new(),
             earliest_record_ms: None,
             providers_with_data: BTreeSet::new(),
-            periods,
-            hours,
-            today_cost_usd: 0.0,
-            today_tokens: 0,
-            today_sessions: 0,
             pending_query_gen: 0,
             applied_query_gen: 0,
             anim_phase: 0.0,
@@ -184,7 +171,6 @@ impl UsageApp {
             project_picker: ProjectPickerState::default(),
             provider_menu_open: false,
             theme_menu_open: false,
-            selected_projects,
             selected_model: None,
             price_form: PriceDialogForm::default(),
             custom_range_form: CustomRangeForm::default(),
@@ -212,7 +198,7 @@ impl UsageApp {
         self.pending_query_gen > self.applied_query_gen
     }
 
-    fn save_settings_if_live(&self) {
+    pub(super) fn save_settings_if_live(&self) {
         if !self.demo_mode && !rune::tooling::is_headless() {
             self.settings.save();
         }
@@ -256,10 +242,10 @@ impl UsageApp {
 
     fn tray_filter_label(&self) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
-        if !self.selected_projects.is_empty() {
+        if !self.settings.selected_projects.is_empty() {
             parts.push(project_breadcrumb_label(
-                &self.selected_projects,
-                &self.all_projects,
+                &self.settings.selected_projects,
+                &self.view.all_projects,
             ));
         }
         if !self.settings.hidden_providers.is_empty() {
@@ -285,7 +271,7 @@ impl UsageApp {
             .into_iter()
             .take(3)
             .filter_map(|p| {
-                let pt = self.merged.provider_totals(p)?;
+                let pt = self.view.merged.provider_totals(p)?;
                 let value = match self.settings.metric {
                     UsageMetric::Cost => format_usd(pt.cost_usd),
                     UsageMetric::Tokens => format_tokens(pt.total_tokens),
@@ -295,19 +281,19 @@ impl UsageApp {
             .collect();
 
         let window_label = if self.settings.window == WindowPreset::Custom {
-            window_range_label(&self.window)
+            window_range_label(&self.view.window)
         } else {
             self.settings.window.short_label().to_string()
         };
 
         TraySnapshot {
-            today_cost_usd: self.today_cost_usd,
-            today_tokens: self.today_tokens,
-            today_sessions: self.today_sessions,
+            today_cost_usd: self.view.today_cost_usd,
+            today_tokens: self.view.today_tokens,
+            today_sessions: self.view.today_sessions,
             window_label,
-            window_cost_usd: self.merged.cost_usd,
-            window_tokens: self.merged.total_tokens,
-            window_sessions: self.merged.sessions,
+            window_cost_usd: self.view.merged.cost_usd,
+            window_tokens: self.view.merged.total_tokens,
+            window_sessions: self.view.merged.sessions,
             filter_label: self.tray_filter_label(),
             top_providers,
             is_scanning: self.is_scanning,
@@ -331,17 +317,16 @@ impl UsageApp {
 
     fn build_popover_snapshot(&self) -> PopoverSnapshot {
         PopoverSnapshot {
-            theme: self.settings.theme,
             metric: self.settings.metric,
             chart_mode: self.settings.chart_mode,
-            window: self.window.clone(),
-            periods: self.periods.clone(),
-            hours: self.hours.clone(),
-            merged: self.merged.clone(),
+            window: self.view.window.clone(),
+            periods: self.view.periods.clone(),
+            hours: self.view.hours.clone(),
+            merged: self.view.merged.clone(),
             active_providers: self.active_providers_ranked(),
-            today_cost_usd: self.today_cost_usd,
-            today_tokens: self.today_tokens,
-            today_sessions: self.today_sessions,
+            today_cost_usd: self.view.today_cost_usd,
+            today_tokens: self.view.today_tokens,
+            today_sessions: self.view.today_sessions,
             filter_label: self.tray_filter_label(),
             tray_display: self.settings.tray_display,
             auto_refresh: self.settings.auto_refresh,
@@ -378,7 +363,8 @@ impl UsageApp {
             p.is_open = true;
             p.menu_open = false;
         });
-        if let (Some(tray), Some(pop_wh)) = (self.tray.as_ref(), self.popover_window_handle.as_ref())
+        if let (Some(tray), Some(pop_wh)) =
+            (self.tray.as_ref(), self.popover_window_handle.as_ref())
         {
             tray.position_popover(pop_wh, f64::from(POPOVER_WIDTH));
         }
@@ -432,8 +418,7 @@ impl UsageApp {
             .as_ref()
             .is_some_and(|t| t.is_mouse_in_status_item());
         if clicked_status_item {
-            self.suppress_popover_toggle_until =
-                Some(Instant::now() + Duration::from_millis(650));
+            self.suppress_popover_toggle_until = Some(Instant::now() + Duration::from_millis(650));
         }
         self.hide_popover();
     }
@@ -522,11 +507,8 @@ impl UsageApp {
                 state.tray = Some(tray);
             }
 
-            let worker = spawn_compute_worker(
-                state.current_query(),
-                state.mailbox.clone(),
-                waker.clone(),
-            );
+            let worker =
+                spawn_compute_worker(state.current_query(), state.mailbox.clone(), waker.clone());
             let scanner = spawn_background_scanner(
                 state.settings.auto_refresh,
                 state.settings.retention_days,
@@ -558,10 +540,10 @@ impl UsageApp {
         self.settings.window = WindowPreset::Days7;
         self.settings.ui_scale = 1.15;
         self.settings.hidden_providers.clear();
-        self.breakdown = BreakdownMode::Model;
-        self.selected_projects.clear();
+        self.settings.breakdown = BreakdownMode::Model;
+        self.settings.selected_projects.clear();
         self.project_picker.close();
-        self.window = demo_window();
+        self.view.window = demo_window();
         self.demo_records = demo_6m_records();
         self.statuses = demo_statuses();
         self.rates = Arc::new(demo_rates());
@@ -575,17 +557,17 @@ impl UsageApp {
             custom_since_day: self.settings.custom_since_day.clone(),
             custom_until_day: self.settings.custom_until_day.clone(),
             hidden_providers: self.settings.hidden_providers.clone(),
-            selected_projects: self.selected_projects.clone(),
+            selected_projects: self.settings.selected_projects.clone(),
             price_overrides: self.settings.price_overrides.clone(),
             model_aliases: self.settings.model_aliases.clone(),
         }
     }
 
-    fn earliest_record_ms(&self) -> Option<i64> {
+    pub(super) fn earliest_record_ms(&self) -> Option<i64> {
         self.earliest_record_ms
     }
 
-    fn reference_now_ms(&self) -> i64 {
+    pub(super) fn reference_now_ms(&self) -> i64 {
         if self.demo_mode {
             Utc.from_utc_datetime(
                 &NaiveDate::from_ymd_opt(2026, 11, 20)
@@ -599,8 +581,8 @@ impl UsageApp {
         }
     }
 
-    fn rebuild_window(&mut self, now_ms: i64) {
-        self.window = make_window(
+    fn rebuild_demo_window(&mut self, now_ms: i64) {
+        self.view.window = make_window(
             self.settings.window,
             now_ms,
             self.earliest_record_ms(),
@@ -616,11 +598,8 @@ impl UsageApp {
         let worker_tx = match self.worker {
             Some(ref w) => w.sender(),
             None => {
-                let w = spawn_compute_worker(
-                    self.current_query(),
-                    self.mailbox.clone(),
-                    waker.clone(),
-                );
+                let w =
+                    spawn_compute_worker(self.current_query(), self.mailbox.clone(), waker.clone());
                 let tx = w.sender();
                 self.worker = Some(w);
                 tx
@@ -695,17 +674,9 @@ impl UsageApp {
         }
 
         if let Some(snap) = snapshot {
-            state.window = snap.window;
-            state.periods = snap.periods;
-            state.hours = snap.hours;
-            state.buckets = snap.buckets;
-            state.merged = snap.merged;
-            state.all_projects = snap.all_projects;
+            state.view = snap.view;
             state.earliest_record_ms = snap.earliest_record_ms;
             state.providers_with_data = snap.providers_with_data;
-            state.today_cost_usd = snap.today_cost_usd;
-            state.today_tokens = snap.today_tokens;
-            state.today_sessions = snap.today_sessions;
             state.applied_query_gen = state.applied_query_gen.max(snap.query_gen);
             if snap.has_records {
                 state.has_hydrated_data = true;
@@ -717,13 +688,13 @@ impl UsageApp {
 
         if let Some(done) = completed {
             state.last_refreshed_at_ms = Some(done.scanned_at_ms);
-            if !done.silent && done.scan_id == state.active_scan_id {
+            if !done.silent && done.scan_id >= state.active_scan_id {
                 state.is_scanning = false;
                 state.scan_active_provider = None;
                 state.scan_scanned_files = 0;
                 state.scan_total_files = 0;
             }
-            if done.silent || done.scan_id == state.active_scan_id {
+            if done.silent || done.scan_id >= state.active_scan_id {
                 state.has_scanned_once = true;
                 state.has_hydrated_data = true;
                 state.statuses = done.statuses;
@@ -747,14 +718,18 @@ impl UsageApp {
     }
 
     fn remerge_current_buckets(&mut self) {
-        let unfiltered = merge_buckets(&self.buckets, &self.settings.hidden_providers, |_| true);
-        self.all_projects = unfiltered.projects;
-        self.merged = merge_buckets(&self.buckets, &self.settings.hidden_providers, |b| {
-            self.selected_projects.is_empty()
-                || self
-                    .selected_projects
-                    .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
+        let unfiltered = merge_buckets(&self.view.buckets, &self.settings.hidden_providers, |_| {
+            true
         });
+        self.view.all_projects = unfiltered.projects;
+        self.view.merged =
+            merge_buckets(&self.view.buckets, &self.settings.hidden_providers, |b| {
+                self.settings.selected_projects.is_empty()
+                    || self
+                        .settings
+                        .selected_projects
+                        .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
+            });
     }
 
     pub fn recompute(&mut self) {
@@ -768,44 +743,74 @@ impl UsageApp {
 
         self.earliest_record_ms = self.demo_records.iter().map(|r| r.timestamp_ms).min();
         self.providers_with_data = self.demo_records.iter().map(|r| r.provider).collect();
-        self.periods = periods_for_window(&self.window);
-        self.hours = hours_for_window(&self.window);
+        self.view.periods = periods_for_window(&self.view.window);
+        self.view.hours = hours_for_window(&self.view.window);
+        let aliases = resolve_model_aliases(&self.settings.model_aliases);
         let overrides = if self.settings.price_overrides.is_empty() {
             None
         } else {
-            Some(RateTable::from_overrides(&self.settings.price_overrides))
+            Some(RateTable::from_overrides_with_base(
+                &self.settings.price_overrides,
+                &self.rates,
+                &aliases,
+            ))
         };
-        let aliases = resolve_model_aliases(&self.settings.model_aliases);
         let mut resolver = ProjectRootResolver::pure();
-        self.buckets = aggregate_records(
+        self.view.buckets = aggregate_records(
             &self.demo_records,
-            &self.window,
+            &self.view.window,
             &self.rates,
             overrides.as_ref(),
             &aliases,
             &mut resolver,
         );
         self.remerge_current_buckets();
+
+        let today_str = local_today(self.reference_now_ms())
+            .format("%Y-%m-%d")
+            .to_string();
+        let today_window = UsageWindow {
+            preset: WindowPreset::Custom,
+            resolution: ChartResolution::Day,
+            since_day: today_str.clone(),
+            until_day: today_str,
+            since_time_ms: None,
+            until_time_ms: None,
+        };
+        let today_buckets = aggregate_records(
+            &self.demo_records,
+            &today_window,
+            &self.rates,
+            overrides.as_ref(),
+            &aliases,
+            &mut resolver,
+        );
+        let today_merged = merge_buckets(&today_buckets, &self.settings.hidden_providers, |b| {
+            self.settings.selected_projects.is_empty()
+                || self
+                    .settings
+                    .selected_projects
+                    .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
+        });
+        self.view.today_cost_usd = today_merged.cost_usd;
+        self.view.today_tokens = today_merged.total_tokens;
+        self.view.today_sessions = today_merged.sessions;
     }
 
     pub fn select_window(&mut self, preset: WindowPreset) {
         if preset == WindowPreset::Custom {
             self.custom_range_form
-                .open_with(&self.window.since_day, &self.window.until_day);
+                .open_with(&self.view.window.since_day, &self.view.window.until_day);
             return;
         }
         self.settings.window = preset;
         if !self.demo_mode {
             self.save_settings_if_live();
-            let now_ms = Utc::now().timestamp_millis();
-            self.rebuild_window(now_ms);
-            self.periods = periods_for_window(&self.window);
-            self.hours = hours_for_window(&self.window);
         } else if preset == WindowPreset::Days7 {
-            self.window = demo_window();
+            self.view.window = demo_window();
         } else {
             let now_ms = self.reference_now_ms();
-            self.rebuild_window(now_ms);
+            self.rebuild_demo_window(now_ms);
         }
         self.main_chart_hover = None;
         self.recompute();
@@ -819,17 +824,16 @@ impl UsageApp {
         self.custom_range_form.open = false;
         self.custom_range_form.error = None;
         self.save_settings_if_live();
-        let now_ms = self.reference_now_ms();
-        self.rebuild_window(now_ms);
-        self.periods = periods_for_window(&self.window);
-        self.hours = hours_for_window(&self.window);
+        if self.demo_mode {
+            let now_ms = self.reference_now_ms();
+            self.rebuild_demo_window(now_ms);
+        }
         self.main_chart_hover = None;
         self.recompute();
         self.sync_tray();
     }
 
     fn commit_project_selection(&mut self) {
-        self.settings.selected_projects = self.selected_projects.clone();
         self.save_settings_if_live();
         self.main_chart_hover = None;
         if !self.demo_mode {
@@ -840,37 +844,36 @@ impl UsageApp {
     }
 
     pub fn toggle_project(&mut self, project_key: String) {
-        if !self.selected_projects.remove(&project_key) {
-            self.selected_projects.insert(project_key);
+        if !self.settings.selected_projects.remove(&project_key) {
+            self.settings.selected_projects.insert(project_key);
         }
         self.commit_project_selection();
     }
 
     pub fn solo_project(&mut self, project_key: String) {
-        self.selected_projects.clear();
-        self.selected_projects.insert(project_key);
+        self.settings.selected_projects.clear();
+        self.settings.selected_projects.insert(project_key);
         self.project_picker.close();
         self.commit_project_selection();
     }
 
     pub fn select_projects_many(&mut self, keys: Vec<String>) {
         for key in keys {
-            self.selected_projects.insert(key);
+            self.settings.selected_projects.insert(key);
         }
         self.commit_project_selection();
     }
 
     pub fn clear_projects(&mut self) {
-        if self.selected_projects.is_empty() {
+        if self.settings.selected_projects.is_empty() {
             return;
         }
-        self.selected_projects.clear();
+        self.settings.selected_projects.clear();
         self.commit_project_selection();
     }
 
     pub fn select_breakdown(&mut self, mode: BreakdownMode) {
-        if self.breakdown != mode {
-            self.breakdown = mode;
+        if self.settings.breakdown != mode {
             self.settings.breakdown = mode;
             self.save_settings_if_live();
         }
@@ -949,6 +952,7 @@ impl UsageApp {
 
     pub fn active_providers_ranked(&self) -> Vec<UsageProviderKind> {
         let mut active: Vec<UsageProviderKind> = self
+            .view
             .merged
             .providers
             .iter()
@@ -956,8 +960,8 @@ impl UsageApp {
             .map(|p| p.provider)
             .collect();
         active.sort_by(|a, b| {
-            let pa = self.merged.provider_totals(*a);
-            let pb = self.merged.provider_totals(*b);
+            let pa = self.view.merged.provider_totals(*a);
+            let pb = self.view.merged.provider_totals(*b);
             match self.settings.metric {
                 UsageMetric::Tokens => pb
                     .map_or(0, |p| p.total_tokens)
@@ -1045,9 +1049,7 @@ impl UsageApp {
             state.adjust_zoom(-0.10);
             return true;
         }
-        if ev.is_command('0')
-            || (cmd_or_ctrl && matches!(&ev.key, Key::Text(s) if s == "0"))
-        {
+        if ev.is_command('0') || (cmd_or_ctrl && matches!(&ev.key, Key::Text(s) if s == "0")) {
             state.set_zoom(1.15);
             return true;
         }
@@ -1135,8 +1137,8 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
     // Mount multi-select Project Picker popover if open
     build_project_picker(
         &state.project_picker,
-        &state.all_projects,
-        &state.selected_projects,
+        &state.view.all_projects,
+        &state.settings.selected_projects,
         state.settings.metric,
         "proj-trigger",
         state.antigravity_img.as_ref(),
@@ -1153,6 +1155,7 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
     // Mount Model Detail Dialog if open
     if let Some((prov, ref model_name)) = state.selected_model
         && let Some(model) = state
+            .view
             .merged
             .models
             .iter()
@@ -1161,11 +1164,11 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
         let open_model = model.model.clone();
         build_model_dialog(
             model,
-            &state.buckets,
-            &state.selected_projects,
-            &state.window,
-            &state.periods,
-            &state.hours,
+            &state.view.buckets,
+            &state.settings.selected_projects,
+            &state.view.window,
+            &state.view.periods,
+            &state.view.hours,
             state.settings.metric,
             state.settings.chart_mode,
             modal_plot_w,
@@ -1201,84 +1204,8 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
         );
     }
 
-    // Mount Custom Date Range Dialog if open
-    if state.custom_range_form.open {
-        let now_ms = state.reference_now_ms();
-        let earliest_day = state.earliest_record_ms().map(local_day_string);
-        build_custom_range_dialog(
-            &state.custom_range_form,
-            now_ms,
-            earliest_day.as_deref(),
-            &theme,
-            &mut layer,
-            |s: &mut UsageApp| &mut s.custom_range_form,
-            |s: &mut UsageApp| {
-                s.custom_range_form.open = false;
-                s.custom_range_form.error = None;
-            },
-            |s: &mut UsageApp| match s.custom_range_form.parse_dates() {
-                Ok((since_day, until_day)) => s.apply_custom_range(since_day, until_day),
-                Err(msg) => s.custom_range_form.error = Some(msg),
-            },
-        );
-    }
-
-    // Mount Custom Model Prices Dialog if open
-    build_price_dialog(
-        &state.price_form,
-        &state.settings.price_overrides,
-        &state.settings.model_aliases,
-        &theme,
-        &mut layer,
-        |s: &mut UsageApp| &mut s.price_form,
-        |s: &mut UsageApp| {
-            s.price_form.open = false;
-        },
-        |s: &mut UsageApp| match s.price_form.parse_submission() {
-            Ok((model, alias, price)) => {
-                match alias {
-                    Some(target) => {
-                        s.settings.model_aliases.insert(model.clone(), target);
-                    }
-                    None => {
-                        s.settings.model_aliases.remove(&model);
-                    }
-                }
-                match price {
-                    Some(ov) => {
-                        s.settings.price_overrides.insert(model.clone(), ov);
-                    }
-                    None => {
-                        s.settings.price_overrides.remove(&model);
-                    }
-                }
-                s.save_settings_if_live();
-                s.price_form.error = None;
-                s.price_form.open_for(
-                    None,
-                    &s.settings.price_overrides,
-                    &s.settings.model_aliases,
-                );
-                s.recompute();
-            }
-            Err(msg) => {
-                s.price_form.error = Some(msg);
-            }
-        },
-        |s: &mut UsageApp, name| {
-            s.price_form.open_for(
-                Some(&name),
-                &s.settings.price_overrides,
-                &s.settings.model_aliases,
-            );
-        },
-        |s: &mut UsageApp, name| {
-            s.settings.price_overrides.remove(&name);
-            s.settings.model_aliases.remove(&name);
-            s.save_settings_if_live();
-            s.recompute();
-        },
-    );
+    build_custom_range_dialog(state, &theme, &mut layer);
+    build_price_dialog(state, &theme, &mut layer);
 
     let scroll_area = col()
         .key("usage-scroll")
@@ -1337,9 +1264,7 @@ fn render_segmented_pills_styled<S: 'static>(
                     .color(if active { theme.text } else { theme.text_muted }),
             );
         if active {
-            pill = pill
-                .fill(theme.seg_active)
-                .border(1.0, theme.seg_border);
+            pill = pill.fill(theme.seg_active).border(1.0, theme.seg_border);
         } else {
             pill = pill.hover(theme.row_hover);
         }
@@ -1423,11 +1348,8 @@ fn render_header(
             .icon(&SLIDERS_ICON)
             .on_select(|s: &mut UsageApp| {
                 s.env_menu_open = false;
-                s.price_form.open_for(
-                    None,
-                    &s.settings.price_overrides,
-                    &s.settings.model_aliases,
-                );
+                s.price_form
+                    .open_for(None, &s.settings.price_overrides, &s.settings.model_aliases);
             }),
     );
 
@@ -1459,8 +1381,9 @@ fn render_header(
     let env_el = env_menu.build(&theme.kit, layer);
 
     // Multi-select Project Picker trigger
-    let proj_label = project_breadcrumb_label(&state.selected_projects, &state.all_projects);
-    let proj_active = !state.selected_projects.is_empty();
+    let proj_label =
+        project_breadcrumb_label(&state.settings.selected_projects, &state.view.all_projects);
+    let proj_active = !state.settings.selected_projects.is_empty();
     let proj_el = row()
         .key("proj-trigger")
         .h(26.0)
@@ -1651,7 +1574,7 @@ fn render_header(
     let period_seg = render_segmented_pills_styled(
         "period-seg",
         &period_labels,
-        state.window.preset.index(),
+        state.settings.window.index(),
         7.5,
         11.5,
         theme,
@@ -1776,8 +1699,8 @@ fn render_header(
 
     if state.is_scanning {
         if state.scan_total_files > 0 {
-            let frac = (state.scan_scanned_files as f32 / state.scan_total_files as f32)
-                .clamp(0.08, 1.0);
+            let frac =
+                (state.scan_scanned_files as f32 / state.scan_total_files as f32).clamp(0.08, 1.0);
             let fill_w = (win_w * frac).max(24.0);
             header = header.child(
                 el().key("scan-progress-track")
@@ -1902,21 +1825,20 @@ fn render_hero_and_chart(
 ) -> El {
     let metric = state.settings.metric;
     let hero_value = match metric {
-        UsageMetric::Tokens => format_tokens(state.merged.total_tokens),
-        UsageMetric::Cost => format_usd(state.merged.cost_usd),
+        UsageMetric::Tokens => format_tokens(state.view.merged.total_tokens),
+        UsageMetric::Cost => format_usd(state.view.merged.cost_usd),
     };
-    let sessions_str = if state.merged.sessions == 1 {
+    let sessions_str = if state.view.merged.sessions == 1 {
         "1 session".to_string()
     } else {
-        format!("{} sessions", format_count(state.merged.sessions))
+        format!("{} sessions", format_count(state.view.merged.sessions))
     };
-    let hero_sub = if metric == UsageMetric::Cost
-        && state.merged.cost_quality.model_priced_records > 0
-    {
-        format!("{sessions_str} · API estimate")
-    } else {
-        sessions_str
-    };
+    let hero_sub =
+        if metric == UsageMetric::Cost && state.view.merged.cost_quality.model_priced_records > 0 {
+            format!("{sessions_str} · API estimate")
+        } else {
+            sessions_str
+        };
 
     let mut left_col = col()
         .key("hero-left")
@@ -1935,7 +1857,7 @@ fn render_hero_and_chart(
 
     let mut provider_list = col().mt(22.0).gap(16.0).w_full();
     for &provider in active_providers {
-        let Some(pt) = state.merged.provider_totals(provider) else {
+        let Some(pt) = state.view.merged.provider_totals(provider) else {
             continue;
         };
         let p_color = theme.provider_color(provider);
@@ -2021,7 +1943,7 @@ fn render_hero_and_chart(
     let chart_title = match state.settings.chart_mode {
         ChartMode::Periodic => format!(
             "{} {}",
-            state.window.resolution.adjective(),
+            state.view.window.resolution.adjective(),
             match metric {
                 UsageMetric::Tokens => "processed tokens",
                 UsageMetric::Cost => "cost",
@@ -2036,25 +1958,25 @@ fn render_hero_and_chart(
         ),
     };
 
-    let include_year = state.window.since_day.get(..4) != state.window.until_day.get(..4);
-    let chart_periods = match state.window.resolution {
+    let include_year = state.view.window.since_day.get(..4) != state.view.window.until_day.get(..4);
+    let chart_periods = match state.view.window.resolution {
         ChartResolution::Hour => ChartPeriods::Hours {
-            hours: &state.hours,
-            hourly: &state.merged.hourly,
+            hours: &state.view.hours,
+            hourly: &state.view.merged.hourly,
         },
         ChartResolution::Day => ChartPeriods::Days {
-            days: &state.periods,
-            daily: &state.merged.daily,
+            days: &state.view.periods,
+            daily: &state.view.merged.daily,
             include_year,
         },
         ChartResolution::Week => ChartPeriods::Weeks {
-            weeks: &state.periods,
-            weekly: &state.merged.daily,
+            weeks: &state.view.periods,
+            weekly: &state.view.merged.daily,
             include_year,
         },
         ChartResolution::Month => ChartPeriods::Months {
-            months: &state.periods,
-            monthly: &state.merged.daily,
+            months: &state.view.periods,
+            monthly: &state.view.merged.daily,
         },
     };
 
@@ -2086,17 +2008,17 @@ fn render_hero_and_chart(
         },
     );
 
-    let range_caption = if !state.selected_projects.is_empty() {
+    let range_caption = if !state.settings.selected_projects.is_empty() {
         format!(
             "{} · {}",
-            window_range_label(&state.window),
-            project_breadcrumb_label(&state.selected_projects, &state.all_projects)
+            window_range_label(&state.view.window),
+            project_breadcrumb_label(&state.settings.selected_projects, &state.view.all_projects)
         )
     } else {
-        window_range_label(&state.window)
+        window_range_label(&state.view.window)
     };
 
-    let mode_labels = [state.window.resolution.adjective(), "Cumulative"];
+    let mode_labels = [state.view.window.resolution.adjective(), "Cumulative"];
     let mode_idx = match state.settings.chart_mode {
         ChartMode::Periodic => 0,
         ChartMode::Cumulative => 1,
@@ -2175,11 +2097,7 @@ fn render_totals_strip(state: &UsageApp, theme: &UsageTheme) -> El {
                     .font(tnum(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             )
-            .child(
-                text(value)
-                    .font(tnum(16.0, 500.0, 21.0))
-                    .color(theme.text),
-            )
+            .child(text(value).font(tnum(16.0, 500.0, 21.0)).color(theme.text))
     };
 
     col()
@@ -2198,33 +2116,33 @@ fn render_totals_strip(state: &UsageApp, theme: &UsageTheme) -> El {
                 .child(metric_cell(
                     "tot-processed",
                     "Processed tokens",
-                    format_tokens(state.merged.total_tokens),
+                    format_tokens(state.view.merged.total_tokens),
                 ))
                 .child(metric_cell(
                     "tot-cached",
                     "Cached input",
-                    format_tokens(state.merged.totals.cached_input_tokens),
+                    format_tokens(state.view.merged.totals.cached_input_tokens),
                 ))
                 .child(metric_cell(
                     "tot-uncached",
                     "Uncached input",
-                    format_tokens(state.merged.totals.uncached_input_tokens),
+                    format_tokens(state.view.merged.totals.uncached_input_tokens),
                 ))
                 .child(metric_cell(
                     "tot-output",
                     "Output",
-                    format_tokens(state.merged.totals.output_tokens),
+                    format_tokens(state.view.merged.totals.output_tokens),
                 ))
                 .child(metric_cell(
                     "tot-savings",
                     "Cache savings",
-                    format_usd(state.merged.cost_quality.cache_savings_usd),
+                    format_usd(state.view.merged.cost_quality.cache_savings_usd),
                 )),
         )
 }
 
 fn render_share_section(state: &UsageApp, theme: &UsageTheme) -> Option<El> {
-    if state.merged.total_tokens == 0 {
+    if state.view.merged.total_tokens == 0 {
         return None;
     }
     match state.settings.metric {
@@ -2232,22 +2150,22 @@ fn render_share_section(state: &UsageApp, theme: &UsageTheme) -> Option<El> {
             let segs = [
                 ShareSegment {
                     label: "Input",
-                    value: state.merged.totals.uncached_input_tokens as f64,
+                    value: state.view.merged.totals.uncached_input_tokens as f64,
                     color: theme.ink_mix(60.0),
                 },
                 ShareSegment {
                     label: "Cache read",
-                    value: state.merged.totals.cached_input_tokens as f64,
+                    value: state.view.merged.totals.cached_input_tokens as f64,
                     color: theme.ink_mix(30.0),
                 },
                 ShareSegment {
                     label: "Cache write",
-                    value: state.merged.totals.cache_creation_tokens as f64,
+                    value: state.view.merged.totals.cache_creation_tokens as f64,
                     color: theme.ink_mix(72.0),
                 },
                 ShareSegment {
                     label: "Output",
-                    value: state.merged.totals.output_tokens as f64,
+                    value: state.view.merged.totals.output_tokens as f64,
                     color: theme.ink_mix(100.0),
                 },
             ];
@@ -2273,28 +2191,28 @@ fn render_share_section(state: &UsageApp, theme: &UsageTheme) -> Option<El> {
             let cost_segs = [
                 ShareSegment {
                     label: "Input",
-                    value: state.merged.category_cost.input,
+                    value: state.view.merged.category_cost.input,
                     color: theme.ink_mix(60.0),
                 },
                 ShareSegment {
                     label: "Cache read",
-                    value: state.merged.category_cost.cache_read,
+                    value: state.view.merged.category_cost.cache_read,
                     color: theme.ink_mix(30.0),
                 },
                 ShareSegment {
                     label: "Cache write",
-                    value: state.merged.category_cost.cache_write,
+                    value: state.view.merged.category_cost.cache_write,
                     color: theme.ink_mix(72.0),
                 },
                 ShareSegment {
                     label: "Output",
-                    value: state.merged.category_cost.output,
+                    value: state.view.merged.category_cost.output,
                     color: theme.ink_mix(100.0),
                 },
                 ShareSegment {
                     label: "Other",
-                    value: if state.merged.category_cost.unsplit >= 0.005 {
-                        state.merged.category_cost.unsplit
+                    value: if state.view.merged.category_cost.unsplit >= 0.005 {
+                        state.view.merged.category_cost.unsplit
                     } else {
                         0.0
                     },
@@ -2309,35 +2227,40 @@ fn render_share_section(state: &UsageApp, theme: &UsageTheme) -> Option<El> {
                 None,
                 theme,
             );
-            let right = if state.merged.speed_cost.fast + state.merged.speed_cost.ultrafast > 0.0 {
-                let speed_segs = [
-                    ShareSegment {
-                        label: "Standard",
-                        value: state.merged.speed_cost.standard,
-                        color: theme.ink_mix(34.0),
-                    },
-                    ShareSegment {
-                        label: "Fast",
-                        value: state.merged.speed_cost.fast,
-                        color: theme.ink_mix(66.0),
-                    },
-                    ShareSegment {
-                        label: "Ultrafast",
-                        value: state.merged.speed_cost.ultrafast,
-                        color: theme.ink_mix(100.0),
-                    },
-                ];
-                render_share_bar(
-                    "cost-by-speed",
-                    "Cost by speed",
-                    &speed_segs,
-                    format_usd,
-                    Some(render_speed_premium(state.merged.speed_cost.premium, theme)),
-                    theme,
-                )
-            } else {
-                None
-            };
+            let right =
+                if state.view.merged.speed_cost.fast + state.view.merged.speed_cost.ultrafast > 0.0
+                {
+                    let speed_segs = [
+                        ShareSegment {
+                            label: "Standard",
+                            value: state.view.merged.speed_cost.standard,
+                            color: theme.ink_mix(34.0),
+                        },
+                        ShareSegment {
+                            label: "Fast",
+                            value: state.view.merged.speed_cost.fast,
+                            color: theme.ink_mix(66.0),
+                        },
+                        ShareSegment {
+                            label: "Ultrafast",
+                            value: state.view.merged.speed_cost.ultrafast,
+                            color: theme.ink_mix(100.0),
+                        },
+                    ];
+                    render_share_bar(
+                        "cost-by-speed",
+                        "Cost by speed",
+                        &speed_segs,
+                        format_usd,
+                        Some(render_speed_premium(
+                            state.view.merged.speed_cost.premium,
+                            theme,
+                        )),
+                        theme,
+                    )
+                } else {
+                    None
+                };
             if left.is_none() && right.is_none() {
                 return None;
             }
@@ -2360,11 +2283,11 @@ fn render_breakdown_section(
     theme: &UsageTheme,
     active_providers: &[UsageProviderKind],
 ) -> El {
-    let time_label = state.window.resolution.period_noun();
+    let time_label = state.view.window.resolution.period_noun();
     let toggle = render_segmented_pills(
         "breakdown-seg",
         &["Model", "Project", time_label],
-        match state.breakdown {
+        match state.settings.breakdown {
             BreakdownMode::Model => 0,
             BreakdownMode::Project => 1,
             BreakdownMode::Time => 2,
@@ -2391,7 +2314,7 @@ fn render_breakdown_section(
         )
         .child(toggle);
 
-    let table = match state.breakdown {
+    let table = match state.settings.breakdown {
         BreakdownMode::Model => render_model_table(state, theme),
         BreakdownMode::Project => render_project_table(state, theme),
         BreakdownMode::Time => render_time_table(state, theme, active_providers),
@@ -2407,7 +2330,7 @@ fn render_breakdown_section(
 
 fn render_model_table(state: &UsageApp, theme: &UsageTheme) -> El {
     let metric = state.settings.metric;
-    let mut models = state.merged.models.clone();
+    let mut models = state.view.merged.models.clone();
     if metric == UsageMetric::Tokens {
         models.sort_by(|a, b| {
             b.total_tokens
@@ -2579,7 +2502,7 @@ fn render_model_table(state: &UsageApp, theme: &UsageTheme) -> El {
 
 fn render_project_table(state: &UsageApp, theme: &UsageTheme) -> El {
     let metric = state.settings.metric;
-    let mut projects = state.merged.projects.clone();
+    let mut projects = state.view.merged.projects.clone();
     if metric == UsageMetric::Tokens {
         projects.sort_by(|a, b| {
             b.total_tokens
@@ -2641,7 +2564,7 @@ fn render_project_table(state: &UsageApp, theme: &UsageTheme) -> El {
     let mut table = col().w_full().child(header_row);
 
     if projects.is_empty() {
-        if state.selected_projects.is_empty() {
+        if state.settings.selected_projects.is_empty() {
             return table.child(
                 row().w_full().py(28.0).center().child(
                     text("No project activity in this window.")
@@ -2650,7 +2573,7 @@ fn render_project_table(state: &UsageApp, theme: &UsageTheme) -> El {
                 ),
             );
         }
-        let msg = if state.selected_projects.len() == 1 {
+        let msg = if state.settings.selected_projects.len() == 1 {
             "No activity for the selected project in this window."
         } else {
             "No activity for the selected projects in this window."
@@ -2807,14 +2730,14 @@ fn render_project_table(state: &UsageApp, theme: &UsageTheme) -> El {
         table = table.child(row_el);
     }
 
-    if !state.selected_projects.is_empty() {
-        let total_projects = state.all_projects.len();
-        let footer_label = if shown_count == state.selected_projects.len() {
+    if !state.settings.selected_projects.is_empty() {
+        let total_projects = state.view.all_projects.len();
+        let footer_label = if shown_count == state.settings.selected_projects.len() {
             format!("Showing {shown_count} of {total_projects} projects")
         } else {
             format!(
                 "Showing {shown_count} of {total_projects} projects ({} selected)",
-                state.selected_projects.len()
+                state.settings.selected_projects.len()
             )
         };
         table = table.child(
@@ -2858,7 +2781,7 @@ fn render_time_table(
     theme: &UsageTheme,
     active_providers: &[UsageProviderKind],
 ) -> El {
-    let col_label = state.window.resolution.period_noun();
+    let col_label = state.view.window.resolution.period_noun();
     let mut header_row = row()
         .w_full()
         .py(8.0)
@@ -2899,11 +2822,12 @@ fn render_time_table(
         );
 
     let mut table = col().w_full().child(header_row);
-    let include_year = state.window.since_day.get(..4) != state.window.until_day.get(..4);
+    let include_year = state.view.window.since_day.get(..4) != state.view.window.until_day.get(..4);
 
     let rows_data: Vec<(String, f64, u64, Vec<f64>)> =
-        if state.window.resolution == ChartResolution::Hour {
+        if state.view.window.resolution == ChartResolution::Hour {
             state
+                .view
                 .merged
                 .hourly
                 .iter()
@@ -2923,6 +2847,7 @@ fn render_time_table(
                 .collect()
         } else {
             state
+                .view
                 .merged
                 .daily
                 .iter()
@@ -2932,7 +2857,7 @@ fn render_time_table(
                         .iter()
                         .map(|p| d.by_provider.get(p).map_or(0.0, |v| v.cost_usd))
                         .collect();
-                    let label = match state.window.resolution {
+                    let label = match state.view.window.resolution {
                         ChartResolution::Hour | ChartResolution::Day => {
                             format_day_short_with_year(&d.day, include_year)
                         }
@@ -2967,11 +2892,9 @@ fn render_time_table(
             .center_y()
             .hover(theme.row_hover)
             .child(
-                el().grow(1.0).shrink().child(
-                    text(label)
-                        .font(tnum(13.0, 400.0, 18.0))
-                        .color(theme.text),
-                ),
+                el().grow(1.0)
+                    .shrink()
+                    .child(text(label).font(tnum(13.0, 400.0, 18.0)).color(theme.text)),
             );
         for cost in per_provider {
             r = r.child(
@@ -3003,7 +2926,9 @@ fn render_time_table(
     table
 }
 
-pub fn scenes() -> &'static [(&'static str, fn(&mut UsageApp))] {
+pub type SceneEntry = (&'static str, fn(&mut UsageApp));
+
+pub fn scenes() -> &'static [SceneEntry] {
     &[
         ("demo", |s| {
             s.load_demo();
@@ -3014,24 +2939,24 @@ pub fn scenes() -> &'static [(&'static str, fn(&mut UsageApp))] {
         }),
         ("demo-day", |s| {
             s.load_demo();
-            s.breakdown = BreakdownMode::Time;
+            s.settings.breakdown = BreakdownMode::Time;
         }),
         ("demo-projects", |s| {
             s.load_demo();
-            s.breakdown = BreakdownMode::Project;
+            s.settings.breakdown = BreakdownMode::Project;
         }),
         ("demo-project-filtered", |s| {
             s.load_demo();
-            s.selected_projects = BTreeSet::from([
+            s.settings.selected_projects = BTreeSet::from([
                 "/Users/demo/dev/ai_usage".to_string(),
                 "/Users/demo/dev/t3code".to_string(),
             ]);
-            s.breakdown = BreakdownMode::Project;
+            s.settings.breakdown = BreakdownMode::Project;
             s.recompute();
         }),
         ("demo-project-picker", |s| {
             s.load_demo();
-            s.selected_projects = BTreeSet::from([
+            s.settings.selected_projects = BTreeSet::from([
                 "/Users/demo/dev/ai_usage".to_string(),
                 "/Users/demo/dev/t3code".to_string(),
             ]);
@@ -3041,7 +2966,6 @@ pub fn scenes() -> &'static [(&'static str, fn(&mut UsageApp))] {
         ("demo-rebuilding", |s| {
             s.load_demo();
             s.settings.window = WindowPreset::Year1;
-            s.window.preset = WindowPreset::Year1;
             s.pending_query_gen = 2;
             s.applied_query_gen = 1;
             s.anim_phase = 0.38;
@@ -3061,7 +2985,7 @@ pub fn scenes() -> &'static [(&'static str, fn(&mut UsageApp))] {
         ("demo-6m", |s| {
             s.load_demo();
             s.settings.window = WindowPreset::Months6;
-            s.window = demo_6m_window();
+            s.view.window = demo_6m_window();
             s.demo_records = demo_6m_records();
             s.recompute();
         }),

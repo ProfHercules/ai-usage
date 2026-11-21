@@ -59,12 +59,8 @@ pub fn ensure_contrast(color: Color, surface: Color, dark: bool, min_ratio: f32)
         let mid = (lo + hi) * 0.5;
         let l = l0 + (target_l - l0) * mid;
         let chroma_scale = 1.0 - 0.55 * mid * mid;
-        let cand = Color::from_oklab([
-            l.clamp(0.0, 1.0),
-            a0 * chroma_scale,
-            b0 * chroma_scale,
-            1.0,
-        ]);
+        let cand =
+            Color::from_oklab([l.clamp(0.0, 1.0), a0 * chroma_scale, b0 * chroma_scale, 1.0]);
         if wcag_contrast_ratio(cand, surface) >= min_ratio {
             hi = mid;
         } else {
@@ -73,12 +69,7 @@ pub fn ensure_contrast(color: Color, surface: Color, dark: bool, min_ratio: f32)
     }
     let l = l0 + (target_l - l0) * hi;
     let chroma_scale = 1.0 - 0.55 * hi * hi;
-    Color::from_oklab([
-        l.clamp(0.0, 1.0),
-        a0 * chroma_scale,
-        b0 * chroma_scale,
-        1.0,
-    ])
+    Color::from_oklab([l.clamp(0.0, 1.0), a0 * chroma_scale, b0 * chroma_scale, 1.0])
 }
 
 #[derive(Debug, Clone)]
@@ -120,7 +111,7 @@ pub struct GlassPalette {
     pub menu_surface: Color,
     pub tooltip_surface: Color,
     pub gridline: Color,
-    pub provider_palette: [Color; 8],
+    pub provider_palette: [Color; 7],
 }
 
 /// Approximates Apple's native behind-window popover material (`NSVisualEffectMaterialPopover`
@@ -239,7 +230,6 @@ impl GlassPalette {
             hex("#d4d9e2").unwrap(),
             hex("#6ad1b8").unwrap(),
             hex("#82baff").unwrap(),
-            hex("#bcc1cc").unwrap(),
         ]
         .map(|c| ensure_contrast(c, worst_surface, true, 3.2));
 
@@ -276,16 +266,25 @@ impl GlassPalette {
             accent_hover,
             accent_border,
             focus_color,
-            seg_track: oklch(0.215, 0.038, 288.0)
-                .alpha(if increased_contrast { 0.56 } else { 0.28 }),
+            seg_track: oklch(0.215, 0.038, 288.0).alpha(if increased_contrast {
+                0.56
+            } else {
+                0.28
+            }),
             seg_track_border: Color::WHITE.alpha(if increased_contrast { 0.30 } else { 0.16 }),
-            seg_active: oklch(0.88, 0.055, 288.0)
-                .alpha(if increased_contrast { 0.28 } else { 0.22 }),
+            seg_active: oklch(0.88, 0.055, 288.0).alpha(if increased_contrast {
+                0.28
+            } else {
+                0.22
+            }),
             seg_border: Color::WHITE.alpha(if increased_contrast { 0.44 } else { 0.32 }),
             seg_shadow: None,
             control_hover: Color::WHITE.alpha(if increased_contrast { 0.16 } else { 0.12 }),
-            button_fill: oklch(0.97, 0.018, 286.0)
-                .alpha(if increased_contrast { 0.14 } else { 0.095 }),
+            button_fill: oklch(0.97, 0.018, 286.0).alpha(if increased_contrast {
+                0.14
+            } else {
+                0.095
+            }),
             button_border: Color::WHITE.alpha(if increased_contrast { 0.34 } else { 0.20 }),
             button_hover: Color::WHITE.alpha(if increased_contrast { 0.22 } else { 0.17 }),
             status_live: hex("#45e6aa").unwrap(),
@@ -384,7 +383,6 @@ impl GlassPalette {
             hex("#363b46").unwrap(),
             hex("#0e6851").unwrap(),
             hex("#0847ba").unwrap(),
-            hex("#3e434f").unwrap(),
         ]
         .map(|c| ensure_contrast(c, worst_card, false, 3.2));
 
@@ -417,10 +415,16 @@ impl GlassPalette {
             accent_hover,
             accent_border,
             focus_color,
-            seg_track: oklch(0.32, 0.030, 265.0)
-                .alpha(if increased_contrast { 0.11 } else { 0.068 }),
-            seg_track_border: oklch(0.32, 0.030, 265.0)
-                .alpha(if increased_contrast { 0.26 } else { 0.095 }),
+            seg_track: oklch(0.32, 0.030, 265.0).alpha(if increased_contrast {
+                0.11
+            } else {
+                0.068
+            }),
+            seg_track_border: oklch(0.32, 0.030, 265.0).alpha(if increased_contrast {
+                0.26
+            } else {
+                0.095
+            }),
             seg_active: Color::WHITE.alpha(if increased_contrast { 0.96 } else { 0.88 }),
             seg_border: if increased_contrast {
                 Color::BLACK.alpha(0.28)
@@ -433,18 +437,23 @@ impl GlassPalette {
                 color: Color::BLACK.alpha(0.09),
                 ..Default::default()
             }),
-            control_hover: oklch(0.25, 0.025, 265.0)
-                .alpha(if increased_contrast { 0.10 } else { 0.065 }),
+            control_hover: oklch(0.25, 0.025, 265.0).alpha(if increased_contrast {
+                0.10
+            } else {
+                0.065
+            }),
             button_fill: Color::WHITE.alpha(if increased_contrast { 0.86 } else { 0.50 }),
-            button_border: oklch(0.35, 0.030, 265.0)
-                .alpha(if increased_contrast { 0.30 } else { 0.12 }),
+            button_border: oklch(0.35, 0.030, 265.0).alpha(if increased_contrast {
+                0.30
+            } else {
+                0.12
+            }),
             button_hover: Color::WHITE.alpha(if increased_contrast { 0.96 } else { 0.80 }),
             status_live: hex("#086b46").unwrap(),
             status_scanning: hex("#a83f1f").unwrap(),
             menu_surface,
             tooltip_surface,
-            gridline: oklch(0.30, 0.025, 265.0)
-                .alpha(if increased_contrast { 0.18 } else { 0.10 }),
+            gridline: oklch(0.30, 0.025, 265.0).alpha(if increased_contrast { 0.18 } else { 0.10 }),
             provider_palette,
         }
     }
@@ -561,7 +570,7 @@ impl GlassPalette {
 mod tests {
     use super::*;
 
-    const ALL_PROVIDERS: [UsageProviderKind; 8] = [
+    const ALL_PROVIDERS: [UsageProviderKind; 7] = [
         UsageProviderKind::Claude,
         UsageProviderKind::Antigravity,
         UsageProviderKind::Codex,
@@ -569,7 +578,6 @@ mod tests {
         UsageProviderKind::Grok,
         UsageProviderKind::Pi,
         UsageProviderKind::Muse,
-        UsageProviderKind::Cursor,
     ];
 
     fn effective_contrast(fg: Color, surface: Color) -> f32 {

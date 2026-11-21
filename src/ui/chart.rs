@@ -185,8 +185,7 @@ fn collect_period_values(
     providers: &[UsageProviderKind],
     metric: UsageMetric,
 ) -> HashMap<UsageProviderKind, Vec<f64>> {
-    let by_key: HashMap<&str, &DailyTotals> =
-        entries.iter().map(|d| (d.day.as_str(), d)).collect();
+    let by_key: HashMap<&str, &DailyTotals> = entries.iter().map(|d| (d.day.as_str(), d)).collect();
     let mut map: HashMap<UsageProviderKind, Vec<f64>> = HashMap::new();
     for &p in providers {
         let vals: Vec<f64> = keys
@@ -396,7 +395,11 @@ pub fn render_provider_chart<S: 'static>(
         // Stroke the smooth curve
         let mut line = Path::new().move_to([segs[0].from.x, segs[0].from.y]);
         for seg in &segs {
-            line = line.cubic_to([seg.c1.x, seg.c1.y], [seg.c2.x, seg.c2.y], [seg.to.x, seg.to.y]);
+            line = line.cubic_to(
+                [seg.c1.x, seg.c1.y],
+                [seg.c2.x, seg.c2.y],
+                [seg.to.x, seg.to.y],
+            );
         }
         shape = shape.stroke_path(&line, stroke_w, LineCap::Round, color);
     }
@@ -451,8 +454,11 @@ pub fn render_provider_chart<S: 'static>(
 
     // Y-axis tick labels column (right-aligned, positioned to match Y coordinates)
     let plot_h = props.plot_height;
-    let mut y_axis = el().key(format!("{}-yaxis", props.key)).w(y_axis_w).h(plot_h);
-    for (ti, (&tick, label)) in ticks.iter().zip(tick_labels.into_iter()).enumerate() {
+    let mut y_axis = el()
+        .key(format!("{}-yaxis", props.key))
+        .w(y_axis_w)
+        .h(plot_h);
+    for (ti, (&tick, label)) in ticks.iter().zip(tick_labels).enumerate() {
         let y_norm = value_to_y(tick, scale_max) / VIEW_HEIGHT;
         let top_px = (y_norm * plot_h - 6.0).clamp(0.0, plot_h - 12.0);
         y_axis = y_axis.child(
@@ -494,8 +500,7 @@ pub fn render_provider_chart<S: 'static>(
                 let y_norm = value_to_y(v, scale_max) / VIEW_HEIGHT;
                 let hy_px = (y_norm * plot_h).clamp(3.0, plot_h - 3.0);
                 plot_box = plot_box.child(
-                    el()
-                        .key(format!("{}-dot-{}", props.key, provider.id()))
+                    el().key(format!("{}-dot-{}", props.key, provider.id()))
                         .absolute(hx_px - 4.0, hy_px - 4.0)
                         .size(8.0, 8.0)
                         .radius(4.0)
@@ -568,9 +573,13 @@ pub fn render_provider_chart<S: 'static>(
                         .color(theme.text_muted),
                 )
                 .child(
-                    text(if props.compact { "Cumul." } else { "Cumulative" })
-                        .font(tnum(tip_hdr_sz - 0.5, 500.0, 12.5))
-                        .color(theme.text_faint),
+                    text(if props.compact {
+                        "Cumul."
+                    } else {
+                        "Cumulative"
+                    })
+                    .font(tnum(tip_hdr_sz - 0.5, 500.0, 12.5))
+                    .color(theme.text_faint),
                 )
         } else {
             row().w_full().center_y().child(
@@ -581,7 +590,9 @@ pub fn render_provider_chart<S: 'static>(
         };
 
         let mut total_at_idx = 0.0;
-        let mut tip_rows = col().gap(if props.compact { 3.0 } else { 4.0 }).child(tip_header);
+        let mut tip_rows = col()
+            .gap(if props.compact { 3.0 } else { 4.0 })
+            .child(tip_header);
 
         for &provider in props.providers {
             let val = provider_values
@@ -622,7 +633,13 @@ pub fn render_provider_chart<S: 'static>(
 
         if props.providers.len() > 1 {
             tip_rows = tip_rows
-                .child(el().w_full().h(1.0).mt(1.5).mb(1.5).fill(theme.border_subtle))
+                .child(
+                    el().w_full()
+                        .h(1.0)
+                        .mt(1.5)
+                        .mb(1.5)
+                        .fill(theme.border_subtle),
+                )
                 .child(
                     row()
                         .w_full()
@@ -642,8 +659,7 @@ pub fn render_provider_chart<S: 'static>(
         }
 
         Some(
-            el()
-                .key(format!("{}-tooltip", props.key))
+            el().key(format!("{}-tooltip", props.key))
                 .absolute(y_axis_w + 4.0 + left, top)
                 .w(tip_w)
                 .px(if props.compact { 9.0 } else { 11.0 })

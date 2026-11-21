@@ -39,7 +39,8 @@ pub fn build_model_dialog<S: 'static>(
         b.provider == model.provider
             && b.model == model.model
             && (selected_projects.is_empty()
-                || selected_projects.contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY)))
+                || selected_projects
+                    .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY)))
     });
     let cost_unknown = model.is_cost_unknown();
     let per_million = model.cost_per_million_tokens();
@@ -68,11 +69,7 @@ pub fn build_model_dialog<S: 'static>(
                     .font(tnum(11.5, 400.0, 15.0))
                     .color(theme.text_muted),
             )
-            .child(
-                text(value)
-                    .font(tnum(21.0, 600.0, 26.0))
-                    .color(theme.text),
-            )
+            .child(text(value).font(tnum(21.0, 600.0, 26.0)).color(theme.text))
     };
 
     stats_row = stats_row.child(stat_card(

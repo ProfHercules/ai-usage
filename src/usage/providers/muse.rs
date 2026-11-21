@@ -228,7 +228,10 @@ mod tests {
         let recs = parse_muse_line(line);
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].model, "gpt-5.2");
-        assert_eq!(recs[0].project.as_deref(), Some("/Users/alice/dev/muse-app"));
+        assert_eq!(
+            recs[0].project.as_deref(),
+            Some("/Users/alice/dev/muse-app")
+        );
         assert_eq!(recs[0].timestamp_ms, 1_795_000_000_000);
         assert_eq!(recs[0].totals.uncached_input_tokens, 300);
         assert_eq!(recs[0].totals.cached_input_tokens, 700);

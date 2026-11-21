@@ -267,7 +267,10 @@ mod tests {
         let recs = parse_grok_line(line);
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].model, "grok-4");
-        assert_eq!(recs[0].project.as_deref(), Some("/Users/alice/dev/grok-app"));
+        assert_eq!(
+            recs[0].project.as_deref(),
+            Some("/Users/alice/dev/grok-app")
+        );
         assert_eq!(recs[0].totals.uncached_input_tokens, 500);
         assert_eq!(recs[0].totals.cached_input_tokens, 1500);
         assert!((recs[0].reported_cost_usd.unwrap() - 0.05).abs() < 1e-9);
