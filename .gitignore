@@ -1,0 +1,7 @@
+/target
+.DS_Store
+.claude/
+.audit/
+decisions.tsv
+/*.png
+!assets/*.png

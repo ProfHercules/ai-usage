@@ -1,0 +1,744 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use super::types::{BreakdownMode, ChartMode, UsageMetric, UsageProviderKind, WindowPreset};
+
+pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemePreset {
+    #[default]
+    IrisDark,
+    T3ChatDark,
+    Dark,
+    Light,
+}
+
+impl ThemePreset {
+    pub const ALL: &'static [ThemePreset] = &[
+        ThemePreset::IrisDark,
+        ThemePreset::T3ChatDark,
+        ThemePreset::Dark,
+        ThemePreset::Light,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IrisDark => "Iris (Dark)",
+            Self::T3ChatDark => "T3 Chat (Dark)",
+            Self::Dark => "Default Dark",
+            Self::Light => "Light",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrayDisplayMode {
+    TodayCost,
+    TodayTokens,
+    #[default]
+    ActiveWindow,
+    IconOnly,
+}
+
+#[allow(dead_code)]
+impl TrayDisplayMode {
+    pub const ALL: &'static [TrayDisplayMode] = &[
+        TrayDisplayMode::ActiveWindow,
+        TrayDisplayMode::TodayCost,
+        TrayDisplayMode::TodayTokens,
+        TrayDisplayMode::IconOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ActiveWindow => "Match app filters",
+            Self::TodayCost => "Today's spend",
+            Self::TodayTokens => "Today's tokens",
+            Self::IconOnly => "Icon only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoRefreshInterval {
+    Off,
+    Seconds15,
+    #[default]
+    Seconds30,
+    Minute1,
+    Minutes5,
+}
+
+#[allow(dead_code)]
+impl AutoRefreshInterval {
+    pub const ALL: &'static [AutoRefreshInterval] = &[
+        AutoRefreshInterval::Off,
+        AutoRefreshInterval::Seconds15,
+        AutoRefreshInterval::Seconds30,
+        AutoRefreshInterval::Minute1,
+        AutoRefreshInterval::Minutes5,
+    ];
+
+    pub fn duration(self) -> Option<Duration> {
+        match self {
+            Self::Off => None,
+            Self::Seconds15 => Some(Duration::from_secs(15)),
+            Self::Seconds30 => Some(Duration::from_secs(30)),
+            Self::Minute1 => Some(Duration::from_secs(60)),
+            Self::Minutes5 => Some(Duration::from_secs(300)),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Seconds15 => "Every 15s",
+            Self::Seconds30 => "Every 30s",
+            Self::Minute1 => "Every 1m",
+            Self::Minutes5 => "Every 5m",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Seconds15 => "15s",
+            Self::Seconds30 => "30s",
+            Self::Minute1 => "1m",
+            Self::Minutes5 => "5m",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Seconds15,
+            Self::Seconds15 => Self::Seconds30,
+            Self::Seconds30 => Self::Minute1,
+            Self::Minute1 => Self::Minutes5,
+            Self::Minutes5 => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "default_display_scale")]
+    pub scale: f64,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+fn default_display_scale() -> f64 {
+    1.0
+}
+
+#[allow(dead_code)]
+impl SavedWindowPlacement {
+    pub fn logical_size(&self) -> (f32, f32) {
+        let scale = if self.scale.is_finite() {
+            self.scale.clamp(0.5, 4.0)
+        } else {
+            default_display_scale()
+        };
+        let width = (self.width as f64 / scale).clamp(840.0, 3840.0) as f32;
+        let height = (self.height as f64 / scale).clamp(580.0, 2400.0) as f32;
+        (width, height)
+    }
+
+    pub fn clamp_to_displays(
+        &self,
+        displays: &[((i32, i32), (u32, u32))],
+    ) -> Option<SavedWindowPlacement> {
+        if self.width == 0
+            || self.height == 0
+            || !self.scale.is_finite()
+            || self.scale <= 0.0
+        {
+            return None;
+        }
+
+        if displays.is_empty() {
+            return (self.width >= 400 && self.height >= 300).then_some(*self);
+        }
+
+        let wx0 = self.x as i64;
+        let wy0 = self.y as i64;
+        let wx1 = wx0 + self.width as i64;
+        let wy1 = wy0 + self.height as i64;
+
+        let visible = displays.iter().any(|&((dx, dy), (dw, dh))| {
+            if dw == 0 || dh == 0 {
+                return false;
+            }
+            let dx0 = dx as i64;
+            let dy0 = dy as i64;
+            let dx1 = dx0 + dw as i64;
+            let dy1 = dy0 + dh as i64;
+
+            let overlap_w = wx1.min(dx1) - wx0.max(dx0);
+            let overlap_h = wy1.min(dy1) - wy0.max(dy0);
+            let top_bar_reachable = wy0 >= dy0 && wy0 < dy1 - 60;
+
+            overlap_w >= 80 && overlap_h >= 60 && top_bar_reachable
+        });
+
+        visible.then_some(*self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelPriceOverride {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_million: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default)]
+    pub settings_version: u32,
+    #[serde(default)]
+    pub theme: ThemePreset,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default = "default_metric")]
+    pub metric: UsageMetric,
+    #[serde(default)]
+    pub chart_mode: ChartMode,
+    #[serde(default = "default_window")]
+    pub window: WindowPreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_since_day: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_until_day: Option<String>,
+    #[serde(default = "default_breakdown")]
+    pub breakdown: BreakdownMode,
+    #[serde(
+        default,
+        alias = "selected_project",
+        deserialize_with = "deserialize_selected_projects"
+    )]
+    pub selected_projects: BTreeSet<String>,
+    #[serde(default)]
+    pub hidden_providers: BTreeSet<UsageProviderKind>,
+    #[serde(default)]
+    pub price_overrides: BTreeMap<String, ModelPriceOverride>,
+    #[serde(default)]
+    pub model_aliases: BTreeMap<String, String>,
+    /// Days to retain cached usage records from deleted local transcripts.
+    /// `None` means unlimited retention.
+    #[serde(default = "default_retention_days")]
+    pub retention_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_placement: Option<SavedWindowPlacement>,
+    #[serde(default)]
+    pub tray_display: TrayDisplayMode,
+    #[serde(default)]
+    pub auto_refresh: AutoRefreshInterval,
+    #[serde(default)]
+    pub menu_bar_only: bool,
+}
+
+pub fn default_ui_scale() -> f32 {
+    1.15
+}
+
+fn default_metric() -> UsageMetric {
+    UsageMetric::Tokens
+}
+
+fn default_window() -> WindowPreset {
+    WindowPreset::Days7
+}
+
+fn default_breakdown() -> BreakdownMode {
+    BreakdownMode::Model
+}
+
+fn deserialize_selected_projects<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(BTreeSet<String>),
+    }
+
+    match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Ok(BTreeSet::new()),
+        Some(OneOrMany::One(single)) => {
+            let mut set = BTreeSet::new();
+            if !single.is_empty() {
+                set.insert(single);
+            }
+            Ok(set)
+        }
+        Some(OneOrMany::Many(many)) => Ok(many),
+    }
+}
+
+fn default_retention_days() -> Option<u32> {
+    None
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
+            theme: ThemePreset::default(),
+            ui_scale: default_ui_scale(),
+            metric: default_metric(),
+            chart_mode: ChartMode::default(),
+            window: default_window(),
+            custom_since_day: None,
+            custom_until_day: None,
+            breakdown: default_breakdown(),
+            selected_projects: BTreeSet::new(),
+            hidden_providers: BTreeSet::new(),
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+            retention_days: default_retention_days(),
+            window_placement: None,
+            tray_display: TrayDisplayMode::default(),
+            auto_refresh: AutoRefreshInterval::default(),
+            menu_bar_only: false,
+        }
+    }
+}
+
+pub fn app_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("AI_USAGE_DATA_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".ai-usage")
+}
+
+pub fn settings_path() -> PathBuf {
+    app_data_dir().join("settings.json")
+}
+
+impl AppSettings {
+    fn sanitize(&mut self) {
+        if self.settings_version < CURRENT_SETTINGS_VERSION {
+            if self.tray_display == TrayDisplayMode::TodayCost {
+                self.tray_display = TrayDisplayMode::ActiveWindow;
+            }
+            self.settings_version = CURRENT_SETTINGS_VERSION;
+        }
+
+        if !self.ui_scale.is_finite() {
+            self.ui_scale = default_ui_scale();
+        } else {
+            self.ui_scale = self.ui_scale.clamp(0.85, 1.60);
+        }
+
+        if let Some(mut placement) = self.window_placement {
+            if placement.width == 0
+                || placement.height == 0
+                || !placement.scale.is_finite()
+                || placement.scale <= 0.0
+            {
+                self.window_placement = None;
+            } else {
+                placement.scale = placement.scale.clamp(0.5, 4.0);
+                self.window_placement = Some(placement);
+            }
+        }
+    }
+
+    pub fn load() -> Self {
+        let path = settings_path();
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
+        s.sanitize();
+        s
+    }
+
+    pub fn save(&self) {
+        let mut sanitized = self.clone();
+        sanitized.sanitize();
+        let path = settings_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let Ok(json) = serde_json::to_string_pretty(&sanitized) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_json_deserializes_with_defaults() {
+        let legacy = r#"{
+            "theme": "t3-chat-dark",
+            "ui_scale": 1.25,
+            "metric": "cost",
+            "window": "Days30",
+            "custom_since_day": "2026-01-01",
+            "custom_until_day": "2026-01-31",
+            "hidden_providers": ["codex"],
+            "price_overrides": {},
+            "model_aliases": {},
+            "retention_days": 90
+        }"#;
+
+        let mut settings: AppSettings =
+            serde_json::from_str(legacy).expect("legacy settings JSON should deserialize");
+        settings.sanitize();
+
+        assert_eq!(settings.theme, ThemePreset::T3ChatDark);
+        assert_eq!(settings.ui_scale, 1.25);
+        assert_eq!(settings.metric, UsageMetric::Cost);
+        assert_eq!(settings.window, WindowPreset::Days30);
+        assert_eq!(settings.custom_since_day.as_deref(), Some("2026-01-01"));
+        assert_eq!(settings.custom_until_day.as_deref(), Some("2026-01-31"));
+        assert!(settings.hidden_providers.contains(&UsageProviderKind::Codex));
+        assert_eq!(settings.retention_days, Some(90));
+
+        // New fields default cleanly & migrate implicit v1 tray default
+        assert_eq!(settings.settings_version, CURRENT_SETTINGS_VERSION);
+        assert_eq!(settings.chart_mode, ChartMode::Periodic);
+        assert_eq!(settings.breakdown, BreakdownMode::Model);
+        assert!(settings.selected_projects.is_empty());
+        assert_eq!(settings.window_placement, None);
+        assert_eq!(settings.tray_display, TrayDisplayMode::ActiveWindow);
+        assert_eq!(settings.auto_refresh, AutoRefreshInterval::Seconds30);
+        assert!(!settings.menu_bar_only);
+    }
+
+    #[test]
+    fn tray_display_v1_to_v2_migration_preserves_explicit_choices() {
+        // v1 settings that wrote the old `today-cost` default migrate to `active-window` ("Match app filters")
+        let v1_default_json = r#"{"tray_display": "today-cost"}"#;
+        let mut v1_default: AppSettings = serde_json::from_str(v1_default_json).unwrap();
+        v1_default.sanitize();
+        assert_eq!(v1_default.tray_display, TrayDisplayMode::ActiveWindow);
+        assert_eq!(v1_default.settings_version, CURRENT_SETTINGS_VERSION);
+
+        // v1 non-default choice is preserved untouched
+        let v1_icon_only_json = r#"{"tray_display": "icon-only"}"#;
+        let mut v1_icon_only: AppSettings = serde_json::from_str(v1_icon_only_json).unwrap();
+        v1_icon_only.sanitize();
+        assert_eq!(v1_icon_only.tray_display, TrayDisplayMode::IconOnly);
+        assert_eq!(v1_icon_only.settings_version, CURRENT_SETTINGS_VERSION);
+
+        // Explicit v2 choice of `today-cost` is respected
+        let v2_explicit_json = r#"{"settings_version": 2, "tray_display": "today-cost"}"#;
+        let mut v2_explicit: AppSettings = serde_json::from_str(v2_explicit_json).unwrap();
+        v2_explicit.sanitize();
+        assert_eq!(v2_explicit.tray_display, TrayDisplayMode::TodayCost);
+        assert_eq!(v2_explicit.settings_version, CURRENT_SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn legacy_single_selected_project_migrates_into_set() {
+        let single_json = r#"{"selected_project": "/Users/dev/wave"}"#;
+        let settings: AppSettings =
+            serde_json::from_str(single_json).expect("legacy selected_project should deserialize");
+        assert_eq!(
+            settings.selected_projects,
+            BTreeSet::from(["/Users/dev/wave".to_string()])
+        );
+
+        let null_json = r#"{"selected_project": null}"#;
+        let settings_null: AppSettings =
+            serde_json::from_str(null_json).expect("null selected_project should deserialize");
+        assert!(settings_null.selected_projects.is_empty());
+    }
+
+    #[test]
+    fn full_settings_round_trip() {
+        let mut hidden = BTreeSet::new();
+        hidden.insert(UsageProviderKind::Grok);
+
+        let selected_projects = BTreeSet::from([
+            "/Users/dev/ai_usage".to_string(),
+            "/Users/dev/wave-rewrite".to_string(),
+        ]);
+
+        let placement = SavedWindowPlacement {
+            x: 120,
+            y: 80,
+            width: 2640,
+            height: 1840,
+            scale: 2.0,
+            maximized: true,
+        };
+
+        let original = AppSettings {
+            settings_version: CURRENT_SETTINGS_VERSION,
+            theme: ThemePreset::Light,
+            ui_scale: 1.3,
+            metric: UsageMetric::Cost,
+            chart_mode: ChartMode::Cumulative,
+            window: WindowPreset::Custom,
+            custom_since_day: Some("2026-03-01".to_string()),
+            custom_until_day: Some("2026-03-15".to_string()),
+            breakdown: BreakdownMode::Project,
+            selected_projects,
+            hidden_providers: hidden,
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+            retention_days: Some(30),
+            window_placement: Some(placement),
+            tray_display: TrayDisplayMode::TodayCost,
+            auto_refresh: AutoRefreshInterval::Minute1,
+            menu_bar_only: true,
+        };
+
+        let json = serde_json::to_string_pretty(&original).expect("serialize settings");
+        assert!(json.contains("\"cumulative\""));
+        assert!(json.contains("\"today-cost\""));
+        assert!(json.contains("\"minute1\""));
+
+        let mut restored: AppSettings =
+            serde_json::from_str(&json).expect("deserialize round-trip settings");
+        restored.sanitize();
+
+        assert_eq!(restored.settings_version, original.settings_version);
+        assert_eq!(restored.theme, original.theme);
+        assert_eq!(restored.ui_scale, original.ui_scale);
+        assert_eq!(restored.metric, original.metric);
+        assert_eq!(restored.chart_mode, original.chart_mode);
+        assert_eq!(restored.window, original.window);
+        assert_eq!(restored.custom_since_day, original.custom_since_day);
+        assert_eq!(restored.custom_until_day, original.custom_until_day);
+        assert_eq!(restored.breakdown, original.breakdown);
+        assert_eq!(restored.selected_projects, original.selected_projects);
+        assert_eq!(restored.hidden_providers, original.hidden_providers);
+        assert_eq!(restored.window_placement, original.window_placement);
+        assert_eq!(restored.tray_display, original.tray_display);
+        assert_eq!(restored.auto_refresh, original.auto_refresh);
+        assert_eq!(restored.menu_bar_only, original.menu_bar_only);
+    }
+
+    #[test]
+    fn auto_refresh_interval_durations_labels_and_cycle() {
+        assert_eq!(AutoRefreshInterval::default(), AutoRefreshInterval::Seconds30);
+        assert_eq!(AutoRefreshInterval::Off.duration(), None);
+        assert_eq!(
+            AutoRefreshInterval::Seconds15.duration(),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            AutoRefreshInterval::Seconds30.duration(),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            AutoRefreshInterval::Minute1.duration(),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            AutoRefreshInterval::Minutes5.duration(),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(AutoRefreshInterval::Seconds30.label(), "Every 30s");
+        assert_eq!(AutoRefreshInterval::Seconds30.short_label(), "30s");
+        assert_eq!(
+            AutoRefreshInterval::Off
+                .next()
+                .next()
+                .next()
+                .next()
+                .next(),
+            AutoRefreshInterval::Off
+        );
+    }
+
+    #[test]
+    fn tray_display_mode_all_and_labels() {
+        assert_eq!(TrayDisplayMode::ALL.len(), 4);
+        assert_eq!(TrayDisplayMode::ALL[0], TrayDisplayMode::ActiveWindow);
+        assert_eq!(TrayDisplayMode::ActiveWindow.label(), "Match app filters");
+        assert_eq!(TrayDisplayMode::TodayCost.label(), "Today's spend");
+        assert_eq!(TrayDisplayMode::TodayTokens.label(), "Today's tokens");
+        assert_eq!(TrayDisplayMode::IconOnly.label(), "Icon only");
+
+        let serialized = serde_json::to_string(&TrayDisplayMode::IconOnly).unwrap();
+        assert_eq!(serialized, "\"icon-only\"");
+    }
+
+    #[test]
+    fn saved_window_placement_logical_size_and_clamping() {
+        let retina = SavedWindowPlacement {
+            x: 100,
+            y: 100,
+            width: 2640,
+            height: 1840,
+            scale: 2.0,
+            maximized: false,
+        };
+        assert_eq!(retina.logical_size(), (1320.0, 920.0));
+
+        let tiny = SavedWindowPlacement {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+            scale: 1.0,
+            maximized: false,
+        };
+        assert_eq!(tiny.logical_size(), (840.0, 580.0));
+
+        let huge = SavedWindowPlacement {
+            x: 0,
+            y: 0,
+            width: 10000,
+            height: 8000,
+            scale: 1.0,
+            maximized: false,
+        };
+        assert_eq!(huge.logical_size(), (3840.0, 2400.0));
+
+        // Scale clamped to 0.5..=4.0
+        let high_scale = SavedWindowPlacement {
+            x: 0,
+            y: 0,
+            width: 8000,
+            height: 4000,
+            scale: 8.0,
+            maximized: false,
+        };
+        assert_eq!(high_scale.logical_size(), (2000.0, 1000.0));
+    }
+
+    #[test]
+    fn clamp_to_displays_accepts_on_screen_and_rejects_disconnected_monitor() {
+        let laptop = ((0, 0), (2560, 1600));
+        let external = ((2560, 0), (3840, 2160));
+
+        let on_laptop = SavedWindowPlacement {
+            x: 200,
+            y: 120,
+            width: 2200,
+            height: 1400,
+            scale: 2.0,
+            maximized: false,
+        };
+        assert_eq!(on_laptop.clamp_to_displays(&[laptop]), Some(on_laptop));
+
+        // Window placed on external monitor
+        let on_external = SavedWindowPlacement {
+            x: 2700,
+            y: 100,
+            width: 2400,
+            height: 1500,
+            scale: 2.0,
+            maximized: false,
+        };
+        assert_eq!(
+            on_external.clamp_to_displays(&[laptop, external]),
+            Some(on_external)
+        );
+        // External monitor disconnected -> rejected so caller centers on primary
+        assert_eq!(on_external.clamp_to_displays(&[laptop]), None);
+
+        // Top bar above display (unreachable) -> rejected
+        let above_top = SavedWindowPlacement {
+            x: 200,
+            y: -20,
+            width: 1200,
+            height: 800,
+            scale: 1.0,
+            maximized: false,
+        };
+        assert_eq!(above_top.clamp_to_displays(&[laptop]), None);
+
+        // Top bar too close to bottom edge (y >= dy + dh - 60) -> rejected
+        let below_bottom = SavedWindowPlacement {
+            x: 200,
+            y: 1540,
+            width: 1200,
+            height: 800,
+            scale: 1.0,
+            maximized: false,
+        };
+        assert_eq!(below_bottom.clamp_to_displays(&[laptop]), None);
+
+        // Zero size -> rejected
+        let zero = SavedWindowPlacement {
+            x: 100,
+            y: 100,
+            width: 0,
+            height: 800,
+            scale: 1.0,
+            maximized: false,
+        };
+        assert_eq!(zero.clamp_to_displays(&[laptop]), None);
+
+        // Empty display list -> accepts >= 400x300, rejects smaller
+        assert_eq!(on_laptop.clamp_to_displays(&[]), Some(on_laptop));
+        let too_small = SavedWindowPlacement {
+            x: 0,
+            y: 0,
+            width: 399,
+            height: 300,
+            scale: 1.0,
+            maximized: false,
+        };
+        assert_eq!(too_small.clamp_to_displays(&[]), None);
+    }
+
+    #[test]
+    fn sanitize_clamps_ui_scale_and_clears_invalid_placement() {
+        let mut settings = AppSettings {
+            ui_scale: f32::NAN,
+            window_placement: Some(SavedWindowPlacement {
+                x: 10,
+                y: 10,
+                width: 1200,
+                height: 800,
+                scale: f64::NAN,
+                maximized: false,
+            }),
+            ..AppSettings::default()
+        };
+        settings.sanitize();
+        assert_eq!(settings.ui_scale, default_ui_scale());
+        assert_eq!(settings.window_placement, None);
+
+        settings.ui_scale = 2.5;
+        settings.window_placement = Some(SavedWindowPlacement {
+            x: 10,
+            y: 10,
+            width: 0,
+            height: 800,
+            scale: 2.0,
+            maximized: false,
+        });
+        settings.sanitize();
+        assert_eq!(settings.ui_scale, 1.60);
+        assert_eq!(settings.window_placement, None);
+    }
+}

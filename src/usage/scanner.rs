@@ -1,0 +1,2079 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rune::Waker;
+
+use super::aggregate::{aggregate_records, merge_buckets, resolve_model_aliases};
+use super::cache::{CachedFileEntry, UsageSqlCache};
+use super::format::{
+    DAY_MS, enumerate_days, enumerate_hour_starts, enumerate_months, enumerate_weeks,
+    local_day_string, local_today, make_window,
+};
+use super::pricing::{RateTable, fetch_remote_rates, load_cached_rates};
+use super::project::ProjectRootResolver;
+use super::providers::{
+    antigravity::{
+        AntigravityDbCacheUnit, antigravity_db_fingerprint, discover_antigravity_dbs,
+        finalize_antigravity_units, read_antigravity_db_unit, resolve_antigravity_dirs,
+    },
+    claude::{
+        CLAUDE_MARKERS, claude_fallback_project_for_path, parse_claude_line, resolve_claude_dirs,
+    },
+    codex::{CODEX_MARKERS, CodexScanState, parse_codex_line, resolve_codex_dirs},
+    grok::{GROK_MARKERS, parse_grok_line, resolve_grok_dirs},
+    muse::{MUSE_MARKERS, parse_muse_line, resolve_muse_dirs},
+    opencode::{
+        OpenCodeTargets, discover_opencode_targets, opencode_db_fingerprint, parse_opencode_message,
+        read_opencode_db_records, resolve_opencode_dirs,
+    },
+    pi::{PI_MARKERS, PiScanState, parse_pi_line, resolve_pi_dirs},
+};
+use super::settings::{AutoRefreshInterval, ModelPriceOverride};
+use super::transcript::{collect_transcript_files, read_transcript_file};
+use super::types::{
+    ChartResolution, MergedUsage, ProjectTotals, ProviderSourceState, ProviderSourceStatus,
+    UNASSIGNED_PROJECT_KEY, UsageBucket, UsageProviderKind, UsageRecord, UsageWindow, WindowPreset,
+};
+
+#[derive(Debug, Clone)]
+pub struct ViewQuery {
+    pub query_gen: u64,
+    pub window_preset: WindowPreset,
+    pub custom_since_day: Option<String>,
+    pub custom_until_day: Option<String>,
+    pub hidden_providers: BTreeSet<UsageProviderKind>,
+    pub selected_projects: BTreeSet<String>,
+    pub price_overrides: BTreeMap<String, ModelPriceOverride>,
+    pub model_aliases: BTreeMap<String, String>,
+}
+
+pub struct ComputedSnapshot {
+    pub query_gen: u64,
+    pub window: UsageWindow,
+    pub periods: Vec<String>,
+    pub hours: Vec<i64>,
+    pub buckets: Vec<UsageBucket>,
+    pub merged: MergedUsage,
+    pub all_projects: Vec<ProjectTotals>,
+    pub earliest_record_ms: Option<i64>,
+    pub providers_with_data: BTreeSet<UsageProviderKind>,
+    pub has_records: bool,
+    pub today_cost_usd: f64,
+    pub today_tokens: u64,
+    pub today_sessions: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScanProgressUpdate {
+    pub scan_id: u64,
+    pub scanned_files: usize,
+    pub total_files: usize,
+    pub active_provider: Option<UsageProviderKind>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanCompletedMeta {
+    pub scan_id: u64,
+    pub statuses: Vec<ProviderSourceStatus>,
+    pub silent: bool,
+    pub scanned_at_ms: i64,
+}
+
+#[derive(Default)]
+pub struct UiMailbox {
+    pub dirty: bool,
+    pub progress: Option<ScanProgressUpdate>,
+    pub snapshot: Option<ComputedSnapshot>,
+    pub completed: Option<ScanCompletedMeta>,
+}
+
+pub enum WorkerMsg {
+    Query(ViewQuery),
+    Rates(Arc<RateTable>),
+    RecordsSnapshot(Arc<Vec<UsageRecord>>),
+    RefreshClock {
+        now_ms: i64,
+    },
+    ScanCompleted {
+        scan_id: u64,
+        records: Arc<Vec<UsageRecord>>,
+        statuses: Vec<ProviderSourceStatus>,
+        scanned_at_ms: i64,
+        silent: bool,
+    },
+}
+
+#[derive(Clone)]
+pub struct UsageWorkerHandle {
+    tx: mpsc::Sender<WorkerMsg>,
+}
+
+impl UsageWorkerHandle {
+    pub fn send_query(&self, query: ViewQuery) {
+        let _ = self.tx.send(WorkerMsg::Query(query));
+    }
+
+    pub fn sender(&self) -> mpsc::Sender<WorkerMsg> {
+        self.tx.clone()
+    }
+}
+
+pub fn periods_for_window(window: &UsageWindow) -> Vec<String> {
+    match window.resolution {
+        ChartResolution::Hour => Vec::new(),
+        ChartResolution::Day => enumerate_days(&window.since_day, &window.until_day),
+        ChartResolution::Week => enumerate_weeks(&window.since_day, &window.until_day),
+        ChartResolution::Month => enumerate_months(&window.since_day, &window.until_day),
+    }
+}
+
+pub fn hours_for_window(window: &UsageWindow) -> Vec<i64> {
+    match (window.since_time_ms, window.until_time_ms) {
+        (Some(s), Some(u)) if window.resolution == ChartResolution::Hour => {
+            enumerate_hour_starts(s, u)
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn spawn_compute_worker(
+    initial_query: ViewQuery,
+    mailbox: Arc<Mutex<UiMailbox>>,
+    waker: Waker,
+) -> UsageWorkerHandle {
+    spawn_compute_worker_with(initial_query, mailbox, move || waker())
+}
+
+fn spawn_compute_worker_with(
+    initial_query: ViewQuery,
+    mailbox: Arc<Mutex<UiMailbox>>,
+    on_wake: impl Fn() + Send + Sync + 'static,
+) -> UsageWorkerHandle {
+    let (tx, rx) = mpsc::channel::<WorkerMsg>();
+    let _ = std::thread::Builder::new()
+        .name("ai-usage-compute".into())
+        .spawn(move || {
+            let mut records: Arc<Vec<UsageRecord>> = Arc::new(Vec::new());
+            let mut rates: Arc<RateTable> = Arc::new(RateTable::built_in_fallback());
+            let mut query = initial_query;
+            let mut resolver = ProjectRootResolver::new();
+            let mut earliest_record_ms: Option<i64> = None;
+            let mut providers_with_data: BTreeSet<UsageProviderKind> = BTreeSet::new();
+            let mut last_clock_day = String::new();
+
+            while let Ok(first) = rx.recv() {
+                let mut records_changed = false;
+                let mut need_recompute = false;
+                let mut now_ms_override: Option<i64> = None;
+                let mut completed_meta: Option<ScanCompletedMeta> = None;
+
+                let mut handle_msg = |msg: WorkerMsg| match msg {
+                    WorkerMsg::Query(q) => {
+                        query = q;
+                        need_recompute = true;
+                    }
+                    WorkerMsg::Rates(r) => {
+                        rates = r;
+                        need_recompute = true;
+                    }
+                    WorkerMsg::RecordsSnapshot(recs) => {
+                        records = recs;
+                        records_changed = true;
+                        need_recompute = true;
+                    }
+                    WorkerMsg::RefreshClock { now_ms } => {
+                        if query.window_preset.is_hourly()
+                            || local_day_string(now_ms) != last_clock_day
+                        {
+                            need_recompute = true;
+                            now_ms_override = Some(now_ms);
+                        }
+                    }
+                    WorkerMsg::ScanCompleted {
+                        scan_id,
+                        records: recs,
+                        statuses,
+                        scanned_at_ms,
+                        silent,
+                    } => {
+                        records = recs;
+                        records_changed = true;
+                        need_recompute = true;
+                        now_ms_override = Some(scanned_at_ms);
+                        completed_meta = Some(ScanCompletedMeta {
+                            scan_id,
+                            statuses,
+                            silent,
+                            scanned_at_ms,
+                        });
+                    }
+                };
+
+                handle_msg(first);
+                while let Ok(msg) = rx.try_recv() {
+                    handle_msg(msg);
+                }
+
+                if records_changed {
+                    let mut min_ts: Option<i64> = None;
+                    let mut provs: BTreeSet<UsageProviderKind> = BTreeSet::new();
+                    for r in records.iter() {
+                        min_ts = Some(min_ts.map_or(r.timestamp_ms, |m| m.min(r.timestamp_ms)));
+                        provs.insert(r.provider);
+                    }
+                    earliest_record_ms = min_ts;
+                    providers_with_data = provs;
+                }
+
+                if need_recompute {
+                    let now_ms = now_ms_override
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                    last_clock_day = local_day_string(now_ms);
+                    let snap = compute_snapshot(
+                        &records,
+                        &rates,
+                        &query,
+                        now_ms,
+                        earliest_record_ms,
+                        &providers_with_data,
+                        &mut resolver,
+                    );
+                    if let Ok(mut mb) = mailbox.lock() {
+                        mb.snapshot = Some(snap);
+                        if let Some(done) = completed_meta {
+                            mb.completed = Some(done);
+                        }
+                        mb.dirty = true;
+                    }
+                    on_wake();
+                }
+            }
+        });
+
+    UsageWorkerHandle { tx }
+}
+
+fn compute_snapshot(
+    records: &[UsageRecord],
+    rates: &RateTable,
+    query: &ViewQuery,
+    now_ms: i64,
+    earliest_record_ms: Option<i64>,
+    providers_with_data: &BTreeSet<UsageProviderKind>,
+    resolver: &mut ProjectRootResolver,
+) -> ComputedSnapshot {
+    let window = make_window(
+        query.window_preset,
+        now_ms,
+        earliest_record_ms,
+        query.custom_since_day.as_deref(),
+        query.custom_until_day.as_deref(),
+    );
+    let periods = periods_for_window(&window);
+    let hours = hours_for_window(&window);
+    let overrides = if query.price_overrides.is_empty() {
+        None
+    } else {
+        Some(RateTable::from_overrides(&query.price_overrides))
+    };
+    let aliases = resolve_model_aliases(&query.model_aliases);
+    let buckets = aggregate_records(
+        records,
+        &window,
+        rates,
+        overrides.as_ref(),
+        &aliases,
+        resolver,
+    );
+    let unfiltered = merge_buckets(&buckets, &query.hidden_providers, |_| true);
+    let all_projects = unfiltered.projects;
+    let merged = if !query.selected_projects.is_empty() {
+        merge_buckets(&buckets, &query.hidden_providers, |b| {
+            query
+                .selected_projects
+                .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
+        })
+    } else {
+        MergedUsage {
+            projects: all_projects.clone(),
+            ..unfiltered
+        }
+    };
+
+    let today_str = local_today(now_ms).format("%Y-%m-%d").to_string();
+    let today_window = UsageWindow {
+        preset: WindowPreset::Custom,
+        resolution: ChartResolution::Day,
+        since_day: today_str.clone(),
+        until_day: today_str,
+        since_time_ms: None,
+        until_time_ms: None,
+    };
+    let today_buckets = aggregate_records(
+        records,
+        &today_window,
+        rates,
+        overrides.as_ref(),
+        &aliases,
+        resolver,
+    );
+    let today_merged = merge_buckets(&today_buckets, &query.hidden_providers, |b| {
+        query.selected_projects.is_empty()
+            || query
+                .selected_projects
+                .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
+    });
+
+    ComputedSnapshot {
+        query_gen: query.query_gen,
+        window,
+        periods,
+        hours,
+        buckets,
+        merged,
+        all_projects,
+        earliest_record_ms,
+        providers_with_data: providers_with_data.clone(),
+        has_records: !records.is_empty(),
+        today_cost_usd: today_merged.cost_usd,
+        today_tokens: today_merged.total_tokens,
+        today_sessions: today_merged.sessions,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TaskKind {
+    Claude,
+    Codex,
+    Grok,
+    Pi,
+    Muse,
+    AntigravityDb,
+    OpenCodeDb,
+    OpenCodeJson,
+}
+
+impl TaskKind {
+    fn provider(self) -> UsageProviderKind {
+        match self {
+            Self::Claude => UsageProviderKind::Claude,
+            Self::Codex => UsageProviderKind::Codex,
+            Self::Grok => UsageProviderKind::Grok,
+            Self::Pi => UsageProviderKind::Pi,
+            Self::Muse => UsageProviderKind::Muse,
+            Self::AntigravityDb => UsageProviderKind::Antigravity,
+            Self::OpenCodeDb | Self::OpenCodeJson => UsageProviderKind::OpenCode,
+        }
+    }
+}
+
+struct WorkItem {
+    kind: TaskKind,
+    key: String,
+    path: PathBuf,
+    file_size: u64,
+    mtime_ms: i64,
+    fingerprint: Option<String>,
+    resume_offset: u64,
+    resume_guard: Option<u64>,
+    codex_state: Option<CodexScanState>,
+    pi_state: Option<PiScanState>,
+}
+
+struct WorkerOutcome {
+    kind: TaskKind,
+    key: String,
+    file_size: u64,
+    mtime_ms: i64,
+    next_offset: u64,
+    guard_hash: Option<u64>,
+    fingerprint: Option<String>,
+    codex_state: Option<CodexScanState>,
+    pi_state: Option<PiScanState>,
+    ag_unit: Option<AntigravityDbCacheUnit>,
+    delta_records: Vec<UsageRecord>,
+    reset_occurred: bool,
+    had_error: bool,
+}
+
+#[derive(Default)]
+struct ProviderTrack {
+    any_dir_found: bool,
+    had_error: bool,
+    files_scanned: usize,
+    malformed_records: u64,
+}
+
+enum ScannerCmd {
+    ScanNow {
+        scan_id: u64,
+        fetch_rates: bool,
+        silent: bool,
+    },
+    Configure {
+        auto_refresh: AutoRefreshInterval,
+        retention_days: Option<u32>,
+    },
+    Shutdown,
+}
+
+pub struct BackgroundScannerHandle {
+    tx: mpsc::Sender<ScannerCmd>,
+    last_refreshed_at_ms: Arc<AtomicI64>,
+    background_busy: Arc<AtomicBool>,
+}
+
+impl BackgroundScannerHandle {
+    pub fn scan_now(&self, scan_id: u64, fetch_rates: bool, silent: bool) {
+        let _ = self.tx.send(ScannerCmd::ScanNow {
+            scan_id,
+            fetch_rates,
+            silent,
+        });
+    }
+
+    pub fn configure(&self, auto_refresh: AutoRefreshInterval, retention_days: Option<u32>) {
+        let _ = self.tx.send(ScannerCmd::Configure {
+            auto_refresh,
+            retention_days,
+        });
+    }
+
+    pub fn last_refreshed_at_ms(&self) -> Option<i64> {
+        let v = self.last_refreshed_at_ms.load(Ordering::Acquire);
+        (v > 0).then_some(v)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_background_refreshing(&self) -> bool {
+        self.background_busy.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for BackgroundScannerHandle {
+    fn drop(&mut self) {
+        let _ = self.tx.send(ScannerCmd::Shutdown);
+    }
+}
+
+#[derive(Default)]
+struct PersistentScannerState {
+    sql_cache: Option<UsageSqlCache>,
+    entries: HashMap<String, CachedFileEntry>,
+    cache_loaded: bool,
+    has_completed_once: bool,
+    last_pruned_day: String,
+    last_emitted_day: String,
+    last_emitted_minute_bucket: i64,
+    last_rates_fetch_at: Option<Instant>,
+}
+
+const RATES_REFRESH_COOLDOWN: Duration = Duration::from_secs(6 * 3600);
+
+pub fn spawn_background_scanner(
+    initial_auto_refresh: AutoRefreshInterval,
+    initial_retention_days: Option<u32>,
+    worker_tx: mpsc::Sender<WorkerMsg>,
+    mailbox: Arc<Mutex<UiMailbox>>,
+    waker: Waker,
+) -> BackgroundScannerHandle {
+    let (tx, rx) = mpsc::channel::<ScannerCmd>();
+    let last_refreshed_at_ms = Arc::new(AtomicI64::new(0));
+    let background_busy = Arc::new(AtomicBool::new(false));
+    let last_refreshed_thread = last_refreshed_at_ms.clone();
+    let busy_thread = background_busy.clone();
+
+    let _ = std::thread::Builder::new()
+        .name("ai-usage-scanner".into())
+        .spawn(move || {
+            let mut auto_refresh = initial_auto_refresh;
+            let mut retention_days = initial_retention_days;
+            let mut state = PersistentScannerState::default();
+            let mut next_auto_scan_at = auto_refresh.duration().map(|d| Instant::now() + d);
+
+            loop {
+                let first_cmd = match next_auto_scan_at {
+                    Some(deadline) => {
+                        let wait = deadline.saturating_duration_since(Instant::now());
+                        match rx.recv_timeout(wait) {
+                            Ok(cmd) => Some(cmd),
+                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    None => match rx.recv() {
+                        Ok(cmd) => Some(cmd),
+                        Err(_) => break,
+                    },
+                };
+
+                let mut shutdown = false;
+                let mut pending_scan: Option<(u64, bool, bool)> = if first_cmd.is_none() {
+                    // Timer fired: schedule a silent incremental background refresh
+                    Some((0, false, true))
+                } else {
+                    None
+                };
+                let mut interval_changed = false;
+
+                let mut apply_cmd = |cmd: ScannerCmd| match cmd {
+                    ScannerCmd::Shutdown => shutdown = true,
+                    ScannerCmd::Configure {
+                        auto_refresh: next_interval,
+                        retention_days: next_retention,
+                    } => {
+                        if auto_refresh != next_interval {
+                            auto_refresh = next_interval;
+                            interval_changed = true;
+                        }
+                        retention_days = next_retention;
+                    }
+                    ScannerCmd::ScanNow {
+                        scan_id,
+                        fetch_rates,
+                        silent,
+                    } => {
+                        pending_scan = match pending_scan {
+                            Some((prev_id, prev_rates, prev_silent)) => Some((
+                                scan_id.max(prev_id),
+                                prev_rates || fetch_rates,
+                                prev_silent && silent,
+                            )),
+                            None => Some((scan_id, fetch_rates, silent)),
+                        };
+                    }
+                };
+
+                if let Some(cmd) = first_cmd {
+                    apply_cmd(cmd);
+                }
+                while let Ok(cmd) = rx.try_recv() {
+                    apply_cmd(cmd);
+                }
+
+                if shutdown {
+                    break;
+                }
+
+                if let Some((scan_id, fetch_rates, silent)) = pending_scan {
+                    busy_thread.store(true, Ordering::Release);
+                    let should_fetch_rates = fetch_rates
+                        || state
+                            .last_rates_fetch_at
+                            .is_none_or(|at| at.elapsed() >= RATES_REFRESH_COOLDOWN);
+                    if should_fetch_rates {
+                        state.last_rates_fetch_at = Some(Instant::now());
+                        spawn_rates_loader(worker_tx.clone());
+                    }
+                    run_scan_cycle(
+                        &mut state,
+                        scan_id,
+                        retention_days,
+                        silent,
+                        &worker_tx,
+                        &mailbox,
+                        &waker,
+                        &last_refreshed_thread,
+                    );
+                    busy_thread.store(false, Ordering::Release);
+                    next_auto_scan_at = auto_refresh.duration().map(|d| Instant::now() + d);
+                } else if interval_changed {
+                    next_auto_scan_at = auto_refresh.duration().map(|d| Instant::now() + d);
+                }
+            }
+        });
+
+    BackgroundScannerHandle {
+        tx,
+        last_refreshed_at_ms,
+        background_busy,
+    }
+}
+
+fn spawn_rates_loader(tx_rates: mpsc::Sender<WorkerMsg>) {
+    let _ = std::thread::Builder::new()
+        .name("ai-usage-rates".into())
+        .spawn(move || {
+            let (cached, fresh) = load_cached_rates();
+            let _ = tx_rates.send(WorkerMsg::Rates(Arc::new(cached)));
+            if !fresh
+                && let Some(remote) = fetch_remote_rates()
+            {
+                let _ = tx_rates.send(WorkerMsg::Rates(Arc::new(remote)));
+            }
+        });
+}
+
+fn push_progress(
+    mailbox: &Arc<Mutex<UiMailbox>>,
+    waker: &Waker,
+    scan_id: u64,
+    scanned_files: usize,
+    total_files: usize,
+    active_provider: UsageProviderKind,
+) {
+    if let Ok(mut mb) = mailbox.lock() {
+        mb.progress = Some(ScanProgressUpdate {
+            scan_id,
+            scanned_files,
+            total_files,
+            active_provider: Some(active_provider),
+        });
+        mb.dirty = true;
+    }
+    waker();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_scan_cycle(
+    state: &mut PersistentScannerState,
+    scan_id: u64,
+    retention_days: Option<u32>,
+    silent: bool,
+    worker_tx: &mpsc::Sender<WorkerMsg>,
+    mailbox: &Arc<Mutex<UiMailbox>>,
+    waker: &Waker,
+    last_refreshed_at_ms: &Arc<AtomicI64>,
+) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let scan_since_ms = retention_days
+        .map(|days| now_ms.saturating_sub((i64::from(days) + 5) * DAY_MS))
+        .unwrap_or(0);
+    let today_day = local_day_string(now_ms);
+    let minute_bucket = now_ms.div_euclid(60_000);
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+
+    // Open SQLite WAL cache & load existing entries once, keeping them hot in memory for fast
+    // background polling without re-deserializing the entire database every cycle.
+    if !state.cache_loaded {
+        state.sql_cache = UsageSqlCache::open().ok();
+        state.entries = state
+            .sql_cache
+            .as_ref()
+            .and_then(|c| c.load_all_entries().ok())
+            .unwrap_or_default();
+        state.cache_loaded = true;
+
+        if let Some(ref mut cache) = state.sql_cache {
+            let _ = cache.prune_expired(&mut state.entries, retention_days, now_ms);
+            state.last_pruned_day = today_day.clone();
+        }
+
+        if !state.entries.is_empty() {
+            let cached_records = assemble_all_records(&state.entries, scan_since_ms);
+            if !cached_records.is_empty() {
+                let _ = worker_tx.send(WorkerMsg::RecordsSnapshot(Arc::new(cached_records)));
+            }
+        }
+    } else if retention_days.is_some()
+        && state.last_pruned_day != today_day
+        && let Some(ref mut cache) = state.sql_cache
+    {
+        let _ = cache.prune_expired(&mut state.entries, retention_days, now_ms);
+        state.last_pruned_day = today_day.clone();
+    }
+
+    // Discover targets across all 7 passive providers
+    let claude_dirs = resolve_claude_dirs(&home);
+    let codex_dirs = resolve_codex_dirs(&home);
+    let grok_dirs = resolve_grok_dirs(&home);
+    let pi_dirs = resolve_pi_dirs(&home);
+    let muse_dirs = resolve_muse_dirs(&home);
+    let ag_dirs = resolve_antigravity_dirs(&home);
+    let oc_dirs = resolve_opencode_dirs(&home);
+
+    let (
+        claude_disc,
+        codex_disc,
+        grok_disc,
+        pi_disc,
+        muse_disc,
+        ag_disc,
+        oc_targets,
+    ) = std::thread::scope(|s| {
+        let h_claude = s.spawn(|| discover_transcript_dirs(&claude_dirs, None, scan_since_ms));
+        let h_codex = s.spawn(|| discover_transcript_dirs(&codex_dirs, None, scan_since_ms));
+        let h_grok =
+            s.spawn(|| discover_transcript_dirs(&grok_dirs, Some("updates.jsonl"), scan_since_ms));
+        let h_pi = s.spawn(|| discover_transcript_dirs(&pi_dirs, None, scan_since_ms));
+        let h_muse =
+            s.spawn(|| discover_transcript_dirs(&muse_dirs, Some("session.jsonl"), scan_since_ms));
+        let h_ag = s.spawn(|| discover_antigravity_dbs(&ag_dirs));
+        let h_oc = s.spawn(|| discover_opencode_targets(&oc_dirs));
+        (
+            h_claude.join().unwrap_or_default(),
+            h_codex.join().unwrap_or_default(),
+            h_grok.join().unwrap_or_default(),
+            h_pi.join().unwrap_or_default(),
+            h_muse.join().unwrap_or_default(),
+            h_ag.join().unwrap_or_else(|_| (Vec::new(), false)),
+            h_oc.join().unwrap_or(OpenCodeTargets {
+                dbs: Vec::new(),
+                json_files: Vec::new(),
+                any_dir_found: false,
+            }),
+        )
+    });
+
+    let mut tracks: HashMap<UsageProviderKind, ProviderTrack> = HashMap::new();
+    let mut work_items: Vec<WorkItem> = Vec::new();
+    let mut cached_hits = 0usize;
+
+    plan_transcript_provider(
+        TaskKind::Claude,
+        claude_disc,
+        &state.entries,
+        &mut tracks,
+        &mut work_items,
+        &mut cached_hits,
+    );
+    plan_transcript_provider(
+        TaskKind::Codex,
+        codex_disc,
+        &state.entries,
+        &mut tracks,
+        &mut work_items,
+        &mut cached_hits,
+    );
+    plan_transcript_provider(
+        TaskKind::Grok,
+        grok_disc,
+        &state.entries,
+        &mut tracks,
+        &mut work_items,
+        &mut cached_hits,
+    );
+    plan_transcript_provider(
+        TaskKind::Pi,
+        pi_disc,
+        &state.entries,
+        &mut tracks,
+        &mut work_items,
+        &mut cached_hits,
+    );
+    plan_transcript_provider(
+        TaskKind::Muse,
+        muse_disc,
+        &state.entries,
+        &mut tracks,
+        &mut work_items,
+        &mut cached_hits,
+    );
+
+    // Antigravity SQLite DBs
+    {
+        let track = tracks.entry(UsageProviderKind::Antigravity).or_default();
+        track.any_dir_found = ag_disc.1;
+        for (path, size, mtime) in ag_disc.0 {
+            let key = canonical_key(&path);
+            track.files_scanned += 1;
+            let fp = antigravity_db_fingerprint(&path);
+            let unchanged = state.entries.get(&key).is_some_and(|c| {
+                c.provider == UsageProviderKind::Antigravity
+                    && fp.is_some()
+                    && c.fingerprint == fp
+                    && c.ag_unit.is_some()
+            });
+            if unchanged {
+                cached_hits += 1;
+            } else {
+                work_items.push(WorkItem {
+                    kind: TaskKind::AntigravityDb,
+                    key,
+                    path,
+                    file_size: size,
+                    mtime_ms: mtime,
+                    fingerprint: fp,
+                    resume_offset: 0,
+                    resume_guard: None,
+                    codex_state: None,
+                    pi_state: None,
+                });
+            }
+        }
+    }
+
+    // OpenCode SQLite DBs + legacy JSON files
+    {
+        let track = tracks.entry(UsageProviderKind::OpenCode).or_default();
+        track.any_dir_found = oc_targets.any_dir_found;
+        let mut seen = HashSet::new();
+
+        for (path, size, mtime) in oc_targets.dbs {
+            let key = canonical_key(&path);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            track.files_scanned += 1;
+            let fp = opencode_db_fingerprint(&path);
+            let unchanged = state.entries.get(&key).is_some_and(|c| {
+                c.provider == UsageProviderKind::OpenCode
+                    && fp.is_some()
+                    && c.fingerprint == fp
+            });
+            if unchanged {
+                cached_hits += 1;
+            } else {
+                work_items.push(WorkItem {
+                    kind: TaskKind::OpenCodeDb,
+                    key,
+                    path,
+                    file_size: size,
+                    mtime_ms: mtime,
+                    fingerprint: fp,
+                    resume_offset: 0,
+                    resume_guard: None,
+                    codex_state: None,
+                    pi_state: None,
+                });
+            }
+        }
+
+        for (path, size, mtime) in oc_targets.json_files {
+            let key = canonical_key(&path);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            track.files_scanned += 1;
+            let unchanged = state.entries.get(&key).is_some_and(|c| {
+                c.provider == UsageProviderKind::OpenCode
+                    && c.file_size == size
+                    && c.mtime_ms == mtime
+                    && c.next_offset == size
+            });
+            if unchanged {
+                cached_hits += 1;
+            } else {
+                work_items.push(WorkItem {
+                    kind: TaskKind::OpenCodeJson,
+                    key,
+                    path,
+                    file_size: size,
+                    mtime_ms: mtime,
+                    fingerprint: None,
+                    resume_offset: 0,
+                    resume_guard: None,
+                    codex_state: None,
+                    pi_state: None,
+                });
+            }
+        }
+    }
+
+    let clock_rolled =
+        state.last_emitted_day != today_day || state.last_emitted_minute_bucket != minute_bucket;
+
+    // Zero-waste fast path for idle silent background ticks when nothing changed on disk.
+    if silent && state.has_completed_once && work_items.is_empty() {
+        let done_ms = chrono::Utc::now().timestamp_millis();
+        last_refreshed_at_ms.store(done_ms, Ordering::Release);
+        if clock_rolled {
+            state.last_emitted_day = today_day;
+            state.last_emitted_minute_bucket = minute_bucket;
+            let _ = worker_tx.send(WorkerMsg::RefreshClock { now_ms: done_ms });
+        }
+        return;
+    }
+
+    let total_files = cached_hits + work_items.len();
+
+    // Sort uncached/changed files newest-first so recent sessions appear immediately
+    work_items.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+
+    if !silent && !work_items.is_empty() {
+        let initial_provider = work_items[0].kind.provider();
+        push_progress(
+            mailbox,
+            waker,
+            scan_id,
+            cached_hits,
+            total_files,
+            initial_provider,
+        );
+    }
+
+    // Parallel worker pool + coordinator streaming loop (reserve CPU headroom for UI/WindowServer)
+    if !work_items.is_empty() {
+        let next_idx = AtomicUsize::new(0);
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .saturating_sub(1)
+            .clamp(2, 6)
+            .min(work_items.len());
+        let (res_tx, res_rx) = mpsc::channel::<WorkerOutcome>();
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let items_ref = &work_items;
+                let idx_ref = &next_idx;
+                let worker_tx = res_tx.clone();
+                scope.spawn(move || {
+                    loop {
+                        let i = idx_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items_ref.get(i) else {
+                            break;
+                        };
+                        let outcome = execute_work_item(item, scan_since_ms);
+                        let _ = worker_tx.send(outcome);
+                    }
+                });
+            }
+            drop(res_tx);
+
+            let mut completed = 0usize;
+            let mut dirty_batch: Vec<CachedFileEntry> = Vec::new();
+            let mut last_progress_at = Instant::now();
+            let mut last_snapshot_at = Instant::now();
+            let mut emitted_initial_snapshot = false;
+            let mut dirty_since_snapshot = false;
+
+            while let Ok(outcome) = res_rx.recv() {
+                completed += 1;
+                let provider = outcome.kind.provider();
+                let track = tracks.entry(provider).or_default();
+                if outcome.had_error {
+                    track.had_error = true;
+                } else {
+                    if let Some(ref st) = outcome.codex_state {
+                        track.malformed_records += st.malformed_records;
+                    }
+                    let updated_entry = apply_outcome(&mut state.entries, outcome, now_ms);
+                    dirty_batch.push(updated_entry);
+                    dirty_since_snapshot = true;
+                }
+
+                if dirty_batch.len() >= 64
+                    && let Some(ref mut cache) = state.sql_cache
+                {
+                    let _ = cache.upsert_batch(&dirty_batch);
+                    dirty_batch.clear();
+                }
+
+                if !silent && last_progress_at.elapsed() >= Duration::from_millis(100) {
+                    push_progress(
+                        mailbox,
+                        waker,
+                        scan_id,
+                        cached_hits + completed,
+                        total_files,
+                        provider,
+                    );
+                    last_progress_at = Instant::now();
+                }
+
+                let snapshot_interval = if emitted_initial_snapshot {
+                    Duration::from_millis(400)
+                } else {
+                    Duration::from_millis(150)
+                };
+                if !silent
+                    && dirty_since_snapshot
+                    && last_snapshot_at.elapsed() >= snapshot_interval
+                {
+                    if !dirty_batch.is_empty()
+                        && let Some(ref mut cache) = state.sql_cache
+                    {
+                        let _ = cache.upsert_batch(&dirty_batch);
+                        dirty_batch.clear();
+                    }
+                    let snapshot = assemble_all_records(&state.entries, scan_since_ms);
+                    let _ = worker_tx.send(WorkerMsg::RecordsSnapshot(Arc::new(snapshot)));
+                    last_snapshot_at = Instant::now();
+                    emitted_initial_snapshot = true;
+                    dirty_since_snapshot = false;
+                }
+            }
+
+            if !dirty_batch.is_empty()
+                && let Some(ref mut cache) = state.sql_cache
+            {
+                let _ = cache.upsert_batch(&dirty_batch);
+            }
+        });
+    }
+
+    let statuses = build_statuses(&tracks);
+    let all_records = assemble_all_records(&state.entries, scan_since_ms);
+    let done_ms = chrono::Utc::now().timestamp_millis();
+
+    state.has_completed_once = true;
+    state.last_emitted_day = local_day_string(done_ms);
+    state.last_emitted_minute_bucket = done_ms.div_euclid(60_000);
+    last_refreshed_at_ms.store(done_ms, Ordering::Release);
+
+    let _ = worker_tx.send(WorkerMsg::ScanCompleted {
+        scan_id,
+        records: Arc::new(all_records),
+        statuses,
+        scanned_at_ms: done_ms,
+        silent,
+    });
+}
+
+#[derive(Default)]
+struct DiscoveredTranscripts {
+    files: Vec<(PathBuf, u64, i64)>,
+    any_dir_found: bool,
+    had_error: bool,
+}
+
+fn discover_transcript_dirs(
+    dirs: &[PathBuf],
+    exact_file_name: Option<&str>,
+    since_ms: i64,
+) -> DiscoveredTranscripts {
+    let mut out = DiscoveredTranscripts::default();
+    let mut visited = HashSet::new();
+    for dir in dirs {
+        match collect_transcript_files(dir, exact_file_name, since_ms) {
+            Ok(files) => {
+                out.any_dir_found = true;
+                for (path, size, mtime) in files {
+                    let key = canonical_key(&path);
+                    if visited.insert(key) {
+                        out.files.push((path, size, mtime));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                out.any_dir_found = true;
+                out.had_error = true;
+            }
+        }
+    }
+    out
+}
+
+fn plan_transcript_provider(
+    kind: TaskKind,
+    discovered: DiscoveredTranscripts,
+    entries: &HashMap<String, CachedFileEntry>,
+    tracks: &mut HashMap<UsageProviderKind, ProviderTrack>,
+    work_items: &mut Vec<WorkItem>,
+    cached_hits: &mut usize,
+) {
+    let provider = kind.provider();
+    let track = tracks.entry(provider).or_default();
+    track.any_dir_found = discovered.any_dir_found;
+    if discovered.had_error {
+        track.had_error = true;
+    }
+
+    for (path, size, mtime) in discovered.files {
+        let key = canonical_key(&path);
+        track.files_scanned += 1;
+
+        let existing = entries.get(&key).filter(|c| c.provider == provider);
+        let unchanged = existing.is_some_and(|c| {
+            c.file_size == size && c.mtime_ms == mtime && c.next_offset == size
+        });
+
+        if unchanged {
+            if matches!(kind, TaskKind::Codex)
+                && let Some(st) = existing.and_then(|c| c.codex_state.as_ref())
+            {
+                track.malformed_records += st.malformed_records;
+            }
+            *cached_hits += 1;
+            continue;
+        }
+
+        let resume_offset = existing.map_or(0, |c| c.next_offset);
+        let resume_guard = existing.and_then(|c| c.guard_hash);
+        let codex_state = existing.and_then(|c| c.codex_state.clone());
+        let pi_state = existing.and_then(|c| c.pi_state.clone());
+
+        work_items.push(WorkItem {
+            kind,
+            key,
+            path,
+            file_size: size,
+            mtime_ms: mtime,
+            fingerprint: None,
+            resume_offset,
+            resume_guard,
+            codex_state,
+            pi_state,
+        });
+    }
+}
+
+fn execute_work_item(item: &WorkItem, scan_since_ms: i64) -> WorkerOutcome {
+    match item.kind {
+        TaskKind::Claude => {
+            let fallback_project = claude_fallback_project_for_path(&item.path);
+            let mut fallback = |line: &str| parse_claude_line(line, fallback_project.as_deref());
+            run_stateless_transcript(item, CLAUDE_MARKERS, &mut fallback)
+        }
+        TaskKind::Grok => {
+            let mut f = |line: &str| parse_grok_line(line);
+            run_stateless_transcript(item, GROK_MARKERS, &mut f)
+        }
+        TaskKind::Muse => {
+            let mut f = |line: &str| parse_muse_line(line);
+            run_stateless_transcript(item, MUSE_MARKERS, &mut f)
+        }
+        TaskKind::Codex => execute_codex_item(item),
+        TaskKind::Pi => execute_pi_item(item),
+        TaskKind::AntigravityDb => match read_antigravity_db_unit(&item.path) {
+            Some(unit) => WorkerOutcome {
+                kind: item.kind,
+                key: item.key.clone(),
+                file_size: item.file_size,
+                mtime_ms: item.mtime_ms,
+                next_offset: item.file_size,
+                guard_hash: None,
+                fingerprint: item.fingerprint.clone(),
+                codex_state: None,
+                pi_state: None,
+                ag_unit: Some(unit),
+                delta_records: Vec::new(),
+                reset_occurred: true,
+                had_error: false,
+            },
+            None => error_outcome(item),
+        },
+        TaskKind::OpenCodeDb => match read_opencode_db_records(&item.path, scan_since_ms) {
+            Ok(records) => WorkerOutcome {
+                kind: item.kind,
+                key: item.key.clone(),
+                file_size: item.file_size,
+                mtime_ms: item.mtime_ms,
+                next_offset: item.file_size,
+                guard_hash: None,
+                fingerprint: item.fingerprint.clone(),
+                codex_state: None,
+                pi_state: None,
+                ag_unit: None,
+                delta_records: records,
+                reset_occurred: true,
+                had_error: false,
+            },
+            Err(_) => error_outcome(item),
+        },
+        TaskKind::OpenCodeJson => match fs::read_to_string(&item.path) {
+            Ok(raw) => {
+                let recs = parse_opencode_message(&raw, None, None, Some(item.mtime_ms), None)
+                    .into_iter()
+                    .filter(|r| scan_since_ms <= 0 || r.timestamp_ms >= scan_since_ms)
+                    .collect();
+                WorkerOutcome {
+                    kind: item.kind,
+                    key: item.key.clone(),
+                    file_size: item.file_size,
+                    mtime_ms: item.mtime_ms,
+                    next_offset: item.file_size,
+                    guard_hash: None,
+                    fingerprint: None,
+                    codex_state: None,
+                    pi_state: None,
+                    ag_unit: None,
+                    delta_records: recs,
+                    reset_occurred: true,
+                    had_error: false,
+                }
+            }
+            Err(_) => error_outcome(item),
+        },
+    }
+}
+
+fn run_stateless_transcript<F>(
+    item: &WorkItem,
+    markers: &[&str],
+    parse_line: &mut F,
+) -> WorkerOutcome
+where
+    F: FnMut(&str) -> Vec<UsageRecord>,
+{
+    match read_transcript_file(
+        &item.path,
+        markers,
+        item.resume_offset,
+        item.resume_guard,
+        parse_line,
+    ) {
+        Ok(res) => WorkerOutcome {
+            kind: item.kind,
+            key: item.key.clone(),
+            file_size: item.file_size,
+            mtime_ms: item.mtime_ms,
+            next_offset: res.next_offset,
+            guard_hash: res.guard_hash,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            delta_records: res.records,
+            reset_occurred: res.reset_occurred || item.resume_offset == 0,
+            had_error: false,
+        },
+        Err(_) => error_outcome(item),
+    }
+}
+
+fn execute_codex_item(item: &WorkItem) -> WorkerOutcome {
+    let mut state = item.codex_state.clone().unwrap_or_default();
+    let mut fresh_state = CodexScanState::default();
+    let can_resume = item.resume_offset > 0 && item.resume_guard.is_some();
+
+    let attempt = if can_resume {
+        read_transcript_file(
+            &item.path,
+            CODEX_MARKERS,
+            item.resume_offset,
+            item.resume_guard,
+            |line| parse_codex_line(line, &mut state),
+        )
+    } else {
+        read_transcript_file(&item.path, CODEX_MARKERS, 0, None, |line| {
+            parse_codex_line(line, &mut fresh_state)
+        })
+    };
+
+    match attempt {
+        Ok(res) if res.reset_occurred && can_resume => {
+            let mut rerun_state = CodexScanState::default();
+            match read_transcript_file(&item.path, CODEX_MARKERS, 0, None, |line| {
+                parse_codex_line(line, &mut rerun_state)
+            }) {
+                Ok(full) => WorkerOutcome {
+                    kind: item.kind,
+                    key: item.key.clone(),
+                    file_size: item.file_size,
+                    mtime_ms: item.mtime_ms,
+                    next_offset: full.next_offset,
+                    guard_hash: full.guard_hash,
+                    fingerprint: None,
+                    codex_state: Some(rerun_state),
+                    pi_state: None,
+                    ag_unit: None,
+                    delta_records: full.records,
+                    reset_occurred: true,
+                    had_error: false,
+                },
+                Err(_) => error_outcome(item),
+            }
+        }
+        Ok(res) => WorkerOutcome {
+            kind: item.kind,
+            key: item.key.clone(),
+            file_size: item.file_size,
+            mtime_ms: item.mtime_ms,
+            next_offset: res.next_offset,
+            guard_hash: res.guard_hash,
+            fingerprint: None,
+            codex_state: Some(if can_resume { state } else { fresh_state }),
+            pi_state: None,
+            ag_unit: None,
+            delta_records: res.records,
+            reset_occurred: !can_resume || res.reset_occurred,
+            had_error: false,
+        },
+        Err(_) => error_outcome(item),
+    }
+}
+
+fn execute_pi_item(item: &WorkItem) -> WorkerOutcome {
+    let mut state = item.pi_state.clone().unwrap_or_default();
+    let mut fresh_state = PiScanState::default();
+    let can_resume = item.resume_offset > 0 && item.resume_guard.is_some();
+
+    let attempt = if can_resume {
+        read_transcript_file(
+            &item.path,
+            PI_MARKERS,
+            item.resume_offset,
+            item.resume_guard,
+            |line| parse_pi_line(line, &mut state),
+        )
+    } else {
+        read_transcript_file(&item.path, PI_MARKERS, 0, None, |line| {
+            parse_pi_line(line, &mut fresh_state)
+        })
+    };
+
+    match attempt {
+        Ok(res) if res.reset_occurred && can_resume => {
+            let mut rerun_state = PiScanState::default();
+            match read_transcript_file(&item.path, PI_MARKERS, 0, None, |line| {
+                parse_pi_line(line, &mut rerun_state)
+            }) {
+                Ok(full) => WorkerOutcome {
+                    kind: item.kind,
+                    key: item.key.clone(),
+                    file_size: item.file_size,
+                    mtime_ms: item.mtime_ms,
+                    next_offset: full.next_offset,
+                    guard_hash: full.guard_hash,
+                    fingerprint: None,
+                    codex_state: None,
+                    pi_state: Some(rerun_state),
+                    ag_unit: None,
+                    delta_records: full.records,
+                    reset_occurred: true,
+                    had_error: false,
+                },
+                Err(_) => error_outcome(item),
+            }
+        }
+        Ok(res) => WorkerOutcome {
+            kind: item.kind,
+            key: item.key.clone(),
+            file_size: item.file_size,
+            mtime_ms: item.mtime_ms,
+            next_offset: res.next_offset,
+            guard_hash: res.guard_hash,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: Some(if can_resume { state } else { fresh_state }),
+            ag_unit: None,
+            delta_records: res.records,
+            reset_occurred: !can_resume || res.reset_occurred,
+            had_error: false,
+        },
+        Err(_) => error_outcome(item),
+    }
+}
+
+fn error_outcome(item: &WorkItem) -> WorkerOutcome {
+    WorkerOutcome {
+        kind: item.kind,
+        key: item.key.clone(),
+        file_size: item.file_size,
+        mtime_ms: item.mtime_ms,
+        next_offset: item.resume_offset,
+        guard_hash: item.resume_guard,
+        fingerprint: item.fingerprint.clone(),
+        codex_state: None,
+        pi_state: None,
+        ag_unit: None,
+        delta_records: Vec::new(),
+        reset_occurred: false,
+        had_error: true,
+    }
+}
+
+fn apply_outcome(
+    entries: &mut HashMap<String, CachedFileEntry>,
+    outcome: WorkerOutcome,
+    updated_at_ms: i64,
+) -> CachedFileEntry {
+    let provider = outcome.kind.provider();
+    let records = if outcome.reset_occurred {
+        outcome.delta_records
+    } else if let Some(existing) = entries.get(&outcome.key) {
+        let mut combined = existing.records.clone();
+        combined.extend(outcome.delta_records);
+        combined
+    } else {
+        outcome.delta_records
+    };
+
+    let entry = CachedFileEntry {
+        key: outcome.key.clone(),
+        provider,
+        file_size: outcome.file_size,
+        mtime_ms: outcome.mtime_ms,
+        next_offset: outcome.next_offset,
+        guard_hash: outcome.guard_hash,
+        fingerprint: outcome.fingerprint,
+        codex_state: outcome.codex_state,
+        pi_state: outcome.pi_state,
+        ag_unit: outcome.ag_unit,
+        records,
+        updated_at_ms,
+    };
+    entries.insert(outcome.key, entry.clone());
+    entry
+}
+
+fn assemble_all_records(
+    entries: &HashMap<String, CachedFileEntry>,
+    since_ms: i64,
+) -> Vec<UsageRecord> {
+    let mut all_records = Vec::new();
+
+    // Cross-file deduplication for Codex sessions (including moves into archived_sessions)
+    let mut codex_session_winners: HashMap<String, (String, usize, u64)> = HashMap::new();
+    for (path, entry) in entries {
+        if entry.provider == UsageProviderKind::Codex {
+            let mut counts: HashMap<&str, (usize, u64)> = HashMap::new();
+            for r in &entry.records {
+                if !r.session_id.is_empty() {
+                    let e = counts.entry(r.session_id.as_str()).or_insert((0, 0));
+                    e.0 += 1;
+                    e.1 = e.1.saturating_add(r.totals.total_tokens());
+                }
+            }
+            for (sid, (cnt, toks)) in counts {
+                let replace = match codex_session_winners.get(sid) {
+                    None => true,
+                    Some((prev_path, prev_cnt, prev_toks)) => {
+                        (cnt, toks) > (*prev_cnt, *prev_toks)
+                            || ((cnt, toks) == (*prev_cnt, *prev_toks) && path < prev_path)
+                    }
+                };
+                if replace {
+                    codex_session_winners.insert(sid.to_string(), (path.clone(), cnt, toks));
+                }
+            }
+        }
+    }
+
+    // Deterministic path order prevents HashMap randomization from changing which file
+    // claims shared dedupe_keys (e.g. forked Claude transcripts) across launches.
+    let mut ordered_entries: Vec<(&String, &CachedFileEntry)> = entries.iter().collect();
+    ordered_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    let mut ag_units: Vec<&AntigravityDbCacheUnit> = Vec::new();
+    for (path, entry) in ordered_entries {
+        match entry.provider {
+            UsageProviderKind::Codex => {
+                for rec in &entry.records {
+                    if !rec.session_id.is_empty()
+                        && let Some((winner_path, _, _)) = codex_session_winners.get(&rec.session_id)
+                        && winner_path != path
+                    {
+                        continue;
+                    }
+                    if since_ms <= 0 || rec.timestamp_ms >= since_ms {
+                        all_records.push(rec.clone());
+                    }
+                }
+            }
+            UsageProviderKind::Antigravity => {
+                if let Some(ref unit) = entry.ag_unit {
+                    ag_units.push(unit);
+                }
+            }
+            _ => {
+                for rec in &entry.records {
+                    if since_ms <= 0 || rec.timestamp_ms >= since_ms {
+                        all_records.push(rec.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if !ag_units.is_empty() {
+        all_records.extend(finalize_antigravity_units(&ag_units, since_ms));
+    }
+
+    all_records
+}
+
+fn build_statuses(tracks: &HashMap<UsageProviderKind, ProviderTrack>) -> Vec<ProviderSourceStatus> {
+    let ordered = [
+        UsageProviderKind::Claude,
+        UsageProviderKind::Codex,
+        UsageProviderKind::Antigravity,
+        UsageProviderKind::OpenCode,
+        UsageProviderKind::Grok,
+        UsageProviderKind::Pi,
+        UsageProviderKind::Muse,
+    ];
+    ordered
+        .into_iter()
+        .map(|provider| {
+            let track = tracks.get(&provider);
+            let any_dir = track.is_some_and(|t| t.any_dir_found);
+            let had_error = track.is_some_and(|t| t.had_error);
+            let files_scanned = track.map_or(0, |t| t.files_scanned);
+            let malformed_records = track.map_or(0, |t| t.malformed_records);
+
+            let state = if !any_dir && !had_error {
+                ProviderSourceState::Missing
+            } else if had_error {
+                ProviderSourceState::Partial
+            } else {
+                ProviderSourceState::Ok
+            };
+
+            let message = had_error.then(|| match provider {
+                UsageProviderKind::Antigravity => {
+                    "Some Antigravity databases could not be read.".to_string()
+                }
+                UsageProviderKind::OpenCode => {
+                    "Some OpenCode history could not be read.".to_string()
+                }
+                _ => format!(
+                    "Some {} transcript files could not be read.",
+                    provider.label()
+                ),
+            });
+
+            ProviderSourceStatus {
+                provider,
+                state,
+                files_scanned,
+                malformed_records,
+                message,
+            }
+        })
+        .collect()
+}
+
+fn canonical_key(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage::types::{UsageSpeed, UsageTokenTotals};
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn compute_worker_coalesces_updates_and_publishes_mailbox_atomically() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let initial_query = ViewQuery {
+            query_gen: 1,
+            window_preset: WindowPreset::Days7,
+            custom_since_day: None,
+            custom_until_day: None,
+            hidden_providers: BTreeSet::new(),
+            selected_projects: BTreeSet::new(),
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+        };
+        let mailbox = Arc::new(Mutex::new(UiMailbox::default()));
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_flag = woken.clone();
+        let worker = spawn_compute_worker_with(initial_query.clone(), mailbox.clone(), move || {
+            woken_flag.store(true, Ordering::Release);
+        });
+
+        let mk_rec = |tok: u64, sid: &str| UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: now_ms - 5_000,
+            model: "claude-opus-5-5".into(),
+            rate_model: None,
+            session_id: sid.into(),
+            project: Some("/Users/demo/dev/app".into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: tok,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: Some(3.0),
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+
+        // Burst two snapshots + completion + query change rapidly
+        let tx = worker.sender();
+        let _ = tx.send(WorkerMsg::RecordsSnapshot(Arc::new(vec![mk_rec(
+            1_000, "s1",
+        )])));
+        let _ = tx.send(WorkerMsg::Query(ViewQuery {
+            query_gen: 7,
+            window_preset: WindowPreset::Days30,
+            ..initial_query
+        }));
+        let _ = tx.send(WorkerMsg::ScanCompleted {
+            scan_id: 42,
+            records: Arc::new(vec![mk_rec(2_000, "s1"), mk_rec(3_000, "s2")]),
+            statuses: vec![ProviderSourceStatus {
+                provider: UsageProviderKind::Claude,
+                state: ProviderSourceState::Ok,
+                files_scanned: 2,
+                malformed_records: 0,
+                message: None,
+            }],
+            scanned_at_ms: now_ms,
+            silent: false,
+        });
+
+        // Wait up to 2s for worker to settle & publish ScanCompleted
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (snap, done) = loop {
+            if let Ok(mut mb) = mailbox.lock()
+                && mb.completed.is_some()
+                && mb.snapshot.is_some()
+            {
+                break (mb.snapshot.take().unwrap(), mb.completed.take().unwrap());
+            }
+            assert!(Instant::now() < deadline, "compute worker timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert!(woken.load(Ordering::Acquire));
+        assert_eq!(done.scan_id, 42);
+        assert_eq!(snap.query_gen, 7);
+        assert_eq!(snap.merged.sessions, 2);
+        assert_eq!(snap.merged.total_tokens, 5_200);
+        assert_eq!(snap.today_sessions, 2);
+        assert_eq!(snap.today_tokens, 5_200);
+        assert!((snap.today_cost_usd - 6.0).abs() < 1e-6);
+        assert!(snap.providers_with_data.contains(&UsageProviderKind::Claude));
+        assert_eq!(snap.window.preset, WindowPreset::Days30);
+
+        // Sending RefreshClock for tomorrow rolls Today totals over to zero without rescanning
+        let tomorrow_ms = now_ms + DAY_MS;
+        let _ = tx.send(WorkerMsg::RefreshClock {
+            now_ms: tomorrow_ms,
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let rolled_snap = loop {
+            if let Ok(mut mb) = mailbox.lock()
+                && let Some(next) = mb.snapshot.take()
+            {
+                break next;
+            }
+            assert!(Instant::now() < deadline, "clock refresh timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(rolled_snap.today_tokens, 0);
+        assert_eq!(rolled_snap.today_sessions, 0);
+        assert_eq!(rolled_snap.merged.total_tokens, 5_200);
+    }
+
+    #[test]
+    fn today_totals_stay_accurate_across_past_custom_ranges_and_hidden_providers() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let today_rec = UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: now_ms - 1_000,
+            model: "claude-opus-5-5".into(),
+            rate_model: None,
+            session_id: "today-1".into(),
+            project: Some("/Users/demo/dev/app".into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 1_500,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 500,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: Some(2.5),
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+        let hidden_today_rec = UsageRecord {
+            provider: UsageProviderKind::Codex,
+            timestamp_ms: now_ms - 2_000,
+            model: "gpt-5".into(),
+            rate_model: None,
+            session_id: "today-2".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 9_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 1_000,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: Some(9.0),
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+        let old_rec = UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: now_ms - 15 * DAY_MS,
+            model: "claude-opus-5-5".into(),
+            rate_model: None,
+            session_id: "old-1".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 4_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 1_000,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: Some(7.0),
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+
+        let records = vec![today_rec, hidden_today_rec, old_rec];
+        let rates = RateTable::built_in_fallback();
+        let mut resolver = ProjectRootResolver::pure();
+        let providers_with_data = BTreeSet::from([
+            UsageProviderKind::Claude,
+            UsageProviderKind::Codex,
+        ]);
+
+        // View a past custom range that does NOT include today, with Codex hidden
+        let past_day = local_today(now_ms - 15 * DAY_MS)
+            .format("%Y-%m-%d")
+            .to_string();
+        let query = ViewQuery {
+            query_gen: 3,
+            window_preset: WindowPreset::Custom,
+            custom_since_day: Some(past_day.clone()),
+            custom_until_day: Some(past_day),
+            hidden_providers: BTreeSet::from([UsageProviderKind::Codex]),
+            selected_projects: BTreeSet::new(),
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+        };
+
+        let snap = compute_snapshot(
+            &records,
+            &rates,
+            &query,
+            now_ms,
+            Some(now_ms - 15 * DAY_MS),
+            &providers_with_data,
+            &mut resolver,
+        );
+
+        assert_eq!(snap.query_gen, 3);
+        // Active window reflects only the past day
+        assert_eq!(snap.merged.total_tokens, 5_000);
+        assert!((snap.merged.cost_usd - 7.0).abs() < 1e-6);
+
+        // Today totals still reflect today's Claude record, excluding hidden Codex and old records
+        assert_eq!(snap.today_tokens, 2_000);
+        assert_eq!(snap.today_sessions, 1);
+        assert!((snap.today_cost_usd - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compute_snapshot_filters_multiple_selected_projects() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mk = |project: Option<&str>, tok: u64, sid: &str| UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: now_ms - 1_000,
+            model: "claude-opus-5-5".into(),
+            rate_model: None,
+            session_id: sid.into(),
+            project: project.map(String::from),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: tok,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: Some(1.0),
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+        let records = vec![
+            mk(Some("/Users/demo/dev/wave"), 1_000, "s1"),
+            mk(Some("/Users/demo/dev/wave-rewrite"), 2_000, "s2"),
+            mk(Some("/Users/demo/dev/other"), 4_000, "s3"),
+        ];
+        let rates = RateTable::built_in_fallback();
+        let mut resolver = ProjectRootResolver::pure();
+        let providers_with_data = BTreeSet::from([UsageProviderKind::Claude]);
+        let query = ViewQuery {
+            query_gen: 9,
+            window_preset: WindowPreset::Days7,
+            custom_since_day: None,
+            custom_until_day: None,
+            hidden_providers: BTreeSet::new(),
+            selected_projects: BTreeSet::from([
+                "/Users/demo/dev/wave".to_string(),
+                "/Users/demo/dev/wave-rewrite".to_string(),
+            ]),
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+        };
+        let snap = compute_snapshot(
+            &records,
+            &rates,
+            &query,
+            now_ms,
+            Some(now_ms - 1_000),
+            &providers_with_data,
+            &mut resolver,
+        );
+        assert_eq!(snap.query_gen, 9);
+        assert_eq!(snap.all_projects.len(), 3);
+        assert_eq!(snap.merged.total_tokens, 3_000);
+        assert_eq!(snap.merged.sessions, 2);
+        assert_eq!(snap.merged.projects.len(), 2);
+        let merged_keys: Vec<&str> = snap
+            .merged
+            .projects
+            .iter()
+            .map(|p| p.project_key.as_str())
+            .collect();
+        assert!(merged_keys.contains(&"/Users/demo/dev/wave"));
+        assert!(merged_keys.contains(&"/Users/demo/dev/wave-rewrite"));
+        assert!(!merged_keys.contains(&"/Users/demo/dev/other"));
+        let token_share_sum: f64 = snap.merged.projects.iter().map(|p| p.token_share).sum();
+        let cost_share_sum: f64 = snap.merged.projects.iter().map(|p| p.cost_share).sum();
+        assert!((token_share_sum - 1.0).abs() < 1e-6);
+        assert!((cost_share_sum - 1.0).abs() < 1e-6);
+        for proj in &snap.merged.projects {
+            let expected_tok = if proj.project_key == "/Users/demo/dev/wave-rewrite" {
+                2.0 / 3.0
+            } else {
+                1.0 / 3.0
+            };
+            assert!((proj.token_share - expected_tok).abs() < 1e-6);
+            assert!((proj.cost_share - 0.5).abs() < 1e-6);
+        }
+        // Today totals also track active project & provider filters
+        assert_eq!(snap.today_tokens, 3_000);
+        assert_eq!(snap.today_sessions, 2);
+    }
+
+    #[test]
+    fn compute_snapshot_applies_hidden_providers_with_selected_projects() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mk = |provider: UsageProviderKind, project: &str, tok: u64, cost: f64, sid: &str| {
+            UsageRecord {
+                provider,
+                timestamp_ms: now_ms - 1_000,
+                model: "claude-opus-5-5".into(),
+                rate_model: None,
+                session_id: sid.into(),
+                project: Some(project.to_string()),
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: tok,
+                    cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    output_tokens: 0,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: Some(cost),
+                speed: UsageSpeed::Standard,
+                dedupe_key: None,
+            }
+        };
+        let records = vec![
+            mk(UsageProviderKind::Claude, "/Users/demo/dev/wave", 1_000, 1.0, "s1"),
+            mk(UsageProviderKind::Codex, "/Users/demo/dev/wave", 3_000, 3.0, "s2"),
+            mk(UsageProviderKind::Codex, "/Users/demo/dev/codex-only", 5_000, 5.0, "s3"),
+            mk(UsageProviderKind::Claude, "/Users/demo/dev/other", 2_000, 2.0, "s4"),
+        ];
+        let rates = RateTable::built_in_fallback();
+        let mut resolver = ProjectRootResolver::pure();
+        let providers_with_data =
+            BTreeSet::from([UsageProviderKind::Claude, UsageProviderKind::Codex]);
+        let query = ViewQuery {
+            query_gen: 10,
+            window_preset: WindowPreset::Days7,
+            custom_since_day: None,
+            custom_until_day: None,
+            hidden_providers: BTreeSet::from([UsageProviderKind::Codex]),
+            selected_projects: BTreeSet::from([
+                "/Users/demo/dev/wave".to_string(),
+                "/Users/demo/dev/codex-only".to_string(),
+            ]),
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+        };
+        let snap = compute_snapshot(
+            &records,
+            &rates,
+            &query,
+            now_ms,
+            Some(now_ms - 1_000),
+            &providers_with_data,
+            &mut resolver,
+        );
+        // `all_projects` excludes hidden Codex provider too
+        assert_eq!(snap.all_projects.len(), 2);
+        // `merged.projects` intersects active providers + selected_projects -> only `/Users/demo/dev/wave`
+        assert_eq!(snap.merged.projects.len(), 1);
+        assert_eq!(snap.merged.projects[0].project_key, "/Users/demo/dev/wave");
+        assert_eq!(snap.merged.projects[0].total_tokens, 1_000);
+        assert!((snap.merged.projects[0].cost_usd - 1.0).abs() < 1e-6);
+        assert!((snap.merged.projects[0].token_share - 1.0).abs() < 1e-6);
+        assert!((snap.merged.projects[0].cost_share - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn assemble_all_records_dedupes_codex_session_across_sessions_and_archived_sessions() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mk_codex_rec = |sid: &str, tok: u64, ts_offset: i64| UsageRecord {
+            provider: UsageProviderKind::Codex,
+            timestamp_ms: now_ms - ts_offset,
+            model: "gpt-5.3-codex".into(),
+            rate_model: None,
+            session_id: sid.into(),
+            project: Some("/Users/demo/dev/app".into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: tok,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+        let mk_entry = |key: &str, records: Vec<UsageRecord>| CachedFileEntry {
+            key: key.to_string(),
+            provider: UsageProviderKind::Codex,
+            file_size: 100,
+            mtime_ms: now_ms,
+            next_offset: 100,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records,
+            updated_at_ms: now_ms,
+        };
+
+        let mut entries = HashMap::new();
+        // Case 1: archived_sessions copy has more records than stale sessions copy -> archived wins
+        let active_path_1 = "/Users/demo/.codex/sessions/2026/11/20/rollout-s1.jsonl";
+        let archived_path_1 = "/Users/demo/.codex/archived_sessions/rollout-s1.jsonl.zst";
+        entries.insert(
+            active_path_1.to_string(),
+            mk_entry(active_path_1, vec![mk_codex_rec("sess-1", 1_000, 5_000)]),
+        );
+        entries.insert(
+            archived_path_1.to_string(),
+            mk_entry(
+                archived_path_1,
+                vec![
+                    mk_codex_rec("sess-1", 1_000, 5_000),
+                    mk_codex_rec("sess-1", 2_000, 2_000),
+                ],
+            ),
+        );
+
+        // Case 2: same record count, archived_sessions copy has more tokens -> archived wins
+        let active_path_2 = "/Users/demo/.codex/sessions/2026/11/20/rollout-s2.jsonl";
+        let archived_path_2 = "/Users/demo/.codex/archived_sessions/rollout-s2.jsonl";
+        entries.insert(
+            active_path_2.to_string(),
+            mk_entry(active_path_2, vec![mk_codex_rec("sess-2", 500, 3_000)]),
+        );
+        entries.insert(
+            archived_path_2.to_string(),
+            mk_entry(archived_path_2, vec![mk_codex_rec("sess-2", 1_500, 3_000)]),
+        );
+
+        // Case 3: unique archived-only session -> included
+        let archived_path_3 = "/Users/demo/.codex/archived_sessions/rollout-s3.jsonl.zst";
+        entries.insert(
+            archived_path_3.to_string(),
+            mk_entry(archived_path_3, vec![mk_codex_rec("sess-3", 4_000, 1_000)]),
+        );
+
+        let assembled = assemble_all_records(&entries, 0);
+        // Should have 2 records for sess-1 + 1 for sess-2 + 1 for sess-3 = 4 total (no double-counting)
+        assert_eq!(assembled.len(), 4);
+
+        let total_tokens_for = |sid: &str| -> u64 {
+            assembled
+                .iter()
+                .filter(|r| r.session_id == sid)
+                .map(|r| r.totals.total_tokens())
+                .sum()
+        };
+        assert_eq!(total_tokens_for("sess-1"), 3_200);
+        assert_eq!(total_tokens_for("sess-2"), 1_600);
+        assert_eq!(total_tokens_for("sess-3"), 4_100);
+    }
+
+    #[test]
+    fn assemble_all_records_orders_files_deterministically_for_shared_claude_dedupe_keys() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mk = |sid: &str, dk: &str, tok: u64| UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: now_ms - 1_000,
+            model: "claude-opus-5-5".into(),
+            rate_model: None,
+            session_id: sid.into(),
+            project: Some("/Users/demo/dev/app".into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: tok,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: Some(dk.into()),
+        };
+        let mk_entry = |key: &str, records: Vec<UsageRecord>| CachedFileEntry {
+            key: key.to_string(),
+            provider: UsageProviderKind::Claude,
+            file_size: 100,
+            mtime_ms: now_ms,
+            next_offset: 100,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records,
+            updated_at_ms: now_ms,
+        };
+
+        let mut entries = HashMap::new();
+        // Insert in reverse alphabetical order; deterministic sort must emit 1ecf before 69ab
+        entries.insert(
+            "/Users/demo/.claude/projects/p/69ab.jsonl".to_string(),
+            mk_entry(
+                "/Users/demo/.claude/projects/p/69ab.jsonl",
+                vec![
+                    mk("69ab", "msg1:req1", 1_000),
+                    mk("69ab", "msg2:req2", 2_000),
+                ],
+            ),
+        );
+        entries.insert(
+            "/Users/demo/.claude/projects/p/1ecf.jsonl".to_string(),
+            mk_entry(
+                "/Users/demo/.claude/projects/p/1ecf.jsonl",
+                vec![mk("1ecf", "msg1:req1", 1_000)],
+            ),
+        );
+
+        let assembled = assemble_all_records(&entries, 0);
+        assert_eq!(assembled[0].session_id, "1ecf");
+        assert_eq!(assembled[1].session_id, "69ab");
+
+        let rates = RateTable::built_in_fallback();
+        let mut resolver = ProjectRootResolver::pure();
+        let providers_with_data = BTreeSet::from([UsageProviderKind::Claude]);
+        let query = ViewQuery {
+            query_gen: 1,
+            window_preset: WindowPreset::Past24h,
+            custom_since_day: None,
+            custom_until_day: None,
+            hidden_providers: BTreeSet::new(),
+            selected_projects: BTreeSet::new(),
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+        };
+        let snap = compute_snapshot(
+            &assembled,
+            &rates,
+            &query,
+            now_ms,
+            Some(now_ms - 1_000),
+            &providers_with_data,
+            &mut resolver,
+        );
+        assert_eq!(snap.merged.sessions, 2);
+        assert_eq!(snap.merged.total_tokens, 3_200);
+    }
+}

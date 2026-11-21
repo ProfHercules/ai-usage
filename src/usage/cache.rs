@@ -1,0 +1,500 @@
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::format::DAY_MS;
+use super::providers::antigravity::AntigravityDbCacheUnit;
+use super::providers::codex::CodexScanState;
+use super::providers::pi::PiScanState;
+use super::settings::app_data_dir;
+use super::types::{UsageProviderKind, UsageRecord};
+
+pub const CACHE_SCHEMA_VERSION: u32 = 3;
+
+fn provider_to_str(provider: UsageProviderKind) -> &'static str {
+    match provider {
+        UsageProviderKind::Claude => "claude",
+        UsageProviderKind::Codex => "codex",
+        UsageProviderKind::Antigravity => "antigravity",
+        UsageProviderKind::OpenCode => "opencode",
+        UsageProviderKind::Grok => "grok",
+        UsageProviderKind::Pi => "pi",
+        UsageProviderKind::Muse => "muse",
+        UsageProviderKind::Cursor => "cursor",
+    }
+}
+
+fn provider_from_str(s: &str) -> Option<UsageProviderKind> {
+    match s {
+        "claude" => Some(UsageProviderKind::Claude),
+        "codex" => Some(UsageProviderKind::Codex),
+        "antigravity" => Some(UsageProviderKind::Antigravity),
+        "opencode" => Some(UsageProviderKind::OpenCode),
+        "grok" => Some(UsageProviderKind::Grok),
+        "pi" => Some(UsageProviderKind::Pi),
+        "muse" => Some(UsageProviderKind::Muse),
+        "cursor" => Some(UsageProviderKind::Cursor),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedFileEntry {
+    pub key: String,
+    pub provider: UsageProviderKind,
+    pub file_size: u64,
+    pub mtime_ms: i64,
+    pub next_offset: u64,
+    pub guard_hash: Option<u64>,
+    pub fingerprint: Option<String>,
+    pub codex_state: Option<CodexScanState>,
+    pub pi_state: Option<PiScanState>,
+    pub ag_unit: Option<AntigravityDbCacheUnit>,
+    pub records: Vec<UsageRecord>,
+    pub updated_at_ms: i64,
+}
+
+pub fn usage_cache_db_path() -> PathBuf {
+    app_data_dir().join("usage-cache.db")
+}
+
+pub struct UsageSqlCache {
+    conn: Connection,
+}
+
+impl UsageSqlCache {
+    pub fn open() -> rusqlite::Result<Self> {
+        let path = usage_cache_db_path();
+        match Self::open_at(&path) {
+            Ok(cache) => Ok(cache),
+            Err(_) => {
+                // Recover cleanly if a previous DB file was truncated/corrupt
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(path.with_extension("db-wal"));
+                let _ = fs::remove_file(path.with_extension("db-shm"));
+                Self::open_at(&path)
+            }
+        }
+    }
+
+    pub fn open_at(path: &Path) -> rusqlite::Result<Self> {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_millis(500))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16384;",
+        )?;
+
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+            .optional()?
+            .unwrap_or(0);
+
+        if version != CACHE_SCHEMA_VERSION {
+            conn.execute_batch(&format!(
+                "DROP TABLE IF EXISTS cached_files;
+                 PRAGMA user_version = {CACHE_SCHEMA_VERSION};"
+            ))?;
+        }
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cached_files (
+                key TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                mtime_ms INTEGER NOT NULL,
+                next_offset INTEGER NOT NULL,
+                guard_hash INTEGER,
+                fingerprint TEXT,
+                codex_state_json TEXT,
+                pi_state_json TEXT,
+                ag_unit_json TEXT,
+                records_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );",
+        )?;
+
+        Ok(Self { conn })
+    }
+
+    pub fn load_all_entries(&self) -> rusqlite::Result<HashMap<String, CachedFileEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key, provider, file_size, mtime_ms, next_offset, guard_hash,
+                    fingerprint, codex_state_json, pi_state_json, ag_unit_json,
+                    records_json, updated_at_ms
+             FROM cached_files",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let key: String = row.get(0)?;
+            let provider_raw: String = row.get(1)?;
+            let file_size_raw: i64 = row.get(2)?;
+            let mtime_ms: i64 = row.get(3)?;
+            let next_offset_raw: i64 = row.get(4)?;
+            let guard_hash_raw: Option<i64> = row.get(5)?;
+            let fingerprint: Option<String> = row.get(6)?;
+            let codex_state_json: Option<String> = row.get(7)?;
+            let pi_state_json: Option<String> = row.get(8)?;
+            let ag_unit_json: Option<String> = row.get(9)?;
+            let records_json: String = row.get(10)?;
+            let updated_at_ms: i64 = row.get(11)?;
+            Ok((
+                key,
+                provider_raw,
+                file_size_raw,
+                mtime_ms,
+                next_offset_raw,
+                guard_hash_raw,
+                fingerprint,
+                codex_state_json,
+                pi_state_json,
+                ag_unit_json,
+                records_json,
+                updated_at_ms,
+            ))
+        })?;
+
+        let mut map = HashMap::new();
+        for row in rows {
+            let Ok((
+                key,
+                provider_raw,
+                file_size_raw,
+                mtime_ms,
+                next_offset_raw,
+                guard_hash_raw,
+                fingerprint,
+                codex_state_json,
+                pi_state_json,
+                ag_unit_json,
+                records_json,
+                updated_at_ms,
+            )) = row
+            else {
+                continue;
+            };
+            let Some(provider) = provider_from_str(&provider_raw) else {
+                continue;
+            };
+            let Ok(records) = serde_json::from_str::<Vec<UsageRecord>>(&records_json) else {
+                continue;
+            };
+            let codex_state = codex_state_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<CodexScanState>(s).ok());
+            let pi_state = pi_state_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<PiScanState>(s).ok());
+            let ag_unit = ag_unit_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<AntigravityDbCacheUnit>(s).ok());
+
+            map.insert(
+                key.clone(),
+                CachedFileEntry {
+                    key,
+                    provider,
+                    file_size: file_size_raw.max(0) as u64,
+                    mtime_ms,
+                    next_offset: next_offset_raw.max(0) as u64,
+                    guard_hash: guard_hash_raw.map(|v| v as u64),
+                    fingerprint,
+                    codex_state,
+                    pi_state,
+                    ag_unit,
+                    records,
+                    updated_at_ms,
+                },
+            );
+        }
+        Ok(map)
+    }
+
+    pub fn upsert_batch(&mut self, entries: &[CachedFileEntry]) -> rusqlite::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO cached_files (
+                    key, provider, file_size, mtime_ms, next_offset, guard_hash,
+                    fingerprint, codex_state_json, pi_state_json, ag_unit_json,
+                    records_json, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(key) DO UPDATE SET
+                    provider = excluded.provider,
+                    file_size = excluded.file_size,
+                    mtime_ms = excluded.mtime_ms,
+                    next_offset = excluded.next_offset,
+                    guard_hash = excluded.guard_hash,
+                    fingerprint = excluded.fingerprint,
+                    codex_state_json = excluded.codex_state_json,
+                    pi_state_json = excluded.pi_state_json,
+                    ag_unit_json = excluded.ag_unit_json,
+                    records_json = excluded.records_json,
+                    updated_at_ms = excluded.updated_at_ms",
+            )?;
+            for entry in entries {
+                let records_json =
+                    serde_json::to_string(&entry.records).unwrap_or_else(|_| "[]".into());
+                let codex_state_json = entry
+                    .codex_state
+                    .as_ref()
+                    .and_then(|s| serde_json::to_string(s).ok());
+                let pi_state_json = entry
+                    .pi_state
+                    .as_ref()
+                    .and_then(|s| serde_json::to_string(s).ok());
+                let ag_unit_json = entry
+                    .ag_unit
+                    .as_ref()
+                    .and_then(|s| serde_json::to_string(s).ok());
+                stmt.execute(params![
+                    entry.key,
+                    provider_to_str(entry.provider),
+                    entry.file_size.min(i64::MAX as u64) as i64,
+                    entry.mtime_ms,
+                    entry.next_offset.min(i64::MAX as u64) as i64,
+                    entry.guard_hash.map(|v| v as i64),
+                    entry.fingerprint,
+                    codex_state_json,
+                    pi_state_json,
+                    ag_unit_json,
+                    records_json,
+                    entry.updated_at_ms,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_keys(&mut self, keys: &[String]) -> rusqlite::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM cached_files WHERE key = ?1")?;
+            for k in keys {
+                stmt.execute(params![k])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn prune_expired(
+        &mut self,
+        entries: &mut HashMap<String, CachedFileEntry>,
+        retention_days: Option<u32>,
+        now_ms: i64,
+    ) -> rusqlite::Result<()> {
+        let Some(days) = retention_days else {
+            return Ok(());
+        };
+        let cutoff = now_ms.saturating_sub(i64::from(days) * DAY_MS);
+        let mut deleted_keys = Vec::new();
+        let mut dirty_entries = Vec::new();
+
+        for (key, entry) in entries.iter_mut() {
+            let before_rec = entry.records.len();
+            entry.records.retain(|r| r.timestamp_ms >= cutoff);
+            let mut changed = entry.records.len() != before_rec;
+
+            if let Some(ref mut ag_unit) = entry.ag_unit {
+                let before_cand = ag_unit.candidates.len();
+                ag_unit
+                    .candidates
+                    .retain(|c| c.record.timestamp_ms >= cutoff);
+                if ag_unit.candidates.len() != before_cand {
+                    changed = true;
+                }
+            }
+
+            let empty_records = entry.records.is_empty()
+                && entry
+                    .ag_unit
+                    .as_ref()
+                    .is_none_or(|u| u.candidates.is_empty());
+
+            if empty_records && !Path::new(key).exists() {
+                deleted_keys.push(key.clone());
+            } else if changed {
+                dirty_entries.push(entry.clone());
+            }
+        }
+
+        for k in &deleted_keys {
+            entries.remove(k);
+        }
+        if !deleted_keys.is_empty() {
+            self.delete_keys(&deleted_keys)?;
+        }
+        if !dirty_entries.is_empty() {
+            self.upsert_batch(&dirty_entries)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage::types::{UsageSpeed, UsageTokenTotals};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("ai_usage_cache_test_{tag}_{}_{}", std::process::id(), n));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create tempdir");
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_record(ts: i64) -> UsageRecord {
+        UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: ts,
+            model: "claude-opus-5-5".into(),
+            rate_model: None,
+            session_id: "sess-1".into(),
+            project: Some("/Users/dev/app".into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 100,
+                cached_input_tokens: 200,
+                cache_creation_tokens: 50,
+                output_tokens: 40,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: Some("k1".into()),
+        }
+    }
+
+    #[test]
+    fn sqlite_cache_roundtrip_preserves_guard_hash_and_project() {
+        let dir = TestTempDir::new("roundtrip");
+        let db_path = dir.path().join("usage-cache.db");
+
+        let guard = 0xDEAD_BEEF_CAFE_BABEu64;
+        let entry = CachedFileEntry {
+            key: "/tmp/transcript.jsonl".into(),
+            provider: UsageProviderKind::Codex,
+            file_size: 4096,
+            mtime_ms: 1_795_000_000_000,
+            next_offset: 4096,
+            guard_hash: Some(guard),
+            fingerprint: None,
+            codex_state: Some(CodexScanState {
+                session_id: "sess-1".into(),
+                model: "gpt-5".into(),
+                cwd: Some("/Users/dev/app".into()),
+                ..Default::default()
+            }),
+            pi_state: None,
+            ag_unit: None,
+            records: vec![sample_record(1_795_000_000_000)],
+            updated_at_ms: 1_795_000_001_000,
+        };
+
+        {
+            let mut cache = UsageSqlCache::open_at(&db_path).expect("open cache");
+            cache.upsert_batch(&[entry]).expect("upsert");
+        }
+
+        let cache = UsageSqlCache::open_at(&db_path).expect("reopen cache");
+        let loaded = cache.load_all_entries().expect("load all");
+        assert_eq!(loaded.len(), 1);
+        let got = loaded.get("/tmp/transcript.jsonl").expect("entry");
+        assert_eq!(got.guard_hash, Some(guard));
+        assert_eq!(got.provider, UsageProviderKind::Codex);
+        assert_eq!(got.records.len(), 1);
+        assert_eq!(got.records[0].project.as_deref(), Some("/Users/dev/app"));
+        assert_eq!(
+            got.codex_state.as_ref().and_then(|s| s.cwd.as_deref()),
+            Some("/Users/dev/app")
+        );
+    }
+
+    #[test]
+    fn sqlite_cache_resets_when_schema_version_differs() {
+        let dir = TestTempDir::new("schema_v2");
+        let db_path = dir.path().join("usage-cache.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("raw open");
+            conn.execute_batch(
+                "PRAGMA user_version = 1;
+                 CREATE TABLE cached_files (key TEXT PRIMARY KEY);",
+            )
+            .expect("seed v1");
+            conn.execute("INSERT INTO cached_files (key) VALUES ('old')", [])
+                .expect("insert v1");
+        }
+
+        let cache = UsageSqlCache::open_at(&db_path).expect("upgrade to v2");
+        let loaded = cache.load_all_entries().expect("load after reset");
+        assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn sqlite_cache_prune_expired_removes_old_missing_entries() {
+        let dir = TestTempDir::new("prune");
+        let db_path = dir.path().join("usage-cache.db");
+        let now_ms = 1_795_200_000_000i64;
+        let old_ts = now_ms - 10 * DAY_MS;
+
+        let mut map = HashMap::new();
+        map.insert(
+            "/nonexistent/old.jsonl".into(),
+            CachedFileEntry {
+                key: "/nonexistent/old.jsonl".into(),
+                provider: UsageProviderKind::Claude,
+                file_size: 100,
+                mtime_ms: old_ts,
+                next_offset: 100,
+                guard_hash: None,
+                fingerprint: None,
+                codex_state: None,
+                pi_state: None,
+                ag_unit: None,
+                records: vec![sample_record(old_ts)],
+                updated_at_ms: old_ts,
+            },
+        );
+
+        let mut cache = UsageSqlCache::open_at(&db_path).expect("open");
+        let entries_vec: Vec<_> = map.values().cloned().collect();
+        cache.upsert_batch(&entries_vec).expect("upsert");
+        cache
+            .prune_expired(&mut map, Some(5), now_ms)
+            .expect("prune");
+        assert!(map.is_empty());
+        assert!(cache.load_all_entries().expect("reload").is_empty());
+    }
+}

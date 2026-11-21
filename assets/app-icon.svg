@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="140" y1="90" x2="884" y2="934" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#221F33"/>
+      <stop offset="52%" stop-color="#151320"/>
+      <stop offset="100%" stop-color="#0E0D16"/>
+    </linearGradient>
+
+    <linearGradient id="rim" x1="100" y1="100" x2="924" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#484366" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#2B2740" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#1E1C2E" stop-opacity="0.7"/>
+    </linearGradient>
+
+    <radialGradient id="ambient" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(560 440) rotate(130) scale(440)">
+      <stop offset="0%" stop-color="#E27D5B" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#8A86F2" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#151320" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="terracottaArea" x1="512" y1="275" x2="512" y2="795" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E27D5B" stop-opacity="0.46"/>
+      <stop offset="70%" stop-color="#E27D5B" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#E27D5B" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <linearGradient id="lavenderArea" x1="512" y1="455" x2="512" y2="795" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8A86F2" stop-opacity="0.34"/>
+      <stop offset="85%" stop-color="#8A86F2" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#8A86F2" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <linearGradient id="terracottaStroke" x1="170" y1="680" x2="854" y2="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F09876"/>
+      <stop offset="55%" stop-color="#E27D5B"/>
+      <stop offset="100%" stop-color="#FFB196"/>
+    </linearGradient>
+
+    <linearGradient id="lavenderStroke" x1="170" y1="730" x2="854" y2="495" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7B78E0"/>
+      <stop offset="50%" stop-color="#9A96FF"/>
+      <stop offset="100%" stop-color="#C2BFFF"/>
+    </linearGradient>
+
+    <filter id="shadow" x="60" y="70" width="904" height="904" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#000000" flood-opacity="0.42"/>
+    </filter>
+
+    <filter id="glowWarm" x="140" y="220" width="744" height="580" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#E27D5B" flood-opacity="0.40"/>
+    </filter>
+
+    <clipPath id="squircleClip">
+      <rect x="100" y="100" width="824" height="824" rx="185"/>
+    </clipPath>
+  </defs>
+
+  <!-- Main macOS squircle shell -->
+  <g filter="url(#shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  </g>
+
+  <g clip-path="url(#squircleClip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#ambient)"/>
+
+    <!-- Subtle top meter header accent bars -->
+    <rect x="180" y="205" width="210" height="22" rx="11" fill="#F2F1F8" fill-opacity="0.90"/>
+    <rect x="180" y="246" width="126" height="12" rx="6" fill="#9A98B0" fill-opacity="0.42"/>
+    <circle cx="808" cy="216" r="14" fill="#E27D5B"/>
+    <circle cx="764" cy="216" r="14" fill="#8A86F2" fill-opacity="0.88"/>
+    <circle cx="720" cy="216" r="14" fill="#E6E5F0" fill-opacity="0.80"/>
+
+    <!-- Minimal horizontal chart gridlines -->
+    <line x1="150" y1="360" x2="874" y2="360" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="3"/>
+    <line x1="150" y1="505" x2="874" y2="505" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="3"/>
+    <line x1="150" y1="650" x2="874" y2="650" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="3"/>
+    <line x1="150" y1="795" x2="874" y2="795" stroke="#FFFFFF" stroke-opacity="0.11" stroke-width="3"/>
+
+    <!-- Secondary lavender curve (Antigravity / secondary providers) -->
+    <path d="M 150 745 C 275 745, 345 640, 465 658 C 585 676, 650 515, 760 520 C 815 522, 850 555, 874 585 L 874 795 L 150 795 Z"
+          fill="url(#lavenderArea)"/>
+    <path d="M 150 745 C 275 745, 345 640, 465 658 C 585 676, 650 515, 760 520 C 815 522, 850 555, 874 585"
+          stroke="url(#lavenderStroke)" stroke-width="18" stroke-linecap="round"/>
+
+    <!-- Primary terracotta spline (signature usage curve) -->
+    <path d="M 150 690 C 245 690, 295 452, 392 452 C 475 452, 505 568, 576 534 C 655 496, 682 288, 756 292 C 810 295, 845 432, 874 475 L 874 795 L 150 795 Z"
+          fill="url(#terracottaArea)"/>
+    <path d="M 150 690 C 245 690, 295 452, 392 452 C 475 452, 505 568, 576 534 C 655 496, 682 288, 756 292 C 810 295, 845 432, 874 475"
+          stroke="url(#terracottaStroke)" stroke-width="24" stroke-linecap="round" filter="url(#glowWarm)"/>
+
+    <!-- Vertical hover hairline + crisp peak dot -->
+    <line x1="752" y1="265" x2="752" y2="795" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="4" stroke-dasharray="10 10"/>
+    <circle cx="752" cy="292" r="24" fill="#151320" stroke="#FFB196" stroke-width="10"/>
+    <circle cx="752" cy="520" r="16" fill="#151320" stroke="#A6A3FF" stroke-width="8"/>
+  </g>
+
+  <!-- Crisp inner rim border -->
+  <rect x="102" y="102" width="820" height="820" rx="183" stroke="url(#rim)" stroke-width="4"/>
+</svg>

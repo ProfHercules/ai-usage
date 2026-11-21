@@ -1,0 +1,704 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use super::settings::{ModelPriceOverride, app_data_dir};
+use super::types::{CategoryCost, UsageRecord, UsageSpeed, UsageTokenTotals};
+
+const LITELLM_RAW_URL: &str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+const RATES_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+const FIRST_PARTY_PROVIDERS: &[&str] = &[
+    "anthropic",
+    "deepseek",
+    "gemini",
+    "meta",
+    "mistral",
+    "openai",
+    "xai",
+];
+
+const UNPRICEABLE_MODELS: &[&str] = &["<synthetic>", "synthetic", "opus", "sonnet", "haiku", "fable"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TokenRates {
+    pub input_cost_per_token: f64,
+    pub output_cost_per_token: f64,
+    pub cache_read_cost_per_token: f64,
+    pub cache_creation_cost_per_token: f64,
+    pub cache_creation_1h_cost_per_token: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeedRates {
+    pub standard: TokenRates,
+    pub fast: Option<TokenRates>,
+    pub ultrafast: Option<TokenRates>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextTier {
+    pub threshold_tokens: u64,
+    pub rate: SpeedRates,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelRate {
+    pub speeds: SpeedRates,
+    /// Sorted by descending threshold.
+    pub context_tiers: Vec<ContextTier>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RateTable {
+    entries: HashMap<String, ModelRate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CostSource {
+    ProviderReported,
+    ModelPriced,
+    Unpriced,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PricedUsage {
+    pub cost_usd: f64,
+    pub cost_source: CostSource,
+    pub category_cost_usd: Option<CategoryCost>,
+    pub speed_premium_usd: f64,
+}
+
+impl RateTable {
+    pub fn from_overrides(overrides: &BTreeMap<String, ModelPriceOverride>) -> Self {
+        let mut entries = HashMap::new();
+        for (model, prices) in overrides {
+            let cache_write =
+                prices.cache_write_per_million.unwrap_or(prices.input_per_million) / 1_000_000.0;
+            let standard = TokenRates {
+                input_cost_per_token: prices.input_per_million / 1_000_000.0,
+                output_cost_per_token: prices.output_per_million / 1_000_000.0,
+                cache_read_cost_per_token: prices
+                    .cache_read_per_million
+                    .unwrap_or(prices.input_per_million)
+                    / 1_000_000.0,
+                cache_creation_cost_per_token: cache_write,
+                cache_creation_1h_cost_per_token: cache_write,
+            };
+            entries.insert(
+                model.trim().to_string(),
+                ModelRate {
+                    speeds: SpeedRates {
+                        standard,
+                        fast: None,
+                        ultrafast: None,
+                    },
+                    context_tiers: Vec::new(),
+                },
+            );
+        }
+        Self { entries }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn get_exact(&self, key: &str) -> Option<&ModelRate> {
+        self.entries.get(key)
+    }
+
+    pub fn lookup(&self, model: &str) -> Option<&ModelRate> {
+        let normalized = normalize_rate_key(model);
+        let key = strip_variant_suffix(&normalized);
+        let bare = bare_model_name(key);
+        if bare.is_empty() || UNPRICEABLE_MODELS.contains(&bare) {
+            return None;
+        }
+        self.entries.get(key)
+    }
+
+    /// Embedded baseline rates for popular models so first-launch offline mode still produces accurate estimates.
+    pub fn built_in_fallback() -> Self {
+        let mut entries = HashMap::new();
+        let mut add = |names: &[&str], input: f64, output: f64, cache_read: f64, cache_write: f64| {
+            let standard = TokenRates {
+                input_cost_per_token: input / 1_000_000.0,
+                output_cost_per_token: output / 1_000_000.0,
+                cache_read_cost_per_token: cache_read / 1_000_000.0,
+                cache_creation_cost_per_token: cache_write / 1_000_000.0,
+                cache_creation_1h_cost_per_token: (cache_write * 1.6) / 1_000_000.0,
+            };
+            let rate = ModelRate {
+                speeds: SpeedRates {
+                    standard,
+                    fast: None,
+                    ultrafast: None,
+                },
+                context_tiers: Vec::new(),
+            };
+            for &name in names {
+                entries.insert(name.to_string(), rate.clone());
+            }
+        };
+
+        // Anthropic Claude models
+        add(&["claude-opus-4-6", "claude-opus-4-5", "claude-opus-4-5-20251101", "claude-opus-5-5"], 5.0, 25.0, 0.5, 6.25);
+        add(&["claude-opus-4", "claude-opus-4-1", "claude-opus-4-20250514", "claude-opus-4-1-20250805"], 15.0, 75.0, 1.5, 18.75);
+        add(&["claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4-5-20250929", "claude-sonnet-4", "claude-sonnet-4-20250514", "claude-3-7-sonnet-20250219", "claude-3-5-sonnet-20241022", "claude-sonnet-5-5"], 3.0, 15.0, 0.3, 3.75);
+        add(&["claude-haiku-4-5", "claude-haiku-4-5-20251001"], 1.0, 5.0, 0.1, 1.25);
+        add(&["claude-3-5-haiku-20241022"], 0.8, 4.0, 0.08, 1.0);
+
+        // OpenAI / Codex models
+        add(&["gpt-5", "gpt-5-codex", "gpt-5.1", "gpt-5.1-codex", "gpt-5.2", "gpt-5.2-codex", "gpt-5.3-codex", "gpt-5.4"], 1.25, 10.0, 0.125, 1.25);
+        add(&["gpt-5-mini", "gpt-5.1-codex-mini"], 0.25, 2.0, 0.025, 0.25);
+        add(&["gpt-5-nano"], 0.05, 0.4, 0.005, 0.05);
+        add(&["gpt-4.1"], 2.0, 8.0, 0.5, 2.0);
+        add(&["gpt-4.1-mini"], 0.4, 1.6, 0.1, 0.4);
+        add(&["gpt-4o"], 2.5, 10.0, 1.25, 2.5);
+        add(&["o3", "o3-2025-04-16"], 2.0, 8.0, 0.5, 2.0);
+        add(&["o4-mini", "o4-mini-2025-04-16"], 1.1, 4.4, 0.275, 1.1);
+
+        // Google Gemini models
+        add(&["gemini-2.5-pro", "gemini-3-pro-preview", "gemini-3.1-pro", "gemini-3.1-pro-preview"], 1.25, 10.0, 0.125, 1.25);
+        add(&["gemini-2.5-flash", "gemini-2.5-flash-thinking", "gemini-3-flash-preview", "gemini-3.5-flash"], 0.3, 2.5, 0.03, 0.3);
+        add(&["gemini-2.5-flash-lite", "gemini-3.1-flash-lite"], 0.1, 0.4, 0.01, 0.1);
+
+        // xAI Grok models
+        add(&["grok-code-fast-1"], 0.2, 1.5, 0.02, 0.2);
+        add(&["grok-4", "grok-4-0709"], 3.0, 15.0, 0.75, 3.0);
+
+        Self { entries }
+    }
+
+    pub fn merge_fallback(mut self, fallback: RateTable) -> Self {
+        for (k, v) in fallback.entries {
+            self.entries.entry(k).or_insert(v);
+        }
+        self
+    }
+
+    pub fn parse_litellm_json(doc: &Value) -> Self {
+        let mut table = HashMap::<String, ModelRate>::new();
+        let Some(obj) = doc.as_object() else {
+            return Self { entries: table };
+        };
+
+        for (name, raw) in obj {
+            let Some(entry) = raw.as_object() else {
+                continue;
+            };
+            let Some(standard) = read_token_rates(entry, "", None, None) else {
+                continue;
+            };
+            let key = normalize_rate_key(name);
+            if key.is_empty() {
+                continue;
+            }
+            let speeds = read_speed_rates(entry, standard, "");
+            let context_tiers = read_context_tiers(entry, standard);
+            table.insert(key, ModelRate { speeds, context_tiers });
+        }
+
+        let mut alias_candidates = HashMap::<String, (Option<ModelRate>, bool)>::new();
+        for (key, rate) in &table {
+            let slash = key.find('/');
+            let alias = match slash {
+                None => bedrock_base_model_name(key),
+                Some(_) => bare_model_name(key),
+            };
+            if alias.is_empty() || alias == key.as_str() || table.contains_key(alias) {
+                continue;
+            }
+            let first_party = slash
+                .map(|idx| FIRST_PARTY_PROVIDERS.contains(&&key[..idx]))
+                .unwrap_or(false);
+            match alias_candidates.get_mut(alias) {
+                None => {
+                    alias_candidates.insert(alias.to_string(), (Some(rate.clone()), first_party));
+                }
+                Some((held_rate, held_first)) => {
+                    if first_party && !*held_first {
+                        *held_rate = Some(rate.clone());
+                        *held_first = true;
+                    } else if let Some(existing) = held_rate.as_ref()
+                        && first_party == *held_first
+                    {
+                        *held_rate = merge_alias_rate(existing, rate);
+                    }
+                }
+            }
+        }
+        for (alias, (rate, _)) in alias_candidates {
+            if let Some(rate) = rate {
+                table.insert(alias, rate);
+            }
+        }
+
+        Self { entries: table }
+    }
+}
+
+fn finite_num(map: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
+    map.get(key)
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite())
+}
+
+fn read_token_rates(
+    entry: &serde_json::Map<String, Value>,
+    suffix: &str,
+    standard: Option<TokenRates>,
+    output_fallback: Option<f64>,
+) -> Option<TokenRates> {
+    let input = finite_num(entry, &format!("input_cost_per_token{suffix}"))?;
+    let output = finite_num(entry, &format!("output_cost_per_token{suffix}")).or(output_fallback)?;
+
+    let cache_rate = |name: &str, field: fn(TokenRates) -> f64, fallback: f64| -> f64 {
+        if let Some(v) = finite_num(entry, &format!("{name}{suffix}")) {
+            return v;
+        }
+        if let Some(std_rate) = standard
+            && std_rate.input_cost_per_token > 0.0
+        {
+            return (field(std_rate) / std_rate.input_cost_per_token) * input;
+        }
+        fallback
+    };
+
+    let cache_creation = cache_rate(
+        "cache_creation_input_token_cost",
+        |r| r.cache_creation_cost_per_token,
+        input,
+    );
+    let cache_read = cache_rate(
+        "cache_read_input_token_cost",
+        |r| r.cache_read_cost_per_token,
+        input,
+    );
+    let cache_creation_1h = cache_rate(
+        "cache_creation_input_token_cost_above_1hr",
+        |r| r.cache_creation_1h_cost_per_token,
+        cache_creation,
+    );
+
+    Some(TokenRates {
+        input_cost_per_token: input,
+        output_cost_per_token: output,
+        cache_read_cost_per_token: cache_read,
+        cache_creation_cost_per_token: cache_creation,
+        cache_creation_1h_cost_per_token: cache_creation_1h,
+    })
+}
+
+fn scale_token_rates(rates: TokenRates, multiple: f64) -> TokenRates {
+    TokenRates {
+        input_cost_per_token: rates.input_cost_per_token * multiple,
+        output_cost_per_token: rates.output_cost_per_token * multiple,
+        cache_read_cost_per_token: rates.cache_read_cost_per_token * multiple,
+        cache_creation_cost_per_token: rates.cache_creation_cost_per_token * multiple,
+        cache_creation_1h_cost_per_token: rates.cache_creation_1h_cost_per_token * multiple,
+    }
+}
+
+fn fast_multiplier(entry: &serde_json::Map<String, Value>) -> Option<f64> {
+    let specific = entry.get("provider_specific_entry")?.as_object()?;
+    let fast = finite_num(specific, "fast")?;
+    (fast > 0.0).then_some(fast)
+}
+
+fn read_speed_rates(
+    entry: &serde_json::Map<String, Value>,
+    standard: TokenRates,
+    suffix: &str,
+) -> SpeedRates {
+    let fast = match fast_multiplier(entry) {
+        Some(mult) => Some(scale_token_rates(standard, mult)),
+        None => read_token_rates(entry, &format!("{suffix}_priority"), Some(standard), None),
+    };
+    let ultrafast = read_token_rates(entry, &format!("{suffix}_ultrafast"), Some(standard), None);
+    SpeedRates {
+        standard,
+        fast,
+        ultrafast,
+    }
+}
+
+fn parse_context_threshold_k(key: &str) -> Option<u64> {
+    let rest = key.strip_prefix("input_cost_per_token_above_")?;
+    let rest = rest
+        .strip_suffix("_priority")
+        .or_else(|| rest.strip_suffix("_ultrafast"))
+        .unwrap_or(rest);
+    let digits = rest.strip_suffix("k_tokens")?;
+    if digits.is_empty() || digits.len() > 7 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+fn read_context_tiers(entry: &serde_json::Map<String, Value>, base: TokenRates) -> Vec<ContextTier> {
+    let mut thresholds = HashSet::new();
+    for key in entry.keys() {
+        if let Some(k) = parse_context_threshold_k(key) {
+            thresholds.insert(k);
+        }
+    }
+    let mut tiers: Vec<ContextTier> = thresholds
+        .into_iter()
+        .map(|k| {
+            let suffix = format!("_above_{k}k_tokens");
+            let standard =
+                read_token_rates(entry, &suffix, Some(base), Some(base.output_cost_per_token))
+                    .unwrap_or(base);
+            ContextTier {
+                threshold_tokens: k * 1_000,
+                rate: read_speed_rates(entry, standard, &suffix),
+            }
+        })
+        .collect();
+    tiers.sort_by(|a, b| b.threshold_tokens.cmp(&a.threshold_tokens));
+    tiers
+}
+
+fn merge_speed_rates(a: &SpeedRates, b: &SpeedRates) -> Option<SpeedRates> {
+    let fast = a.fast.or(b.fast);
+    let ultrafast = a.ultrafast.or(b.ultrafast);
+    if a.standard != b.standard
+        || fast != b.fast.or(fast)
+        || ultrafast != b.ultrafast.or(ultrafast)
+    {
+        return None;
+    }
+    Some(SpeedRates {
+        standard: a.standard,
+        fast,
+        ultrafast,
+    })
+}
+
+fn merge_context_tiers(a: &[ContextTier], b: &[ContextTier]) -> Option<Vec<ContextTier>> {
+    if a.is_empty() {
+        return Some(b.to_vec());
+    }
+    if b.is_empty() {
+        return Some(a.to_vec());
+    }
+    if a.len() != b.len() {
+        return None;
+    }
+    let mut merged = Vec::with_capacity(a.len());
+    for (ta, tb) in a.iter().zip(b.iter()) {
+        if ta.threshold_tokens != tb.threshold_tokens {
+            return None;
+        }
+        let rate = merge_speed_rates(&ta.rate, &tb.rate)?;
+        merged.push(ContextTier {
+            threshold_tokens: ta.threshold_tokens,
+            rate,
+        });
+    }
+    Some(merged)
+}
+
+fn merge_alias_rate(a: &ModelRate, b: &ModelRate) -> Option<ModelRate> {
+    Some(ModelRate {
+        speeds: merge_speed_rates(&a.speeds, &b.speeds)?,
+        context_tiers: merge_context_tiers(&a.context_tiers, &b.context_tiers)?,
+    })
+}
+
+fn normalize_rate_key(model: &str) -> String {
+    model.trim().to_ascii_lowercase()
+}
+
+fn bare_model_name(key: &str) -> &str {
+    match key.rfind('/') {
+        Some(idx) => &key[idx + 1..],
+        None => key,
+    }
+}
+
+fn bedrock_base_model_name(key: &str) -> &str {
+    key.strip_prefix("anthropic.").unwrap_or(key)
+}
+
+fn strip_variant_suffix(key: &str) -> &str {
+    match key.find('[') {
+        Some(idx) => &key[..idx],
+        None => key,
+    }
+}
+
+fn rates_at(rate: &ModelRate, speed: UsageSpeed, totals: UsageTokenTotals) -> TokenRates {
+    let prompt = totals.prompt_tokens();
+    let tier = rate
+        .context_tiers
+        .iter()
+        .find(|t| prompt > t.threshold_tokens)
+        .map(|t| &t.rate);
+    match speed {
+        UsageSpeed::Standard => tier.map_or(rate.speeds.standard, |t| t.standard),
+        UsageSpeed::Fast => tier
+            .and_then(|t| t.fast)
+            .or(rate.speeds.fast)
+            .unwrap_or_else(|| tier.map_or(rate.speeds.standard, |t| t.standard)),
+        UsageSpeed::Ultrafast => tier
+            .and_then(|t| t.ultrafast)
+            .or(rate.speeds.ultrafast)
+            .unwrap_or_else(|| tier.map_or(rate.speeds.standard, |t| t.standard)),
+    }
+}
+
+fn record_rate<'a>(table: &'a RateTable, record: &UsageRecord) -> Option<&'a ModelRate> {
+    if let Some(ref rm) = record.rate_model
+        && let Some(rate) = table.lookup(rm)
+    {
+        return Some(rate);
+    }
+    table.lookup(&record.model)
+}
+
+fn cost_by_category(record: &UsageRecord, rates: TokenRates) -> CategoryCost {
+    let t = record.totals;
+    let one_hour = record.cache_creation_1h_tokens.min(t.cache_creation_tokens);
+    CategoryCost {
+        input: t.uncached_input_tokens as f64 * rates.input_cost_per_token,
+        cache_read: t.cached_input_tokens as f64 * rates.cache_read_cost_per_token,
+        cache_write: (t.cache_creation_tokens - one_hour) as f64 * rates.cache_creation_cost_per_token
+            + one_hour as f64 * rates.cache_creation_1h_cost_per_token,
+        output: t.output_tokens as f64 * rates.output_cost_per_token,
+        unsplit: 0.0,
+    }
+}
+
+fn sum_categories(cost: CategoryCost) -> f64 {
+    cost.input + cost.cache_read + cost.cache_write + cost.output
+}
+
+pub fn price_usage(
+    table: &RateTable,
+    record: &UsageRecord,
+    overrides: Option<&RateTable>,
+) -> PricedUsage {
+    let override_rate = overrides.and_then(|o| o.get_exact(record.model.trim()));
+    let reported = if override_rate.is_none() {
+        record.reported_cost_usd.filter(|v| v.is_finite())
+    } else {
+        None
+    };
+
+    let unsplit = |cost_usd: f64, cost_source: CostSource| PricedUsage {
+        cost_usd,
+        cost_source,
+        category_cost_usd: None,
+        speed_premium_usd: 0.0,
+    };
+
+    let Some(rate) = override_rate.or_else(|| record_rate(table, record)) else {
+        return match reported {
+            Some(c) => unsplit(c, CostSource::ProviderReported),
+            None => unsplit(0.0, CostSource::Unpriced),
+        };
+    };
+
+    let list_cost = cost_by_category(record, rates_at(rate, record.speed, record.totals));
+    let list_cost_usd = sum_categories(list_cost);
+    if let Some(rep) = reported
+        && list_cost_usd <= 0.0
+    {
+        return unsplit(rep, CostSource::ProviderReported);
+    }
+
+    let premium_usd = if record.speed == UsageSpeed::Standard {
+        0.0
+    } else {
+        let std_cost = sum_categories(cost_by_category(
+            record,
+            rates_at(rate, UsageSpeed::Standard, record.totals),
+        ));
+        (list_cost_usd - std_cost).max(0.0)
+    };
+
+    let scale = match reported {
+        Some(rep) => rep / list_cost_usd,
+        None => 1.0,
+    };
+
+    PricedUsage {
+        cost_usd: reported.unwrap_or(list_cost_usd),
+        cost_source: if reported.is_some() {
+            CostSource::ProviderReported
+        } else {
+            CostSource::ModelPriced
+        },
+        category_cost_usd: Some(CategoryCost {
+            input: list_cost.input * scale,
+            cache_read: list_cost.cache_read * scale,
+            cache_write: list_cost.cache_write * scale,
+            output: list_cost.output * scale,
+            unsplit: 0.0,
+        }),
+        speed_premium_usd: premium_usd * scale,
+    }
+}
+
+pub fn cache_savings_usd(
+    table: &RateTable,
+    record: &UsageRecord,
+    overrides: Option<&RateTable>,
+) -> f64 {
+    let rate = overrides
+        .and_then(|o| o.get_exact(record.model.trim()))
+        .or_else(|| record_rate(table, record));
+    let Some(rate) = rate else {
+        return 0.0;
+    };
+    let rates = rates_at(rate, record.speed, record.totals);
+    record.totals.cached_input_tokens as f64
+        * (rates.input_cost_per_token - rates.cache_read_cost_per_token)
+}
+
+pub fn rates_cache_path() -> PathBuf {
+    app_data_dir().join("usage-model-rates.json")
+}
+
+/// Loads cached LiteLLM rates from disk merged with built-in fallback rates.
+pub fn load_cached_rates() -> (RateTable, bool) {
+    let path = rates_cache_path();
+    let fresh = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age < RATES_CACHE_TTL);
+
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(json) = serde_json::from_str::<Value>(&raw)
+    {
+        let parsed = RateTable::parse_litellm_json(&json).merge_fallback(RateTable::built_in_fallback());
+        if !parsed.is_empty() {
+            return (parsed, fresh);
+        }
+    }
+    (RateTable::built_in_fallback(), false)
+}
+
+/// Fetches latest LiteLLM pricing table over HTTPS on a background thread and updates disk cache.
+pub fn fetch_remote_rates() -> Option<RateTable> {
+    let resp = ureq::get(LITELLM_RAW_URL)
+        .timeout(Duration::from_secs(12))
+        .call()
+        .ok()?;
+    let body = resp.into_string().ok()?;
+    let json: Value = serde_json::from_str(&body).ok()?;
+    let parsed = RateTable::parse_litellm_json(&json);
+    if parsed.len() < 10 {
+        return None;
+    }
+    let path = rates_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, &body).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+    Some(parsed.merge_fallback(RateTable::built_in_fallback()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage::types::UsageProviderKind;
+    use serde_json::json;
+
+    #[test]
+    fn parses_litellm_tiers_and_speeds() {
+        let doc = json!({
+            "anthropic/claude-sonnet-4-5": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015,
+                "cache_read_input_token_cost": 0.0000003,
+                "cache_creation_input_token_cost": 0.00000375,
+                "cache_creation_input_token_cost_above_1hr": 0.000006,
+                "input_cost_per_token_above_200k_tokens": 0.000006,
+                "output_cost_per_token_above_200k_tokens": 0.0000225,
+                "provider_specific_entry": { "fast": 6.0 }
+            }
+        });
+        let table = RateTable::parse_litellm_json(&doc);
+        assert!(table.lookup("claude-sonnet-4-5").is_some());
+        assert!(table.lookup("claude-sonnet-4-5[1m]").is_some());
+        assert!(table.lookup("<synthetic>").is_none());
+
+        let record = UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: 1_700_000_000_000,
+            model: "claude-sonnet-4-5".into(),
+            rate_model: None,
+            session_id: "s1".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 1_000,
+                cached_input_tokens: 10_000,
+                cache_creation_tokens: 500,
+                output_tokens: 200,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 200,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Fast,
+            dedupe_key: None,
+        };
+        let priced = price_usage(&table, &record, None);
+        assert_eq!(priced.cost_source, CostSource::ModelPriced);
+        assert!(priced.speed_premium_usd > 0.0);
+        // Fast multiplier = 6x -> premium should be 5/6 of total
+        assert!((priced.speed_premium_usd / priced.cost_usd - 5.0 / 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn custom_override_beats_reported_cost() {
+        let table = RateTable::built_in_fallback();
+        let mut overrides_map = BTreeMap::new();
+        overrides_map.insert(
+            "custom-model".into(),
+            ModelPriceOverride {
+                input_per_million: 10.0,
+                output_per_million: 20.0,
+                cache_read_per_million: Some(1.0),
+                cache_write_per_million: Some(12.5),
+            },
+        );
+        let overrides = RateTable::from_overrides(&overrides_map);
+        let rec = UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: 1_700_000_000_000,
+            model: "custom-model".into(),
+            rate_model: None,
+            session_id: "s".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 1_000_000,
+                cached_input_tokens: 1_000_000,
+                cache_creation_tokens: 0,
+                output_tokens: 1_000_000,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: Some(0.01),
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+        let priced = price_usage(&table, &rec, Some(&overrides));
+        assert_eq!(priced.cost_source, CostSource::ModelPriced);
+        assert!((priced.cost_usd - 31.0).abs() < 1e-9);
+    }
+}

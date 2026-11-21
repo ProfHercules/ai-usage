@@ -1,0 +1,374 @@
+use std::collections::BTreeMap;
+
+use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, TextInput};
+
+use crate::usage::settings::ModelPriceOverride;
+
+use super::theme::{UsageTheme, tnum};
+
+#[derive(Default)]
+pub struct PriceDialogForm {
+    pub open: bool,
+    pub model: TextEdit,
+    pub alias_target: TextEdit,
+    pub input_per_m: TextEdit,
+    pub output_per_m: TextEdit,
+    pub cache_read_per_m: TextEdit,
+    pub cache_write_per_m: TextEdit,
+    pub error: Option<String>,
+}
+
+impl PriceDialogForm {
+    pub fn open_for(
+        &mut self,
+        model_name: Option<&str>,
+        overrides: &BTreeMap<String, ModelPriceOverride>,
+        aliases: &BTreeMap<String, String>,
+    ) {
+        self.open = true;
+        self.error = None;
+        let name = model_name.unwrap_or("").trim();
+        self.model = TextEdit::new(name);
+        if let Some(ov) = overrides.get(name) {
+            self.input_per_m = TextEdit::new(format!("{}", ov.input_per_million));
+            self.output_per_m = TextEdit::new(format!("{}", ov.output_per_million));
+            self.cache_read_per_m = TextEdit::new(
+                ov.cache_read_per_million
+                    .map(|v| format!("{v}"))
+                    .unwrap_or_default(),
+            );
+            self.cache_write_per_m = TextEdit::new(
+                ov.cache_write_per_million
+                    .map(|v| format!("{v}"))
+                    .unwrap_or_default(),
+            );
+        } else {
+            self.input_per_m = TextEdit::new("");
+            self.output_per_m = TextEdit::new("");
+            self.cache_read_per_m = TextEdit::new("");
+            self.cache_write_per_m = TextEdit::new("");
+        }
+        self.alias_target = TextEdit::new(aliases.get(name).map(String::as_str).unwrap_or(""));
+    }
+
+    pub fn parse_submission(
+        &self,
+    ) -> Result<(String, Option<String>, Option<ModelPriceOverride>), String> {
+        let model = self.model.text.trim().to_string();
+        if model.is_empty() {
+            return Err("Enter a model ID first.".to_string());
+        }
+        let alias = {
+            let a = self.alias_target.text.trim();
+            if a.is_empty() {
+                None
+            } else if a == model {
+                return Err("Alias target cannot be the same as the model ID.".to_string());
+            } else {
+                Some(a.to_string())
+            }
+        };
+
+        let in_str = self.input_per_m.text.trim();
+        let out_str = self.output_per_m.text.trim();
+        let cr_str = self.cache_read_per_m.text.trim();
+        let cw_str = self.cache_write_per_m.text.trim();
+
+        let has_any_price = !in_str.is_empty()
+            || !out_str.is_empty()
+            || !cr_str.is_empty()
+            || !cw_str.is_empty();
+
+        let price = if has_any_price {
+            let parse_num = |raw: &str, label: &str| -> Result<f64, String> {
+                let v = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("{label} must be a valid number."))?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err(format!("{label} must be >= 0."));
+                }
+                Ok(v)
+            };
+            let input_per_million = parse_num(in_str, "Input $/1M")?;
+            let output_per_million = parse_num(out_str, "Output $/1M")?;
+            let cache_read_per_million = if cr_str.is_empty() {
+                None
+            } else {
+                Some(parse_num(cr_str, "Cache read $/1M")?)
+            };
+            let cache_write_per_million = if cw_str.is_empty() {
+                None
+            } else {
+                Some(parse_num(cw_str, "Cache write $/1M")?)
+            };
+            Some(ModelPriceOverride {
+                input_per_million,
+                output_per_million,
+                cache_read_per_million,
+                cache_write_per_million,
+            })
+        } else {
+            None
+        };
+
+        if alias.is_none() && price.is_none() {
+            return Err("Enter an alias target or input/output USD per 1M rates.".to_string());
+        }
+        Ok((model, alias, price))
+    }
+}
+
+pub fn build_price_dialog<S: 'static>(
+    form: &PriceDialogForm,
+    overrides: &BTreeMap<String, ModelPriceOverride>,
+    aliases: &BTreeMap<String, String>,
+    theme: &UsageTheme,
+    layer: &mut Vec<El>,
+    get_form: fn(&mut S) -> &mut PriceDialogForm,
+    on_close: impl Fn(&mut S) + Clone + 'static,
+    on_save: impl Fn(&mut S) + 'static,
+    on_pick_existing: impl Fn(&mut S, String) + Clone + 'static,
+    on_delete_existing: impl Fn(&mut S, String) + Clone + 'static,
+) {
+    if !form.open {
+        return;
+    }
+
+    let field_label = |label: &str| {
+        text(label)
+            .font(tnum(11.5, 500.0, 15.0))
+            .color(theme.text_muted)
+    };
+
+    let model_input = col()
+        .grow(1.0)
+        .shrink()
+        .gap(5.0)
+        .child(field_label("Model ID"))
+        .child(
+            TextInput::new(&form.model)
+                .placeholder("e.g. claude-opus-5-5")
+                .width(None)
+                .on_edit(move |s: &mut S| &mut get_form(s).model)
+                .build(&theme.kit)
+                .key("price-model-input"),
+        );
+
+    let alias_input = col()
+        .grow(1.0)
+        .shrink()
+        .gap(5.0)
+        .child(field_label("Map to alias (optional)"))
+        .child(
+            TextInput::new(&form.alias_target)
+                .placeholder("e.g. claude-opus-4-6")
+                .width(None)
+                .on_edit(move |s: &mut S| &mut get_form(s).alias_target)
+                .build(&theme.kit)
+                .key("price-alias-input"),
+        );
+
+    let rate_row = row()
+        .w_full()
+        .gap(10.0)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(5.0)
+                .child(field_label("Input ($/1M)"))
+                .child(
+                    TextInput::new(&form.input_per_m)
+                        .placeholder("5.00")
+                        .width(None)
+                        .on_edit(move |s: &mut S| &mut get_form(s).input_per_m)
+                        .build(&theme.kit)
+                        .key("price-input-rate"),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(5.0)
+                .child(field_label("Output ($/1M)"))
+                .child(
+                    TextInput::new(&form.output_per_m)
+                        .placeholder("25.00")
+                        .width(None)
+                        .on_edit(move |s: &mut S| &mut get_form(s).output_per_m)
+                        .build(&theme.kit)
+                        .key("price-output-rate"),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(5.0)
+                .child(field_label("Cache read"))
+                .child(
+                    TextInput::new(&form.cache_read_per_m)
+                        .placeholder("0.50")
+                        .width(None)
+                        .on_edit(move |s: &mut S| &mut get_form(s).cache_read_per_m)
+                        .build(&theme.kit)
+                        .key("price-cr-rate"),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .gap(5.0)
+                .child(field_label("Cache write"))
+                .child(
+                    TextInput::new(&form.cache_write_per_m)
+                        .placeholder("6.25")
+                        .width(None)
+                        .on_edit(move |s: &mut S| &mut get_form(s).cache_write_per_m)
+                        .build(&theme.kit)
+                        .key("price-cw-rate"),
+                ),
+        );
+
+    let mut form_col = col()
+        .w_full()
+        .gap(12.0)
+        .child(row().w_full().gap(10.0).child(model_input).child(alias_input))
+        .child(rate_row);
+
+    if let Some(ref err) = form.error {
+        form_col = form_col.child(
+            text(err.clone())
+                .font(tnum(11.5, 500.0, 16.0))
+                .color(theme.kit.c.danger.fg),
+        );
+    }
+
+    form_col = form_col.child(
+        row()
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .child(
+                Button::new("Save price / alias")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Regular)
+                    .on_press(on_save)
+                    .build(&theme.kit),
+            ),
+    );
+
+    // Existing saved rules
+    let mut keys: Vec<String> = overrides
+        .keys()
+        .chain(aliases.keys())
+        .cloned()
+        .collect();
+    keys.sort();
+    keys.dedup();
+
+    let mut list_col = col().w_full().gap(6.0);
+    if keys.is_empty() {
+        list_col = list_col.child(
+            text("No custom model prices or aliases saved yet. Rates fall back to LiteLLM + built-in defaults.")
+                .font(tnum(12.0, 400.0, 17.0))
+                .color(theme.text_muted),
+        );
+    } else {
+        list_col = list_col.child(
+            text("Saved overrides & aliases")
+                .font(tnum(12.0, 500.0, 16.0))
+                .color(theme.text_muted),
+        );
+        for name in keys {
+            let mut desc_parts = Vec::new();
+            if let Some(target) = aliases.get(&name) {
+                desc_parts.push(format!("→ {target}"));
+            }
+            if let Some(ov) = overrides.get(&name) {
+                desc_parts.push(format!(
+                    "in ${:.2} · out ${:.2} / 1M",
+                    ov.input_per_million, ov.output_per_million
+                ));
+            }
+            let pick_fn = on_pick_existing.clone();
+            let del_fn = on_delete_existing.clone();
+            let n1 = name.clone();
+            let n2 = name.clone();
+            list_col = list_col.child(
+                row()
+                    .key(format!("override-row-{name}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .radius(6.0)
+                    .fill(theme.surface_raised)
+                    .justify_between()
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(1.0)
+                            .child(
+                                text(name.clone())
+                                    .font(tnum(12.5, 500.0, 16.0))
+                                    .color(theme.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(desc_parts.join(" · "))
+                                    .font(tnum(11.0, 400.0, 14.0))
+                                    .color(theme.text_muted),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .child(
+                                Button::new("Edit")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut S| pick_fn(s, n1.clone()))
+                                    .build(&theme.kit),
+                            )
+                            .child(
+                                Button::new("Remove")
+                                    .variant(ButtonVariant::Danger)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut S| del_fn(s, n2.clone()))
+                                    .build(&theme.kit),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    let body = col()
+        .key("price-dialog-scroll")
+        .w_full()
+        .max_h(480.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .px(18.0)
+        .pb(18.0)
+        .gap(16.0)
+        .child(form_col)
+        .child(el().w_full().h(1.0).fill(theme.border_subtle))
+        .child(list_col);
+
+    Dialog::new("price-overrides", "Custom model prices")
+        .description("Saved locally in ~/.ai-usage/settings.json. Overrides LiteLLM rates.")
+        .open(true)
+        .width(580.0)
+        .fit()
+        .child(body)
+        .on_close(on_close)
+        .build(&theme.kit, layer);
+}
