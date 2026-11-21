@@ -487,7 +487,7 @@ pub fn aggregate_records(
         };
 
         if let Some(ref key) = raw.dedupe_key {
-            if let Some((held_bkey, held)) = seen.get_mut(&(raw.provider, key.as_str())) {
+            if let Some((held_bkey, held)) = seen.get_mut(&(raw.provider, key.as_ref())) {
                 if held_bkey.project_idx == NONE_IDX && bkey.project_idx != NONE_IDX {
                     held_bkey.project_idx = bkey.project_idx;
                 }
@@ -534,7 +534,7 @@ pub fn aggregate_records(
                     };
                 }
             } else {
-                seen.insert((raw.provider, key.as_str()), (bkey, compact));
+                seen.insert((raw.provider, key.as_ref()), (bkey, compact));
             }
         } else {
             accumulate_into_buckets(
@@ -1047,7 +1047,7 @@ mod tests {
             model: "claude-opus-5-5".into(),
             rate_model: None,
             session_id: sid.into(),
-            project: project.map(str::to_string),
+            project: project.map(Into::into),
             totals: UsageTokenTotals {
                 uncached_input_tokens: 1000,
                 cached_input_tokens: 0,
@@ -1274,7 +1274,7 @@ mod tests {
                 timestamp_ms: now_ms - 5_000,
                 model: "custom-src".into(),
                 rate_model: None,
-                session_id: String::new(),
+                session_id: "".into(),
                 project: None,
                 totals: UsageTokenTotals {
                     uncached_input_tokens: 500_000,

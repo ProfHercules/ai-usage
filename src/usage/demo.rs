@@ -172,10 +172,10 @@ pub fn demo_records() -> Vec<UsageRecord> {
                 records.push(UsageRecord {
                     provider,
                     timestamp_ms: day_ts(di) + (si as i64) * 60_000,
-                    model: model.to_string(),
+                    model: model.into(),
                     rate_model: None,
-                    session_id: format!("{session_prefix}-{s_idx}"),
-                    project: demo_project_for(provider, s_idx),
+                    session_id: format!("{session_prefix}-{s_idx}").into(),
+                    project: demo_project_for(provider, s_idx).map(Into::into),
                     totals: UsageTokenTotals {
                         uncached_input_tokens: (day_u as f64 * sf).round() as u64,
                         cached_input_tokens: (day_cr as f64 * sf).round() as u64,
@@ -318,10 +318,10 @@ pub fn demo_6m_records() -> Vec<UsageRecord> {
         records.push(UsageRecord {
             provider: UsageProviderKind::Claude,
             timestamp_ms: ts,
-            model: "claude-opus-5-5".to_string(),
+            model: "claude-opus-5-5".into(),
             rate_model: None,
-            session_id: format!("claude-hist-{week}"),
-            project: demo_project_for(UsageProviderKind::Claude, week as usize),
+            session_id: format!("claude-hist-{week}").into(),
+            project: demo_project_for(UsageProviderKind::Claude, week as usize).map(Into::into),
             totals: UsageTokenTotals {
                 uncached_input_tokens: (12_000_000.0 * wave) as u64,
                 cached_input_tokens: (920_000_000.0 * wave) as u64,
@@ -337,10 +337,11 @@ pub fn demo_6m_records() -> Vec<UsageRecord> {
         records.push(UsageRecord {
             provider: UsageProviderKind::Antigravity,
             timestamp_ms: ts + 3_600_000,
-            model: "gemini-4-neon".to_string(),
+            model: "gemini-4-neon".into(),
             rate_model: None,
-            session_id: format!("ag-hist-{week}"),
-            project: demo_project_for(UsageProviderKind::Antigravity, week as usize),
+            session_id: format!("ag-hist-{week}").into(),
+            project: demo_project_for(UsageProviderKind::Antigravity, week as usize)
+                .map(Into::into),
             totals: UsageTokenTotals {
                 uncached_input_tokens: (1_800_000.0 * wave) as u64,
                 cached_input_tokens: (64_000_000.0 * wave) as u64,

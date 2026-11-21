@@ -358,10 +358,10 @@ fn codex_record(
     UsageRecord {
         provider: UsageProviderKind::Codex,
         timestamp_ms,
-        model: model.to_string(),
+        model: model.into(),
         rate_model: None,
-        session_id: session_id.to_string(),
-        project,
+        session_id: session_id.into(),
+        project: project.map(Into::into),
         totals: UsageTokenTotals {
             uncached_input_tokens: usage
                 .input_tokens
@@ -375,7 +375,7 @@ fn codex_record(
         cache_creation_1h_tokens: 0,
         reported_cost_usd: None,
         speed,
-        dedupe_key,
+        dedupe_key: dedupe_key.map(Into::into),
     }
 }
 
@@ -719,7 +719,7 @@ mod tests {
             all.extend(parse_codex_line(l, &mut st));
         }
         assert_eq!(all.len(), 1);
-        assert_eq!(all[0].model, "gpt-6.2-astra");
+        assert_eq!(all[0].model.as_ref(), "gpt-6.2-astra");
         assert_eq!(
             all[0].project.as_deref(),
             Some("/Users/alice/dev/codex-repo")
@@ -753,7 +753,7 @@ mod tests {
             &mut st,
         );
         assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].session_id, "sess-vscode-1");
+        assert_eq!(recs[0].session_id.as_ref(), "sess-vscode-1");
         assert_eq!(
             recs[0].dedupe_key.as_deref(),
             Some("codex:sess-vscode-1:resp-1")

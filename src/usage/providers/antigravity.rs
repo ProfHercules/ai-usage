@@ -1,5 +1,4 @@
 use rusqlite::{Connection, OpenFlags};
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -509,7 +508,7 @@ fn decode_trajectory_metadata_zero_copy(bytes: &[u8]) -> (Option<i64>, Option<St
     (ts, project)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct AntigravityCandidate {
     pub record: UsageRecord,
     pub model_id: u64,
@@ -518,12 +517,11 @@ pub struct AntigravityCandidate {
     pub timestamp_quality: u8,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct AntigravityDbCacheUnit {
     pub candidates: Vec<AntigravityCandidate>,
     pub models: HashMap<u64, Option<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
+    pub project: Option<std::sync::Arc<str>>,
 }
 
 #[derive(Debug, Default)]
@@ -733,15 +731,15 @@ fn read_database(
                 let record = UsageRecord {
                     provider: UsageProviderKind::Antigravity,
                     timestamp_ms: entry.timestamp_ms.or(trajectory_ts).unwrap_or(fallback_ts),
-                    model,
+                    model: model.into(),
                     rate_model: None,
-                    session_id: session_id.to_string(),
-                    project: trajectory_project.clone(),
+                    session_id: session_id.into(),
+                    project: trajectory_project.as_deref().map(Into::into),
                     totals,
                     cache_creation_1h_tokens: 0,
                     reported_cost_usd: None,
                     speed: UsageSpeed::Standard,
-                    dedupe_key: Some(dedupe_key),
+                    dedupe_key: Some(dedupe_key.into()),
                 };
                 candidates.push(AntigravityCandidate {
                     record,
@@ -757,7 +755,7 @@ fn read_database(
     Ok(AntigravityDbCacheUnit {
         candidates,
         models,
-        project: trajectory_project,
+        project: trajectory_project.map(Into::into),
     })
 }
 
@@ -998,18 +996,18 @@ pub fn finalize_antigravity_units(
             } else {
                 fallback_model_id(candidate.model_id)
             };
-            let resolved_model = if candidate.model_quality == 4 {
+            let resolved_model: std::sync::Arc<str> = if candidate.model_quality == 4 {
                 candidate.record.model.clone()
             } else if let Some(l) = learned {
-                l.to_string()
+                l.into()
             } else if let Some(f) = fallback {
-                f.to_string()
+                f.into()
             } else if !candidate.record.model.is_empty() {
                 candidate.record.model.clone()
             } else if candidate.model_id > 0 {
-                format!("antigravity-model-{}", candidate.model_id)
+                format!("antigravity-model-{}", candidate.model_id).into()
             } else {
-                "antigravity-unknown".to_string()
+                "antigravity-unknown".into()
             };
             candidate.model_quality = if candidate.model_quality == 4 {
                 4
@@ -1044,8 +1042,8 @@ pub fn finalize_antigravity_units(
         if group.parent == idx && group.candidate.record.timestamp_ms >= since_ms {
             let mut rec = group.candidate.record;
             let rate_model = antigravity_rate_model(&rec.model);
-            if rate_model != rec.model {
-                rec.rate_model = Some(rate_model);
+            if rate_model != rec.model.as_ref() {
+                rec.rate_model = Some(rate_model.into());
             }
             records.push(rec);
         }
@@ -1178,7 +1176,7 @@ mod tests {
         assert!(out.any_dir_found);
         assert_eq!(out.files_scanned, 1);
         assert_eq!(out.records.len(), 1);
-        assert_eq!(out.records[0].model, "gemini-4-neon");
+        assert_eq!(out.records[0].model.as_ref(), "gemini-4-neon");
         assert_eq!(
             out.records[0].project.as_deref(),
             Some("/Users/alice/dev/ag-proj")

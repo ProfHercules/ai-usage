@@ -184,15 +184,15 @@ pub fn parse_muse_line(line: &str) -> Vec<UsageRecord> {
     vec![UsageRecord {
         provider: UsageProviderKind::Muse,
         timestamp_ms: recorded_at_us / 1_000,
-        model,
+        model: model.into(),
         rate_model: None,
-        session_id: session_id.to_string(),
-        project,
+        session_id: session_id.into(),
+        project: project.map(Into::into),
         totals,
         cache_creation_1h_tokens: 0,
         reported_cost_usd: None,
         speed: UsageSpeed::Standard,
-        dedupe_key: Some(format!("muse:{dedupe_id}")),
+        dedupe_key: Some(format!("muse:{dedupe_id}").into()),
     }]
 }
 
@@ -227,7 +227,7 @@ mod tests {
         }"#;
         let recs = parse_muse_line(line);
         assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].model, "gpt-5.2");
+        assert_eq!(recs[0].model.as_ref(), "gpt-5.2");
         assert_eq!(
             recs[0].project.as_deref(),
             Some("/Users/alice/dev/muse-app")

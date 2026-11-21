@@ -1307,7 +1307,7 @@ pub fn popover_scenes() -> &'static [(&'static str, fn(&mut PopoverState))] {
                     timestamp_ms: ts,
                     model: "claude-opus-5-5".into(),
                     rate_model: None,
-                    session_id: format!("h-cl-{h}"),
+                    session_id: format!("h-cl-{h}").into(),
                     project: Some("/Users/demo/dev/ai_usage".into()),
                     totals: crate::usage::types::UsageTokenTotals {
                         uncached_input_tokens: (900_000.0 * wave) as u64,
@@ -1327,7 +1327,7 @@ pub fn popover_scenes() -> &'static [(&'static str, fn(&mut PopoverState))] {
                         timestamp_ms: ts + 120_000,
                         model: "gemini-4-neon".into(),
                         rate_model: None,
-                        session_id: format!("h-ag-{h}"),
+                        session_id: format!("h-ag-{h}").into(),
                         project: Some("/Users/demo/dev/ai_usage".into()),
                         totals: crate::usage::types::UsageTokenTotals {
                             uncached_input_tokens: (300_000.0 * wave) as u64,

@@ -2,15 +2,27 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use super::FxHashMap;
 use super::format::DAY_MS;
 use super::providers::antigravity::{AntigravityCandidate, AntigravityDbCacheUnit};
 use super::providers::codex::CodexScanState;
 use super::providers::pi::PiScanState;
 use super::settings::app_data_dir;
 use super::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
+use super::{FxHashMap, FxHashSet};
+
+#[inline]
+fn intern_arc(pool: &mut FxHashSet<Arc<str>>, s: &str) -> Arc<str> {
+    if let Some(existing) = pool.get(s) {
+        Arc::clone(existing)
+    } else {
+        let arc: Arc<str> = Arc::from(s);
+        pool.insert(Arc::clone(&arc));
+        arc
+    }
+}
 
 pub const CACHE_SCHEMA_VERSION: u32 = 6;
 const RECORDS_BIN_VERSION: u8 = 1;
@@ -195,13 +207,17 @@ fn encode_records_into<'a>(
     }
 }
 
-fn decode_records_bin(buf: &[u8]) -> Option<Vec<UsageRecord>> {
+fn decode_records_bin(buf: &[u8], pool: &mut FxHashSet<Arc<str>>) -> Option<Vec<UsageRecord>> {
     let mut pos = 0usize;
-    let out = decode_records_from(buf, &mut pos)?;
+    let out = decode_records_from(buf, &mut pos, pool)?;
     (pos == buf.len()).then_some(out)
 }
 
-fn decode_records_from(buf: &[u8], pos: &mut usize) -> Option<Vec<UsageRecord>> {
+fn decode_records_from(
+    buf: &[u8],
+    pos: &mut usize,
+    pool: &mut FxHashSet<Arc<str>>,
+) -> Option<Vec<UsageRecord>> {
     if buf.get(*pos) != Some(&RECORDS_BIN_VERSION) {
         return None;
     }
@@ -210,13 +226,13 @@ fn decode_records_from(buf: &[u8], pos: &mut usize) -> Option<Vec<UsageRecord>> 
     if str_count > MAX_DECODE_ITEMS || str_count > buf.len().saturating_sub(*pos) {
         return None;
     }
-    let mut strs: Vec<&str> = Vec::with_capacity(str_count);
+    let mut strs: Vec<Arc<str>> = Vec::with_capacity(str_count);
     for _ in 0..str_count {
         let len = usize::try_from(read_uvarint(buf, pos)?).ok()?;
         let end = pos.checked_add(len)?;
         let s = std::str::from_utf8(buf.get(*pos..end)?).ok()?;
         *pos = end;
-        strs.push(s);
+        strs.push(intern_arc(pool, s));
     }
     let rec_count = usize::try_from(read_uvarint(buf, pos)?).ok()?;
     if rec_count > MAX_DECODE_ITEMS || rec_count > buf.len().saturating_sub(*pos) {
@@ -248,15 +264,19 @@ fn decode_records_from(buf: &[u8], pos: &mut usize) -> Option<Vec<UsageRecord>> 
         let timestamp_ms = prev_ts.wrapping_add(dt);
         prev_ts = timestamp_ms;
 
-        let model = (*strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?).to_string();
+        let model = Arc::clone(strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?);
         let rate_model = if (flags & (1 << 5)) != 0 {
-            Some((*strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?).to_string())
+            Some(Arc::clone(
+                strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?,
+            ))
         } else {
             None
         };
-        let session_id = (*strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?).to_string();
+        let session_id = Arc::clone(strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?);
         let project = if (flags & (1 << 6)) != 0 {
-            Some((*strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?).to_string())
+            Some(Arc::clone(
+                strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?,
+            ))
         } else {
             None
         };
@@ -291,7 +311,7 @@ fn decode_records_from(buf: &[u8], pos: &mut usize) -> Option<Vec<UsageRecord>> 
             let end = pos.checked_add(len)?;
             let s = std::str::from_utf8(buf.get(*pos..end)?).ok()?;
             *pos = end;
-            Some(s.to_string())
+            Some(Arc::from(s))
         } else {
             None
         };
@@ -371,7 +391,10 @@ fn encode_ag_unit_bin(unit: &AntigravityDbCacheUnit) -> Vec<u8> {
     out
 }
 
-fn decode_ag_unit_bin(buf: &[u8]) -> Option<AntigravityDbCacheUnit> {
+fn decode_ag_unit_bin(
+    buf: &[u8],
+    pool: &mut FxHashSet<Arc<str>>,
+) -> Option<AntigravityDbCacheUnit> {
     if buf.first() != Some(&AG_UNIT_BIN_VERSION) {
         return None;
     }
@@ -383,7 +406,7 @@ fn decode_ag_unit_bin(buf: &[u8]) -> Option<AntigravityDbCacheUnit> {
         }
         1 => {
             pos += 1;
-            Some(read_str(buf, &mut pos)?.to_string())
+            Some(intern_arc(pool, read_str(buf, &mut pos)?))
         }
         _ => return None,
     };
@@ -409,7 +432,7 @@ fn decode_ag_unit_bin(buf: &[u8]) -> Option<AntigravityDbCacheUnit> {
         models.insert(mid, name);
     }
 
-    let records = decode_records_from(buf, &mut pos)?;
+    let records = decode_records_from(buf, &mut pos, pool)?;
     let mut candidates = Vec::with_capacity(records.len());
     for record in records {
         let model_id = read_uvarint(buf, &mut pos)?;
@@ -555,6 +578,7 @@ impl UsageSqlCache {
              FROM cached_files",
         )?;
         let mut map = HashMap::new();
+        let mut str_pool: FxHashSet<Arc<str>> = FxHashSet::default();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
@@ -571,7 +595,7 @@ impl UsageSqlCache {
             let codex_state_json: Option<String> = row.get(8)?;
             let pi_state_json: Option<String> = row.get(9)?;
             let ag_unit = match row.get_ref(10)?.as_bytes_or_null() {
-                Ok(Some(blob)) => match decode_ag_unit_bin(blob) {
+                Ok(Some(blob)) => match decode_ag_unit_bin(blob, &mut str_pool) {
                     Some(unit) => Some(unit),
                     None => continue,
                 },
@@ -581,7 +605,7 @@ impl UsageSqlCache {
             let Ok(records_blob) = row.get_ref(11)?.as_bytes() else {
                 continue;
             };
-            let Some(records) = decode_records_bin(records_blob) else {
+            let Some(records) = decode_records_bin(records_blob, &mut str_pool) else {
                 continue;
             };
             let updated_at_ms: i64 = row.get(12)?;
@@ -1042,7 +1066,7 @@ mod tests {
                 timestamp_ms: 1_794_999_000_000, // negative delta from previous
                 model: "gemini-3.5-flash".into(),
                 rate_model: Some("gemini-3.5-flash-base".into()),
-                session_id: String::new(),
+                session_id: "".into(),
                 project: None,
                 totals: UsageTokenTotals {
                     uncached_input_tokens: 0,
@@ -1058,7 +1082,8 @@ mod tests {
             },
         ];
         let encoded = encode_records_bin(&records);
-        let decoded = decode_records_bin(&encoded).expect("decode valid");
+        let mut pool = FxHashSet::default();
+        let decoded = decode_records_bin(&encoded, &mut pool).expect("decode valid");
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].provider, UsageProviderKind::Claude);
         assert_eq!(decoded[0].speed, UsageSpeed::Fast);
@@ -1074,11 +1099,10 @@ mod tests {
         assert_eq!(decoded[1].totals.reasoning_tokens, 45);
         assert_eq!(decoded[1].speed, UsageSpeed::Ultrafast);
 
-        // Corrupt / truncated blobs safely return None
-        assert!(decode_records_bin(&[]).is_none());
-        assert!(decode_records_bin(&[99, 0, 0]).is_none());
-        assert!(decode_records_bin(&encoded[..encoded.len() - 3]).is_none());
-        assert!(decode_records_bin(&[1, 0xff, 0xff, 0xff, 0xff, 0x0f]).is_none());
+        assert!(decode_records_bin(&[], &mut pool).is_none());
+        assert!(decode_records_bin(&[99, 0, 0], &mut pool).is_none());
+        assert!(decode_records_bin(&encoded[..encoded.len() - 3], &mut pool).is_none());
+        assert!(decode_records_bin(&[1, 0xff, 0xff, 0xff, 0xff, 0x0f], &mut pool).is_none());
     }
 
     #[test]
@@ -1099,7 +1123,8 @@ mod tests {
         };
 
         let encoded = encode_ag_unit_bin(&unit);
-        let decoded = decode_ag_unit_bin(&encoded).expect("decode valid ag unit");
+        let mut pool = FxHashSet::default();
+        let decoded = decode_ag_unit_bin(&encoded, &mut pool).expect("decode valid ag unit");
         assert_eq!(decoded.project.as_deref(), Some("/Users/dev/ag-proj"));
         assert_eq!(decoded.models.len(), 2);
         assert_eq!(
@@ -1114,8 +1139,8 @@ mod tests {
         assert_eq!(decoded.candidates[0].keys, vec!["k-a", "k-b"]);
         assert_eq!(decoded.candidates[0].record.timestamp_ms, 1_795_000_000_000);
 
-        assert!(decode_ag_unit_bin(&[]).is_none());
-        assert!(decode_ag_unit_bin(&[99, 0]).is_none());
-        assert!(decode_ag_unit_bin(&encoded[..encoded.len() - 2]).is_none());
+        assert!(decode_ag_unit_bin(&[], &mut pool).is_none());
+        assert!(decode_ag_unit_bin(&[99, 0], &mut pool).is_none());
+        assert!(decode_ag_unit_bin(&encoded[..encoded.len() - 2], &mut pool).is_none());
     }
 }

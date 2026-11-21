@@ -134,18 +134,19 @@ pub fn parse_claude_line(line: &str, fallback_project: Option<&str>) -> Vec<Usag
 
     let msg_id = message.id.as_deref().filter(|s| !s.is_empty());
     let req_id = record.request_id.as_deref().filter(|s| !s.is_empty());
-    let dedupe_key = match (msg_id, req_id) {
+    let dedupe_key: Option<std::sync::Arc<str>> = match (msg_id, req_id) {
         (None, None) => None,
-        (m, r) => Some(format!("{}:{}", m.unwrap_or(""), r.unwrap_or(""))),
+        (m, r) => Some(format!("{}:{}", m.unwrap_or(""), r.unwrap_or("")).into()),
     };
 
     let reported_cost_usd = record.cost_usd.filter(|v| v.is_finite() && *v >= 0.0);
-    let session_id = record.session_id.as_deref().unwrap_or_default().to_string();
-    let project = record
+    let session_id: std::sync::Arc<str> = record.session_id.as_deref().unwrap_or_default().into();
+    let project: Option<std::sync::Arc<str>> = record
         .cwd
         .as_deref()
         .and_then(normalize_project_path)
-        .or_else(|| fallback_project.and_then(normalize_project_path));
+        .or_else(|| fallback_project.and_then(normalize_project_path))
+        .map(Into::into);
 
     let speed = if usage.speed.as_deref() == Some("fast") {
         UsageSpeed::Fast
@@ -166,7 +167,7 @@ pub fn parse_claude_line(line: &str, fallback_project: Option<&str>) -> Vec<Usag
         records.push(UsageRecord {
             provider: UsageProviderKind::Claude,
             timestamp_ms,
-            model: model.to_string(),
+            model: model.into(),
             rate_model: None,
             session_id: session_id.clone(),
             project: project.clone(),
@@ -203,7 +204,7 @@ pub fn parse_claude_line(line: &str, fallback_project: Option<&str>) -> Vec<Usag
             records.push(UsageRecord {
                 provider: UsageProviderKind::Claude,
                 timestamp_ms,
-                model: advisor_model.to_string(),
+                model: advisor_model.into(),
                 rate_model: None,
                 session_id: session_id.clone(),
                 project: project.clone(),
@@ -214,7 +215,9 @@ pub fn parse_claude_line(line: &str, fallback_project: Option<&str>) -> Vec<Usag
                     .map_or(0, |c| token_count_f64(c.ephemeral_1h_input_tokens)),
                 reported_cost_usd: None,
                 speed,
-                dedupe_key: dedupe_key.as_ref().map(|k| format!("{k}:advisor:{index}")),
+                dedupe_key: dedupe_key
+                    .as_ref()
+                    .map(|k| format!("{k}:advisor:{index}").into()),
             });
         }
     }
@@ -257,7 +260,7 @@ mod tests {
         }"#;
         let recs = parse_claude_line(line, None);
         assert_eq!(recs.len(), 2);
-        assert_eq!(recs[0].model, "claude-opus-5-5");
+        assert_eq!(recs[0].model.as_ref(), "claude-opus-5-5");
         assert_eq!(
             recs[0].project.as_deref(),
             Some("/Users/alice/dev/ai_usage")
@@ -265,7 +268,7 @@ mod tests {
         assert_eq!(recs[0].dedupe_key.as_deref(), Some("msg-1:req-1"));
         assert_eq!(recs[0].cache_creation_1h_tokens, 150);
         assert_eq!(recs[0].speed, UsageSpeed::Fast);
-        assert_eq!(recs[1].model, "claude-sonnet-5-5");
+        assert_eq!(recs[1].model.as_ref(), "claude-sonnet-5-5");
         assert_eq!(
             recs[1].project.as_deref(),
             Some("/Users/alice/dev/ai_usage")

@@ -298,15 +298,15 @@ pub fn parse_opencode_message(
     Some(UsageRecord {
         provider: UsageProviderKind::OpenCode,
         timestamp_ms,
-        model,
-        rate_model,
-        session_id,
-        project,
+        model: model.into(),
+        rate_model: rate_model.map(Into::into),
+        session_id: session_id.into(),
+        project: project.map(Into::into),
         totals,
         cache_creation_1h_tokens: 0,
         reported_cost_usd,
         speed: UsageSpeed::Standard,
-        dedupe_key: id.map(|i| format!("opencode:{i}")),
+        dedupe_key: id.map(|i| format!("opencode:{i}").into()),
     })
 }
 
@@ -593,9 +593,9 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             };
             if rec.project.is_none()
                 && !rec.session_id.is_empty()
-                && let Some(dir) = session_dirs.get(&rec.session_id)
+                && let Some(dir) = session_dirs.get(rec.session_id.as_ref())
             {
-                rec.project = Some(dir.clone());
+                rec.project = Some(dir.as_str().into());
             }
             if let Some(seq_num) = row.seq {
                 let copy_of = resolve_original(&rec.session_id, seq_num, rec.timestamp_ms);
@@ -644,7 +644,7 @@ mod tests {
             "cost": 0
         }"#;
         let rec = parse_opencode_message(json, None, None, None, None).unwrap();
-        assert_eq!(rec.model, "claude-opus-4-6");
+        assert_eq!(rec.model.as_ref(), "claude-opus-4-6");
         assert_eq!(rec.project.as_deref(), Some("/Users/alice/dev/oc-proj"));
         assert_eq!(rec.totals.uncached_input_tokens, 500);
         assert_eq!(rec.totals.cached_input_tokens, 4000);

@@ -1519,16 +1519,15 @@ fn assemble_all_records(
     entries: &HashMap<String, CachedFileEntry>,
     since_ms: i64,
 ) -> Vec<UsageRecord> {
-    let mut all_records = Vec::new();
-
-    // Cross-file deduplication for Codex sessions (including moves into archived_sessions)
-    let mut codex_session_winners: HashMap<String, (String, usize, u64)> = HashMap::new();
+    let mut cap = 0usize;
+    let mut codex_session_winners: HashMap<&str, (&str, usize, u64)> = HashMap::new();
     for (path, entry) in entries {
+        cap += entry.records.len();
         if entry.provider == UsageProviderKind::Codex {
             let mut counts: HashMap<&str, (usize, u64)> = HashMap::new();
             for r in &entry.records {
                 if !r.session_id.is_empty() {
-                    let e = counts.entry(r.session_id.as_str()).or_insert((0, 0));
+                    let e = counts.entry(r.session_id.as_ref()).or_insert((0, 0));
                     e.0 += 1;
                     e.1 = e.1.saturating_add(r.totals.total_tokens());
                 }
@@ -1538,18 +1537,18 @@ fn assemble_all_records(
                     None => true,
                     Some((prev_path, prev_cnt, prev_toks)) => {
                         (cnt, toks) > (*prev_cnt, *prev_toks)
-                            || ((cnt, toks) == (*prev_cnt, *prev_toks) && path < prev_path)
+                            || ((cnt, toks) == (*prev_cnt, *prev_toks)
+                                && path.as_str() < *prev_path)
                     }
                 };
                 if replace {
-                    codex_session_winners.insert(sid.to_string(), (path.clone(), cnt, toks));
+                    codex_session_winners.insert(sid, (path.as_str(), cnt, toks));
                 }
             }
         }
     }
 
-    // Deterministic path order prevents HashMap randomization from changing which file
-    // claims shared dedupe_keys (e.g. forked Claude transcripts) across launches.
+    let mut all_records = Vec::with_capacity(cap);
     let mut ordered_entries: Vec<(&String, &CachedFileEntry)> = entries.iter().collect();
     ordered_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
@@ -1559,9 +1558,9 @@ fn assemble_all_records(
             UsageProviderKind::Codex => {
                 for rec in &entry.records {
                     if !rec.session_id.is_empty()
-                        && let Some((winner_path, _, _)) =
-                            codex_session_winners.get(&rec.session_id)
-                        && winner_path != path
+                        && let Some(&(winner_path, _, _)) =
+                            codex_session_winners.get(rec.session_id.as_ref())
+                        && winner_path != path.as_str()
                     {
                         continue;
                     }
@@ -1872,7 +1871,7 @@ mod tests {
             model: "claude-opus-5-5".into(),
             rate_model: None,
             session_id: sid.into(),
-            project: project.map(String::from),
+            project: project.map(Into::into),
             totals: UsageTokenTotals {
                 uncached_input_tokens: tok,
                 cached_input_tokens: 0,
@@ -1964,7 +1963,7 @@ mod tests {
                 model: "claude-opus-5-5".into(),
                 rate_model: None,
                 session_id: sid.into(),
-                project: Some(project.to_string()),
+                project: Some(project.into()),
                 totals: UsageTokenTotals {
                     uncached_input_tokens: tok,
                     cached_input_tokens: 0,
@@ -2131,7 +2130,7 @@ mod tests {
         let total_tokens_for = |sid: &str| -> u64 {
             assembled
                 .iter()
-                .filter(|r| r.session_id == sid)
+                .filter(|r| r.session_id.as_ref() == sid)
                 .map(|r| r.totals.total_tokens())
                 .sum()
         };
@@ -2199,8 +2198,8 @@ mod tests {
         );
 
         let assembled = assemble_all_records(&entries, 0);
-        assert_eq!(assembled[0].session_id, "1ecf");
-        assert_eq!(assembled[1].session_id, "69ab");
+        assert_eq!(assembled[0].session_id.as_ref(), "1ecf");
+        assert_eq!(assembled[1].session_id.as_ref(), "69ab");
 
         let rates = RateTable::built_in_fallback();
         let mut resolver = ProjectRootResolver::pure();

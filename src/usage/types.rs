@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const UNASSIGNED_PROJECT_KEY: &str = "__unassigned__";
 
@@ -111,29 +112,19 @@ impl UsageTokenTotals {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct UsageRecord {
     pub provider: UsageProviderKind,
     pub timestamp_ms: i64,
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_model: Option<String>,
-    pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
+    pub model: Arc<str>,
+    pub rate_model: Option<Arc<str>>,
+    pub session_id: Arc<str>,
+    pub project: Option<Arc<str>>,
     pub totals: UsageTokenTotals,
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_creation_1h_tokens: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_cost_usd: Option<f64>,
-    #[serde(default)]
     pub speed: UsageSpeed,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dedupe_key: Option<String>,
-}
-
-fn is_zero(v: &u64) -> bool {
-    *v == 0
+    pub dedupe_key: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -181,15 +181,15 @@ pub fn parse_grok_line(line: &str) -> Vec<UsageRecord> {
         return vec![UsageRecord {
             provider: UsageProviderKind::Grok,
             timestamp_ms,
-            model: "grok".to_string(),
+            model: "grok".into(),
             rate_model: None,
-            session_id: session_id.clone(),
-            project,
+            session_id: session_id.as_str().into(),
+            project: project.map(Into::into),
             totals,
             cache_creation_1h_tokens: 0,
             reported_cost_usd: ticks_to_usd(top_level.cost_usd_ticks),
             speed: UsageSpeed::Standard,
-            dedupe_key: prompt_id.map(|p| format!("{session_id}:{p}:{timestamp_ms}:grok")),
+            dedupe_key: prompt_id.map(|p| format!("{session_id}:{p}:{timestamp_ms}:grok").into()),
         }];
     }
 
@@ -209,6 +209,8 @@ pub fn parse_grok_line(line: &str) -> Vec<UsageRecord> {
     }
     let remaining_cost = top_level_cost.map(|c| (c - used_ticked_cost).max(0.0));
 
+    let session_arc: std::sync::Arc<str> = session_id.as_str().into();
+    let project_arc: Option<std::sync::Arc<str>> = project.map(Into::into);
     let mut results = Vec::new();
     for (model, entry) in model_entries {
         let totals = to_usage_totals(&entry);
@@ -223,18 +225,20 @@ pub fn parse_grok_line(line: &str) -> Vec<UsageRecord> {
         {
             reported_cost_usd = Some(rem * (toks as f64 / unticked_tokens as f64));
         }
+        let dedupe_key =
+            prompt_id.map(|p| format!("{session_id}:{p}:{timestamp_ms}:{model}").into());
         results.push(UsageRecord {
             provider: UsageProviderKind::Grok,
             timestamp_ms,
-            model: model.clone(),
+            model: model.into(),
             rate_model: None,
-            session_id: session_id.clone(),
-            project: project.clone(),
+            session_id: session_arc.clone(),
+            project: project_arc.clone(),
             totals,
             cache_creation_1h_tokens: 0,
             reported_cost_usd,
             speed: UsageSpeed::Standard,
-            dedupe_key: prompt_id.map(|p| format!("{session_id}:{p}:{timestamp_ms}:{model}")),
+            dedupe_key,
         });
     }
     results
@@ -273,7 +277,7 @@ mod tests {
         }"#;
         let recs = parse_grok_line(line);
         assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].model, "grok-4");
+        assert_eq!(recs[0].model.as_ref(), "grok-4");
         assert_eq!(
             recs[0].project.as_deref(),
             Some("/Users/alice/dev/grok-app")

@@ -180,18 +180,19 @@ pub fn parse_pi_line(line: &str, state: &mut PiScanState) -> Vec<UsageRecord> {
         return Vec::new();
     }
 
+    let dedupe_key = Some(format!("pi:{entry_id}:{ts_str}:{model}").into());
     vec![UsageRecord {
         provider: UsageProviderKind::Pi,
         timestamp_ms,
-        model: model.clone(),
-        rate_model,
-        session_id: state.session_id.clone(),
-        project: state.cwd.clone(),
+        model: model.into(),
+        rate_model: rate_model.map(Into::into),
+        session_id: state.session_id.as_str().into(),
+        project: state.cwd.as_deref().map(Into::into),
         totals,
         cache_creation_1h_tokens: 0,
         reported_cost_usd,
         speed: UsageSpeed::Standard,
-        dedupe_key: Some(format!("pi:{entry_id}:{ts_str}:{model}")),
+        dedupe_key,
     }]
 }
 
@@ -214,9 +215,9 @@ mod tests {
             &mut st,
         );
         assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].session_id, "pi-sess-1");
+        assert_eq!(recs[0].session_id.as_ref(), "pi-sess-1");
         assert_eq!(recs[0].project.as_deref(), Some("/Users/alice/dev/pi-proj"));
-        assert_eq!(recs[0].model, "anthropic/claude-sonnet-4-6");
+        assert_eq!(recs[0].model.as_ref(), "anthropic/claude-sonnet-4-6");
         assert_eq!(recs[0].rate_model.as_deref(), Some("claude-sonnet-4-6"));
         assert!((recs[0].reported_cost_usd.unwrap() - 0.012).abs() < 1e-9);
 
@@ -225,6 +226,6 @@ mod tests {
             &mut st,
         );
         assert_eq!(no_prov.len(), 1);
-        assert_eq!(no_prov[0].model, "gpt-5.3-codex");
+        assert_eq!(no_prov[0].model.as_ref(), "gpt-5.3-codex");
     }
 }
