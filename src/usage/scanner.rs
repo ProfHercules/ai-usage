@@ -18,8 +18,8 @@ use super::pricing::{RateTable, fetch_remote_rates, load_cached_rates};
 use super::project::ProjectRootResolver;
 use super::providers::{
     antigravity::{
-        AntigravityDbCacheUnit, antigravity_db_fingerprint, discover_antigravity_dbs,
-        finalize_antigravity_units, read_antigravity_db_unit, resolve_antigravity_dirs,
+        AntigravityDbCacheUnit, discover_antigravity_dbs, finalize_antigravity_units,
+        read_antigravity_db_unit, resolve_antigravity_dirs,
     },
     claude::{
         CLAUDE_MARKERS, claude_fallback_project_for_path, parse_claude_line, resolve_claude_dirs,
@@ -28,13 +28,13 @@ use super::providers::{
     grok::{GROK_MARKERS, parse_grok_line, resolve_grok_dirs},
     muse::{MUSE_MARKERS, parse_muse_line, resolve_muse_dirs},
     opencode::{
-        discover_opencode_targets, opencode_db_fingerprint, parse_opencode_message,
-        read_opencode_db_records, resolve_opencode_dirs,
+        discover_opencode_targets, parse_opencode_message, read_opencode_db_records,
+        resolve_opencode_dirs,
     },
     pi::{PI_MARKERS, PiScanState, parse_pi_line, resolve_pi_dirs},
 };
 use super::settings::{AutoRefreshInterval, ModelPriceOverride};
-use super::transcript::{collect_transcript_files, read_transcript_file};
+use super::transcript::{collect_transcript_files, db_wal_fingerprint, read_transcript_file};
 use super::types::{
     ChartResolution, MergedUsage, ProviderSourceState, ProviderSourceStatus,
     UNASSIGNED_PROJECT_KEY, UsageProviderKind, UsageRecord, UsageWindow, ViewData, WindowPreset,
@@ -250,7 +250,83 @@ fn spawn_compute_worker_with(
     UsageWorkerHandle { tx }
 }
 
-fn compute_snapshot(
+#[allow(clippy::too_many_arguments)]
+pub fn compute_view_data(
+    records: &[UsageRecord],
+    window: UsageWindow,
+    today_day: String,
+    rates: &RateTable,
+    hidden_providers: &BTreeSet<UsageProviderKind>,
+    selected_projects: &BTreeSet<String>,
+    price_overrides: &BTreeMap<String, ModelPriceOverride>,
+    model_aliases: &BTreeMap<String, String>,
+    resolver: &mut ProjectRootResolver,
+) -> ViewData {
+    let periods = periods_for_window(&window);
+    let hours = hours_for_window(&window);
+    let aliases = resolve_model_aliases(model_aliases);
+    let overrides = if price_overrides.is_empty() {
+        None
+    } else {
+        Some(RateTable::from_overrides(price_overrides))
+    };
+    let buckets = aggregate_records(
+        records,
+        &window,
+        rates,
+        overrides.as_ref(),
+        &aliases,
+        resolver,
+    );
+    let unfiltered = merge_buckets(&buckets, hidden_providers, |_| true);
+    let all_projects = unfiltered.projects;
+    let merged = if !selected_projects.is_empty() {
+        merge_buckets(&buckets, hidden_providers, |b| {
+            selected_projects.contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
+        })
+    } else {
+        MergedUsage {
+            projects: all_projects.clone(),
+            ..unfiltered
+        }
+    };
+
+    let today_window = UsageWindow {
+        preset: WindowPreset::Custom,
+        resolution: ChartResolution::Day,
+        since_day: today_day.clone(),
+        until_day: today_day,
+        since_time_ms: None,
+        until_time_ms: None,
+    };
+    let today_buckets = aggregate_records(
+        records,
+        &today_window,
+        rates,
+        overrides.as_ref(),
+        &aliases,
+        resolver,
+    );
+    let today_merged = merge_buckets(&today_buckets, hidden_providers, |b| {
+        selected_projects.is_empty()
+            || selected_projects.contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
+    });
+
+    ViewData {
+        window,
+        periods,
+        hours,
+        buckets,
+        today_buckets,
+        merged,
+        all_projects,
+        today_cost_usd: today_merged.cost_usd,
+        today_tokens: today_merged.total_tokens,
+        today_sessions: today_merged.sessions,
+    }
+}
+
+pub fn compute_snapshot(
     records: &[UsageRecord],
     rates: &RateTable,
     query: &ViewQuery,
@@ -266,78 +342,22 @@ fn compute_snapshot(
         query.custom_since_day.as_deref(),
         query.custom_until_day.as_deref(),
     );
-    let periods = periods_for_window(&window);
-    let hours = hours_for_window(&window);
-    let aliases = resolve_model_aliases(&query.model_aliases);
-    let overrides = if query.price_overrides.is_empty() {
-        None
-    } else {
-        Some(RateTable::from_overrides_with_base(
-            &query.price_overrides,
-            rates,
-            &aliases,
-        ))
-    };
-    let buckets = aggregate_records(
-        records,
-        &window,
-        rates,
-        overrides.as_ref(),
-        &aliases,
-        resolver,
-    );
-    let unfiltered = merge_buckets(&buckets, &query.hidden_providers, |_| true);
-    let all_projects = unfiltered.projects;
-    let merged = if !query.selected_projects.is_empty() {
-        merge_buckets(&buckets, &query.hidden_providers, |b| {
-            query
-                .selected_projects
-                .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
-        })
-    } else {
-        MergedUsage {
-            projects: all_projects.clone(),
-            ..unfiltered
-        }
-    };
-
     let today_str = local_today(now_ms).format("%Y-%m-%d").to_string();
-    let today_window = UsageWindow {
-        preset: WindowPreset::Custom,
-        resolution: ChartResolution::Day,
-        since_day: today_str.clone(),
-        until_day: today_str,
-        since_time_ms: None,
-        until_time_ms: None,
-    };
-    let today_buckets = aggregate_records(
+    let view = compute_view_data(
         records,
-        &today_window,
+        window,
+        today_str,
         rates,
-        overrides.as_ref(),
-        &aliases,
+        &query.hidden_providers,
+        &query.selected_projects,
+        &query.price_overrides,
+        &query.model_aliases,
         resolver,
     );
-    let today_merged = merge_buckets(&today_buckets, &query.hidden_providers, |b| {
-        query.selected_projects.is_empty()
-            || query
-                .selected_projects
-                .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
-    });
 
     ComputedSnapshot {
         query_gen: query.query_gen,
-        view: ViewData {
-            window,
-            periods,
-            hours,
-            buckets,
-            merged,
-            all_projects,
-            today_cost_usd: today_merged.cost_usd,
-            today_tokens: today_merged.total_tokens,
-            today_sessions: today_merged.sessions,
-        },
+        view,
         earliest_record_ms,
         providers_with_data: providers_with_data.clone(),
         has_records: !records.is_empty(),
@@ -756,7 +776,7 @@ fn run_scan_cycle(
         for (path, size, mtime) in ag_disc.dbs {
             let key = canonical_key(&path);
             track.files_scanned += 1;
-            let fp = antigravity_db_fingerprint(&path);
+            let fp = db_wal_fingerprint(&path);
             let unchanged = state.entries.get(&key).is_some_and(|c| {
                 c.provider == UsageProviderKind::Antigravity
                     && fp.is_some()
@@ -798,7 +818,7 @@ fn run_scan_cycle(
                 continue;
             }
             track.files_scanned += 1;
-            let fp = opencode_db_fingerprint(&path);
+            let fp = db_wal_fingerprint(&path);
             let unchanged = state.entries.get(&key).is_some_and(|c| {
                 c.provider == UsageProviderKind::OpenCode
                     && fp.is_some()

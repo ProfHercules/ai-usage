@@ -361,15 +361,8 @@ where
 
     let mut by_day: BTreeMap<String, (f64, u64, BTreeMap<UsageProviderKind, PeriodProviderValue>)> =
         BTreeMap::new();
-    let mut by_hour: BTreeMap<
-        i64,
-        (
-            String,
-            f64,
-            u64,
-            BTreeMap<UsageProviderKind, PeriodProviderValue>,
-        ),
-    > = BTreeMap::new();
+    let mut by_hour: BTreeMap<i64, (f64, u64, BTreeMap<UsageProviderKind, PeriodProviderValue>)> =
+        BTreeMap::new();
 
     for bucket in buckets {
         if hidden_providers.contains(&bucket.provider) || !predicate(bucket) {
@@ -459,10 +452,10 @@ where
         if let Some(hour_ms) = bucket.hour_start_ms {
             let h_entry = by_hour
                 .entry(hour_ms)
-                .or_insert_with(|| (bucket.day.clone(), 0.0, 0, BTreeMap::new()));
-            h_entry.1 += bucket.cost_usd;
-            h_entry.2 = h_entry.2.saturating_add(b_tokens);
-            let h_prov = h_entry.3.entry(bucket.provider).or_default();
+                .or_insert_with(|| (0.0, 0, BTreeMap::new()));
+            h_entry.0 += bucket.cost_usd;
+            h_entry.1 = h_entry.1.saturating_add(b_tokens);
+            let h_prov = h_entry.2.entry(bucket.provider).or_default();
             h_prov.cost_usd += bucket.cost_usd;
             h_prov.total_tokens = h_prov.total_tokens.saturating_add(b_tokens);
         }
@@ -614,8 +607,7 @@ where
 
     let hourly: Vec<HourlyTotals> = by_hour
         .into_iter()
-        .map(|(hour_start_ms, (day, c, t, bp))| HourlyTotals {
-            day,
+        .map(|(hour_start_ms, (c, t, bp))| HourlyTotals {
             hour_start_ms,
             cost_usd: c,
             total_tokens: t,

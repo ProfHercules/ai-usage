@@ -113,14 +113,6 @@ impl RateTable {
         Self { entries }
     }
 
-    pub fn from_overrides_with_base(
-        overrides: &BTreeMap<String, ModelPriceOverride>,
-        _base_rates: &RateTable,
-        _aliases: &HashMap<String, String>,
-    ) -> Self {
-        Self::from_overrides(overrides)
-    }
-
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

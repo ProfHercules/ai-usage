@@ -5,7 +5,6 @@ use rune::{
 };
 use rune_kit::{Kit, PaletteFocus, PaletteSeed};
 
-use crate::usage::settings::ThemePreset;
 use crate::usage::types::UsageProviderKind;
 
 use super::theme::{UsageTheme, provider_palette_index};
@@ -538,16 +537,10 @@ impl GlassPalette {
         kit.c.hover = self.control_hover;
 
         UsageTheme {
-            preset: if self.is_dark {
-                ThemePreset::Dark
-            } else {
-                ThemePreset::Light
-            },
             is_dark: self.is_dark,
             kit,
             canvas: self.headless_backdrop,
             header_bg: self.menu_surface,
-            surface: self.menu_surface,
             surface_raised: self.seg_active,
             surface_tooltip: self.tooltip_surface,
             text: self.label,

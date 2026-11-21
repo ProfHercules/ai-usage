@@ -6,7 +6,10 @@ use crate::usage::format::{
     format_day_axis_with_year, format_day_short_with_year, format_hour_axis, format_hour_short,
     format_month_axis, format_month_short, format_tokens_f64, format_usd, format_week_short,
 };
-use crate::usage::types::{ChartMode, DailyTotals, HourlyTotals, UsageMetric, UsageProviderKind};
+use crate::usage::types::{
+    ChartMode, ChartResolution, DailyTotals, HourlyTotals, UsageMetric, UsageProviderKind,
+    UsageWindow,
+};
 
 pub fn apply_chart_mode(values: &[f64], mode: ChartMode) -> Vec<f64> {
     match mode {
@@ -177,6 +180,35 @@ pub enum ChartPeriods<'a> {
         hours: &'a [i64],
         hourly: &'a [HourlyTotals],
     },
+}
+
+impl<'a> ChartPeriods<'a> {
+    pub fn from_window(
+        window: &UsageWindow,
+        periods: &'a [String],
+        hours: &'a [i64],
+        daily: &'a [DailyTotals],
+        hourly: &'a [HourlyTotals],
+    ) -> Self {
+        let include_year = window.since_day.get(..4) != window.until_day.get(..4);
+        match window.resolution {
+            ChartResolution::Hour => Self::Hours { hours, hourly },
+            ChartResolution::Day => Self::Days {
+                days: periods,
+                daily,
+                include_year,
+            },
+            ChartResolution::Week => Self::Weeks {
+                weeks: periods,
+                weekly: daily,
+                include_year,
+            },
+            ChartResolution::Month => Self::Months {
+                months: periods,
+                monthly: daily,
+            },
+        }
+    }
 }
 
 fn collect_period_values(

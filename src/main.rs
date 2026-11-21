@@ -1,19 +1,15 @@
 #![deny(unsafe_code)]
 
-mod platform;
-mod ui;
-mod usage;
-
 use std::sync::{Arc, Mutex};
 
 use rune::{App, AppSpec, Chrome, RunOptions, WindowHandle, WindowOptions, WindowSpec};
 
-use crate::platform::TrayCommand;
-use crate::ui::UsageApp;
-use crate::ui::popover::{POPOVER_INITIAL_HEIGHT, POPOVER_WIDTH, PopoverState};
-use crate::usage::settings::AppSettings;
-
-pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
+use ai_usage::APP_ICON_PNG;
+use ai_usage::platform::TrayCommand;
+use ai_usage::ui;
+use ai_usage::ui::UsageApp;
+use ai_usage::ui::popover::{POPOVER_INITIAL_HEIGHT, POPOVER_WIDTH, PopoverState};
+use ai_usage::usage::settings::AppSettings;
 
 fn split_cli_args() -> (bool, Vec<String>) {
     let mut start_in_tray = false;

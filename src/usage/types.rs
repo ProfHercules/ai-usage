@@ -405,10 +405,8 @@ pub struct DailyTotals {
     pub by_provider: BTreeMap<UsageProviderKind, PeriodProviderValue>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct HourlyTotals {
-    pub day: String,
     pub hour_start_ms: i64,
     pub cost_usd: f64,
     pub total_tokens: u64,
@@ -473,6 +471,29 @@ impl MergedUsage {
     pub fn provider_totals(&self, provider: UsageProviderKind) -> Option<&ProviderTotals> {
         self.providers.iter().find(|p| p.provider == provider)
     }
+
+    pub fn active_providers_ranked(&self, metric: UsageMetric) -> Vec<UsageProviderKind> {
+        let mut active: Vec<UsageProviderKind> = self
+            .providers
+            .iter()
+            .filter(|p| p.total_tokens > 0 || p.cost_usd > 0.0)
+            .map(|p| p.provider)
+            .collect();
+        active.sort_by(|a, b| {
+            let pa = self.provider_totals(*a);
+            let pb = self.provider_totals(*b);
+            match metric {
+                UsageMetric::Tokens => pb
+                    .map_or(0, |p| p.total_tokens)
+                    .cmp(&pa.map_or(0, |p| p.total_tokens)),
+                UsageMetric::Cost => pb
+                    .map_or(0.0, |p| p.cost_usd)
+                    .total_cmp(&pa.map_or(0.0, |p| p.cost_usd)),
+            }
+            .then_with(|| a.cmp(b))
+        });
+        active
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -481,6 +502,7 @@ pub struct ViewData {
     pub periods: Vec<String>,
     pub hours: Vec<i64>,
     pub buckets: Vec<UsageBucket>,
+    pub today_buckets: Vec<UsageBucket>,
     pub merged: MergedUsage,
     pub all_projects: Vec<ProjectTotals>,
     pub today_cost_usd: f64,

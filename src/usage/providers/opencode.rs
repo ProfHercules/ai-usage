@@ -162,19 +162,6 @@ fn is_opencode_db_name(name: &str) -> bool {
     })
 }
 
-pub fn opencode_db_fingerprint(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    let main_part = format!("{}:{}", meta.len(), file_mtime_ms(&meta));
-    let mut wal_os = path.as_os_str().to_os_string();
-    wal_os.push("-wal");
-    let wal_path = PathBuf::from(wal_os);
-    let wal_part = match fs::metadata(&wal_path) {
-        Ok(wm) => format!("{}:{}", wm.len(), file_mtime_ms(&wm)),
-        Err(_) => "-".to_string(),
-    };
-    Some(format!("{main_part}/{wal_part}"))
-}
-
 #[derive(Default)]
 pub struct OpenCodeTargets {
     pub dbs: Vec<(PathBuf, u64, i64)>,

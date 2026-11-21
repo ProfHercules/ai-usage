@@ -16,7 +16,7 @@ use crate::usage::format::{
     window_range_label,
 };
 use crate::usage::project::ProjectRootResolver;
-use crate::usage::scanner::{hours_for_window, periods_for_window};
+use crate::usage::scanner::{compute_view_data, hours_for_window, periods_for_window};
 use crate::usage::settings::{AutoRefreshInterval, ThemePreset, TrayDisplayMode};
 use crate::usage::types::{
     ChartMode, ChartResolution, MergedUsage, UsageMetric, UsageProviderKind, UsageWindow,
@@ -108,6 +108,12 @@ pub struct PopoverState {
     pub on_blur: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     pub images: Option<ImageCache>,
     pub antigravity_img: Option<Image>,
+}
+
+impl Default for PopoverState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PopoverState {
@@ -288,50 +294,19 @@ impl PopoverState {
         } else {
             make_window(preset, demo_now, None, None, None)
         };
-        let periods = periods_for_window(&window);
-        let hours = hours_for_window(&window);
         let mut resolver = ProjectRootResolver::pure();
-        let aliases = resolve_model_aliases(&Default::default());
-        let buckets = aggregate_records(&records, &window, &rates, None, &aliases, &mut resolver);
-        let merged = merge_buckets(&buckets, &Default::default(), |_| true);
-
-        let mut active_providers: Vec<UsageProviderKind> = merged
-            .providers
-            .iter()
-            .filter(|p| p.total_tokens > 0 || p.cost_usd > 0.0)
-            .map(|p| p.provider)
-            .collect();
-        active_providers.sort_by(|a, b| {
-            let pa = merged.provider_totals(*a);
-            let pb = merged.provider_totals(*b);
-            match metric {
-                UsageMetric::Tokens => pb
-                    .map_or(0, |p| p.total_tokens)
-                    .cmp(&pa.map_or(0, |p| p.total_tokens)),
-                UsageMetric::Cost => pb
-                    .map_or(0.0, |p| p.cost_usd)
-                    .total_cmp(&pa.map_or(0.0, |p| p.cost_usd)),
-            }
-            .then_with(|| a.cmp(b))
-        });
-
-        let today_window = UsageWindow {
-            preset: WindowPreset::Custom,
-            resolution: ChartResolution::Day,
-            since_day: "2026-11-20".to_string(),
-            until_day: "2026-11-20".to_string(),
-            since_time_ms: None,
-            until_time_ms: None,
-        };
-        let today_buckets = aggregate_records(
+        let view = compute_view_data(
             &records,
-            &today_window,
+            window,
+            "2026-11-20".to_string(),
             &rates,
-            None,
-            &aliases,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
             &mut resolver,
         );
-        let today_merged = merge_buckets(&today_buckets, &Default::default(), |_| true);
+        let active_providers = view.merged.active_providers_ranked(metric);
 
         self.now_ms = demo_now;
         self.is_open = true;
@@ -340,14 +315,14 @@ impl PopoverState {
         self.data = PopoverSnapshot {
             metric,
             chart_mode: ChartMode::Periodic,
-            window,
-            periods,
-            hours,
-            merged,
+            window: view.window,
+            periods: view.periods,
+            hours: view.hours,
+            merged: view.merged,
             active_providers,
-            today_cost_usd: today_merged.cost_usd,
-            today_tokens: today_merged.total_tokens,
-            today_sessions: today_merged.sessions,
+            today_cost_usd: view.today_cost_usd,
+            today_tokens: view.today_tokens,
+            today_sessions: view.today_sessions,
             filter_label: None,
             tray_display: TrayDisplayMode::ActiveWindow,
             auto_refresh: AutoRefreshInterval::Seconds30,
@@ -905,27 +880,13 @@ fn render_popover_chart_card(
                     .color(glass.secondary_label),
             )
     } else {
-        let include_year = data.window.since_day.get(..4) != data.window.until_day.get(..4);
-        let chart_periods = match data.window.resolution {
-            ChartResolution::Hour => ChartPeriods::Hours {
-                hours: &data.hours,
-                hourly: &data.merged.hourly,
-            },
-            ChartResolution::Day => ChartPeriods::Days {
-                days: &data.periods,
-                daily: &data.merged.daily,
-                include_year,
-            },
-            ChartResolution::Week => ChartPeriods::Weeks {
-                weeks: &data.periods,
-                weekly: &data.merged.daily,
-                include_year,
-            },
-            ChartResolution::Month => ChartPeriods::Months {
-                months: &data.periods,
-                monthly: &data.merged.daily,
-            },
-        };
+        let chart_periods = ChartPeriods::from_window(
+            &data.window,
+            &data.periods,
+            &data.hours,
+            &data.merged.daily,
+            &data.merged.hourly,
+        );
 
         render_provider_chart(
             ChartProps {

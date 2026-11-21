@@ -529,19 +529,6 @@ pub struct AntigravityDiscovery {
     pub had_error: bool,
 }
 
-pub fn antigravity_db_fingerprint(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    let main_part = format!("{}:{}", meta.len(), file_mtime_ms(&meta));
-    let mut wal_os = path.as_os_str().to_os_string();
-    wal_os.push("-wal");
-    let wal_path = PathBuf::from(wal_os);
-    let wal_part = match fs::metadata(&wal_path) {
-        Ok(wm) => format!("{}:{}", wm.len(), file_mtime_ms(&wm)),
-        Err(_) => "-".to_string(),
-    };
-    Some(format!("{main_part}/{wal_part}"))
-}
-
 pub fn read_antigravity_db_unit(path: &Path) -> Result<AntigravityDbCacheUnit, String> {
     let fallback_ts = fs::metadata(path).map(|m| file_mtime_ms(&m)).unwrap_or(0);
     let session_id = path

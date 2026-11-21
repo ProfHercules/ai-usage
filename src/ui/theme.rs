@@ -16,14 +16,11 @@ pub const fn provider_palette_index(provider: UsageProviderKind) -> usize {
     }
 }
 
-#[allow(dead_code)]
 pub struct UsageTheme {
-    pub preset: ThemePreset,
     pub is_dark: bool,
     pub kit: Kit,
     pub canvas: Color,
     pub header_bg: Color,
-    pub surface: Color,
     pub surface_raised: Color,
     pub surface_tooltip: Color,
     pub text: Color,
@@ -75,12 +72,10 @@ impl UsageTheme {
                 kit.c.border_muted = border_subtle;
 
                 Self {
-                    preset,
                     is_dark: true,
                     kit,
                     canvas,
                     header_bg: oklch(0.215, 0.030, 293.7),
-                    surface,
                     surface_raised,
                     surface_tooltip,
                     text,
@@ -128,12 +123,10 @@ impl UsageTheme {
                 kit.c.border_muted = border_subtle;
 
                 Self {
-                    preset,
                     is_dark: true,
                     kit,
                     canvas,
                     header_bg: oklch(0.236, 0.020, 308.0),
-                    surface,
                     surface_raised,
                     surface_tooltip,
                     text,
@@ -179,12 +172,10 @@ impl UsageTheme {
                 kit.c.text_faint = text_faint;
 
                 Self {
-                    preset,
                     is_dark: true,
                     kit,
                     canvas,
                     header_bg: hex("#0e0e10").unwrap(),
-                    surface,
                     surface_raised,
                     surface_tooltip,
                     text,
@@ -230,12 +221,10 @@ impl UsageTheme {
                 kit.c.text_faint = text_faint;
 
                 Self {
-                    preset,
                     is_dark: false,
                     kit,
                     canvas,
                     header_bg: hex("#fcfcfc").unwrap(),
-                    surface,
                     surface_raised,
                     surface_tooltip,
                     text,

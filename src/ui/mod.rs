@@ -21,7 +21,7 @@ use rune::{
 use rune_kit::{Menu, MenuItem, root as kit_root};
 
 use crate::platform::{MacTrayController, TrayCommand, TraySnapshot};
-use crate::usage::aggregate::{aggregate_records, merge_buckets, resolve_model_aliases};
+use crate::usage::aggregate::merge_buckets;
 use crate::usage::demo::{demo_6m_records, demo_6m_window, demo_rates, demo_statuses, demo_window};
 use crate::usage::format::{
     format_count, format_day_short_with_year, format_hour_short, format_month_short,
@@ -31,8 +31,8 @@ use crate::usage::format::{
 use crate::usage::pricing::RateTable;
 use crate::usage::project::ProjectRootResolver;
 use crate::usage::scanner::{
-    BackgroundScannerHandle, UiMailbox, UsageWorkerHandle, ViewQuery, hours_for_window,
-    periods_for_window, spawn_background_scanner, spawn_compute_worker,
+    BackgroundScannerHandle, UiMailbox, UsageWorkerHandle, ViewQuery, compute_view_data,
+    hours_for_window, periods_for_window, spawn_background_scanner, spawn_compute_worker,
 };
 use crate::usage::settings::{
     AppSettings, AutoRefreshInterval, SavedWindowPlacement, ThemePreset, TrayDisplayMode,
@@ -40,7 +40,7 @@ use crate::usage::settings::{
 use crate::usage::types::{
     BreakdownMode, ChartMode, ChartResolution, MergedUsage, ProviderSourceState,
     ProviderSourceStatus, UNASSIGNED_PROJECT_KEY, UsageMetric, UsageProviderKind, UsageRecord,
-    UsageWindow, ViewData, WindowPreset,
+    ViewData, WindowPreset,
 };
 
 use self::chart::{ChartHover, ChartPeriods, ChartProps, render_provider_chart};
@@ -107,6 +107,12 @@ pub struct UsageApp {
     pub antigravity_img: Option<Image>,
 }
 
+impl Default for UsageApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl UsageApp {
     pub fn new() -> Self {
         let settings = if rune::tooling::is_headless() {
@@ -145,6 +151,7 @@ impl UsageApp {
                 periods,
                 hours,
                 buckets: Vec::new(),
+                today_buckets: Vec::new(),
                 merged: MergedUsage::default(),
                 all_projects: Vec::new(),
                 today_cost_usd: 0.0,
@@ -730,6 +737,20 @@ impl UsageApp {
                         .selected_projects
                         .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
             });
+        let today_merged = merge_buckets(
+            &self.view.today_buckets,
+            &self.settings.hidden_providers,
+            |b| {
+                self.settings.selected_projects.is_empty()
+                    || self
+                        .settings
+                        .selected_projects
+                        .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
+            },
+        );
+        self.view.today_cost_usd = today_merged.cost_usd;
+        self.view.today_tokens = today_merged.total_tokens;
+        self.view.today_sessions = today_merged.sessions;
     }
 
     pub fn recompute(&mut self) {
@@ -743,58 +764,21 @@ impl UsageApp {
 
         self.earliest_record_ms = self.demo_records.iter().map(|r| r.timestamp_ms).min();
         self.providers_with_data = self.demo_records.iter().map(|r| r.provider).collect();
-        self.view.periods = periods_for_window(&self.view.window);
-        self.view.hours = hours_for_window(&self.view.window);
-        let aliases = resolve_model_aliases(&self.settings.model_aliases);
-        let overrides = if self.settings.price_overrides.is_empty() {
-            None
-        } else {
-            Some(RateTable::from_overrides_with_base(
-                &self.settings.price_overrides,
-                &self.rates,
-                &aliases,
-            ))
-        };
-        let mut resolver = ProjectRootResolver::pure();
-        self.view.buckets = aggregate_records(
-            &self.demo_records,
-            &self.view.window,
-            &self.rates,
-            overrides.as_ref(),
-            &aliases,
-            &mut resolver,
-        );
-        self.remerge_current_buckets();
-
         let today_str = local_today(self.reference_now_ms())
             .format("%Y-%m-%d")
             .to_string();
-        let today_window = UsageWindow {
-            preset: WindowPreset::Custom,
-            resolution: ChartResolution::Day,
-            since_day: today_str.clone(),
-            until_day: today_str,
-            since_time_ms: None,
-            until_time_ms: None,
-        };
-        let today_buckets = aggregate_records(
+        let mut resolver = ProjectRootResolver::pure();
+        self.view = compute_view_data(
             &self.demo_records,
-            &today_window,
+            self.view.window.clone(),
+            today_str,
             &self.rates,
-            overrides.as_ref(),
-            &aliases,
+            &self.settings.hidden_providers,
+            &self.settings.selected_projects,
+            &self.settings.price_overrides,
+            &self.settings.model_aliases,
             &mut resolver,
         );
-        let today_merged = merge_buckets(&today_buckets, &self.settings.hidden_providers, |b| {
-            self.settings.selected_projects.is_empty()
-                || self
-                    .settings
-                    .selected_projects
-                    .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
-        });
-        self.view.today_cost_usd = today_merged.cost_usd;
-        self.view.today_tokens = today_merged.total_tokens;
-        self.view.today_sessions = today_merged.sessions;
     }
 
     pub fn select_window(&mut self, preset: WindowPreset) {
@@ -951,28 +935,9 @@ impl UsageApp {
     }
 
     pub fn active_providers_ranked(&self) -> Vec<UsageProviderKind> {
-        let mut active: Vec<UsageProviderKind> = self
-            .view
+        self.view
             .merged
-            .providers
-            .iter()
-            .filter(|p| p.total_tokens > 0 || p.cost_usd > 0.0)
-            .map(|p| p.provider)
-            .collect();
-        active.sort_by(|a, b| {
-            let pa = self.view.merged.provider_totals(*a);
-            let pb = self.view.merged.provider_totals(*b);
-            match self.settings.metric {
-                UsageMetric::Tokens => pb
-                    .map_or(0, |p| p.total_tokens)
-                    .cmp(&pa.map_or(0, |p| p.total_tokens)),
-                UsageMetric::Cost => pb
-                    .map_or(0.0, |p| p.cost_usd)
-                    .total_cmp(&pa.map_or(0.0, |p| p.cost_usd)),
-            }
-            .then_with(|| a.cmp(b))
-        });
-        active
+            .active_providers_ranked(self.settings.metric)
     }
 
     pub fn known_providers(&self) -> Vec<UsageProviderKind> {
@@ -1958,27 +1923,13 @@ fn render_hero_and_chart(
         ),
     };
 
-    let include_year = state.view.window.since_day.get(..4) != state.view.window.until_day.get(..4);
-    let chart_periods = match state.view.window.resolution {
-        ChartResolution::Hour => ChartPeriods::Hours {
-            hours: &state.view.hours,
-            hourly: &state.view.merged.hourly,
-        },
-        ChartResolution::Day => ChartPeriods::Days {
-            days: &state.view.periods,
-            daily: &state.view.merged.daily,
-            include_year,
-        },
-        ChartResolution::Week => ChartPeriods::Weeks {
-            weeks: &state.view.periods,
-            weekly: &state.view.merged.daily,
-            include_year,
-        },
-        ChartResolution::Month => ChartPeriods::Months {
-            months: &state.view.periods,
-            monthly: &state.view.merged.daily,
-        },
-    };
+    let chart_periods = ChartPeriods::from_window(
+        &state.view.window,
+        &state.view.periods,
+        &state.view.hours,
+        &state.view.merged.daily,
+        &state.view.merged.hourly,
+    );
 
     let chart_el = render_provider_chart(
         ChartProps {

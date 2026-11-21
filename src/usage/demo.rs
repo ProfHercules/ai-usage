@@ -128,7 +128,6 @@ pub fn demo_records() -> Vec<UsageRecord> {
 
     // Seven-day curve profile with one steep peak.
     let claude_weights: [f64; 7] = [0.80, 1.00, 2.60, 1.60, 3.00, 4.20, 1.40];
-    let claude_w_sum: f64 = claude_weights.iter().sum();
 
     let mut records = Vec::new();
 
@@ -195,7 +194,6 @@ pub fn demo_records() -> Vec<UsageRecord> {
     };
 
     // Claude Code (40 sessions total, sharing session pool claude-0..39)
-    let _ = claude_w_sum;
     emit_model(
         UsageProviderKind::Claude,
         "claude-opus-5-5",

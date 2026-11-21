@@ -1,13 +1,12 @@
 use std::collections::BTreeSet;
 
-use rune::{El, Image, ScrollSpec, col, el, row, text};
+use rune::{El, Image, ScrollSpec, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog};
 
 use crate::usage::aggregate::merge_buckets;
 use crate::usage::format::{format_percent, format_tokens, format_tokens_f64, format_usd};
 use crate::usage::types::{
-    ChartMode, ChartResolution, ModelTotals, UNASSIGNED_PROJECT_KEY, UsageBucket, UsageMetric,
-    UsageWindow,
+    ChartMode, ModelTotals, UNASSIGNED_PROJECT_KEY, UsageBucket, UsageMetric, UsageWindow,
 };
 
 use super::chart::{ChartHover, ChartPeriods, ChartProps, render_provider_chart};
@@ -99,27 +98,13 @@ pub fn build_model_dialog<S: 'static>(
     } else {
         metric
     };
-    let include_year = window.since_day.get(..4) != window.until_day.get(..4);
-    let chart_periods = match window.resolution {
-        ChartResolution::Hour => ChartPeriods::Hours {
-            hours,
-            hourly: &model_usage.hourly,
-        },
-        ChartResolution::Day => ChartPeriods::Days {
-            days: periods,
-            daily: &model_usage.daily,
-            include_year,
-        },
-        ChartResolution::Week => ChartPeriods::Weeks {
-            weeks: periods,
-            weekly: &model_usage.daily,
-            include_year,
-        },
-        ChartResolution::Month => ChartPeriods::Months {
-            months: periods,
-            monthly: &model_usage.daily,
-        },
-    };
+    let chart_periods = ChartPeriods::from_window(
+        window,
+        periods,
+        hours,
+        &model_usage.daily,
+        &model_usage.hourly,
+    );
     let chart = render_provider_chart(
         ChartProps {
             key: "model-dialog-chart",
@@ -349,9 +334,4 @@ pub fn render_speed_premium(premium_usd: f64, theme: &UsageTheme) -> El {
                 .font(tnum(12.0, 500.0, 16.0))
                 .color(theme.text),
         )
-}
-
-#[allow(dead_code)]
-fn _keep_el_import(_: El) -> El {
-    el()
 }
