@@ -552,6 +552,7 @@ pub struct PersistentScannerState {
     last_pruned_day: String,
     last_emitted_day: String,
     last_emitted_minute_bucket: i64,
+    rates_disk_loaded: bool,
     last_rates_attempt_at: Option<Instant>,
     last_rates_success_ms: Arc<AtomicI64>,
 }
@@ -583,6 +584,18 @@ impl PersistentScannerState {
     }
 
     fn flush_pending_dirty(&mut self, cache_path: &Path) -> bool {
+        if !self.pending_purge_rowids.is_empty() {
+            let Some(ref mut cache) = self.sql_cache else {
+                return false;
+            };
+            match cache.delete_corrupt_rowids(&self.pending_purge_rowids) {
+                Ok(()) => self.pending_purge_rowids.clear(),
+                Err(err) if is_corrupt_sqlite_error(&err) => {
+                    self.recover_corrupt_cache(cache_path);
+                }
+                Err(_) => return false,
+            }
+        }
         if self.pending_dirty_keys.is_empty() {
             return true;
         }
@@ -612,7 +625,7 @@ impl PersistentScannerState {
     }
 }
 
-const RATES_REFRESH_COOLDOWN: Duration = Duration::from_secs(6 * 3600);
+const RATES_REFRESH_COOLDOWN: Duration = crate::usage::pricing::RATES_CACHE_TTL;
 const RATES_RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 pub fn spawn_background_scanner(
@@ -711,10 +724,14 @@ pub fn spawn_background_scanner(
                         backoff_elapsed
                     };
                     if fetch_rates || cooldown_elapsed {
+                        let send_disk_cache = !state.rates_disk_loaded;
+                        state.rates_disk_loaded = true;
                         state.last_rates_attempt_at = Some(Instant::now());
                         spawn_rates_loader(
                             worker_tx.clone(),
                             Arc::clone(&state.last_rates_success_ms),
+                            fetch_rates,
+                            send_disk_cache,
                         );
                     }
                     let scan_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -758,13 +775,20 @@ pub fn spawn_background_scanner(
     }
 }
 
-fn spawn_rates_loader(tx_rates: mpsc::Sender<WorkerMsg>, last_success_ms: Arc<AtomicI64>) {
+fn spawn_rates_loader(
+    tx_rates: mpsc::Sender<WorkerMsg>,
+    last_success_ms: Arc<AtomicI64>,
+    force_remote: bool,
+    send_disk_cache: bool,
+) {
     let _ = std::thread::Builder::new()
         .name("ai-usage-rates".into())
         .spawn(move || {
             let (cached, fresh_mtime_ms) = load_cached_rates();
-            let _ = tx_rates.send(WorkerMsg::Rates(Arc::new(cached)));
-            if let Some(mtime_ms) = fresh_mtime_ms {
+            if send_disk_cache {
+                let _ = tx_rates.send(WorkerMsg::Rates(Arc::new(cached)));
+            }
+            if !force_remote && let Some(mtime_ms) = fresh_mtime_ms {
                 last_success_ms.store(mtime_ms, Ordering::Release);
             } else if let Some(remote) = fetch_remote_rates() {
                 last_success_ms.store(chrono::Utc::now().timestamp_millis(), Ordering::Release);
@@ -916,6 +940,7 @@ fn run_scan_core(
     let today_day = local_day_string(now_ms);
     let minute_bucket = now_ms.div_euclid(60_000);
     let mut pruned_changed = false;
+    let mut prune_checked_clean = false;
 
     if state.sql_cache.is_none()
         && let Ok(cache) = UsageSqlCache::open_with_recovery(cache_path)
@@ -931,7 +956,7 @@ fn run_scan_core(
                         state.entries.entry(k).or_insert(v);
                     }
                     state.cache_loaded = true;
-                    if result.corrupt_purge_needs_recovery {
+                    if result.corrupt_needs_recovery {
                         state.recover_corrupt_cache(cache_path);
                     } else if !result.pending_purge_rowids.is_empty() {
                         state.pending_purge_rowids = result.pending_purge_rowids;
@@ -949,6 +974,7 @@ fn run_scan_core(
             match cache.prune_expired(&mut state.entries, retention_days, now_ms) {
                 Ok(changed) => {
                     pruned_changed |= changed;
+                    prune_checked_clean = true;
                     state.last_pruned_day = today_day.clone();
                 }
                 Err(err) if is_corrupt_sqlite_error(&err) => {
@@ -976,20 +1002,9 @@ fn run_scan_core(
         match cache.prune_expired(&mut state.entries, retention_days, now_ms) {
             Ok(changed) => {
                 pruned_changed |= changed;
+                prune_checked_clean = true;
                 state.last_pruned_day = today_day.clone();
             }
-            Err(err) if is_corrupt_sqlite_error(&err) => {
-                state.recover_corrupt_cache(cache_path);
-            }
-            Err(_) => {}
-        }
-    }
-
-    if !state.pending_purge_rowids.is_empty()
-        && let Some(ref mut cache) = state.sql_cache
-    {
-        match cache.delete_rowids(&state.pending_purge_rowids) {
-            Ok(()) => state.pending_purge_rowids.clear(),
             Err(err) if is_corrupt_sqlite_error(&err) => {
                 state.recover_corrupt_cache(cache_path);
             }
@@ -1198,7 +1213,8 @@ fn run_scan_core(
 
     let clock_rolled =
         state.last_emitted_day != today_day || state.last_emitted_minute_bucket != minute_bucket;
-    let has_newly_expired = entries_have_expired(&state.entries, scan_since_ms);
+    let has_newly_expired =
+        !prune_checked_clean && entries_have_expired(&state.entries, scan_since_ms);
 
     if let Some(ref ctx) = live
         && ctx.silent
@@ -1265,6 +1281,7 @@ fn run_scan_core(
         let mut emitted_initial_snapshot = false;
         let mut dirty_since_snapshot = false;
         let mut flush_backed_off = false;
+        let mut ag_updated = false;
 
         run_work_items_scoped(&work_items, worker_count, scan_since_ms, |outcome| {
             completed += 1;
@@ -1274,6 +1291,9 @@ fn run_scan_core(
                 track.had_error = true;
                 error_files += 1;
             } else {
+                if provider == UsageProviderKind::Antigravity {
+                    ag_updated = true;
+                }
                 if let Some(ref st) = outcome.codex_state {
                     track.malformed_records += st.malformed_records;
                 }
@@ -1332,6 +1352,20 @@ fn run_scan_core(
 
         if !flush_backed_off {
             let _ = state.flush_pending_dirty(cache_path);
+        }
+        if ag_updated
+            && retention_days.is_some()
+            && let Some(ref mut cache) = state.sql_cache
+        {
+            match cache.prune_expired(&mut state.entries, retention_days, now_ms) {
+                Ok(_) => {
+                    state.last_pruned_day = today_day.clone();
+                }
+                Err(err) if is_corrupt_sqlite_error(&err) => {
+                    state.recover_corrupt_cache(cache_path);
+                }
+                Err(_) => {}
+            }
         }
     }
 
@@ -1705,10 +1739,6 @@ fn apply_outcome(
         outcome
             .delta_records
             .retain(|r| r.timestamp_ms >= scanned_since_ms);
-        if let Some(ref mut unit) = outcome.ag_unit {
-            unit.candidates
-                .retain(|c| c.record.timestamp_ms >= scanned_since_ms);
-        }
     }
     let provider = outcome.kind.provider();
     let key = outcome.key;
@@ -1778,7 +1808,7 @@ fn assemble_all_records(
         }
     }
 
-    let mut all_records = Vec::with_capacity(cap);
+    let mut all_records: Vec<UsageRecord> = Vec::with_capacity(cap);
     let mut ordered_entries: Vec<(&String, &CachedFileEntry)> = entries.iter().collect();
     ordered_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
@@ -1796,7 +1826,7 @@ fn assemble_all_records(
     }
 
     let mut codex_dedup_by_key: HashMap<&str, (usize, u64)> = HashMap::new();
-    let mut codex_exact_seen: HashSet<(CodexExactSig<'_>, usize)> = HashSet::new();
+    let mut codex_exact_slots: HashMap<(CodexExactSig<'_>, usize), usize> = HashMap::new();
     let mut ag_units: Vec<&AntigravityDbCacheUnit> = Vec::new();
     for (_, entry) in ordered_entries {
         match entry.provider {
@@ -1818,7 +1848,16 @@ fn assemble_all_records(
                             if let Some((idx, prev_toks)) = codex_dedup_by_key.get_mut(dk) {
                                 if toks > *prev_toks {
                                     *prev_toks = toks;
-                                    all_records[*idx] = rec.clone();
+                                    let prev_project = all_records[*idx].project.clone();
+                                    let mut next = rec.clone();
+                                    if next.project.is_none() {
+                                        next.project = prev_project;
+                                    }
+                                    all_records[*idx] = next;
+                                } else if all_records[*idx].project.is_none()
+                                    && rec.project.is_some()
+                                {
+                                    all_records[*idx].project = rec.project.clone();
                                 }
                                 continue;
                             }
@@ -1840,7 +1879,13 @@ fn assemble_all_records(
                             let occ_slot = per_file_occ.entry(sig).or_insert(0);
                             let occ = *occ_slot;
                             *occ_slot += 1;
-                            if codex_exact_seen.insert((sig, occ)) {
+                            if let Some(&idx) = codex_exact_slots.get(&(sig, occ)) {
+                                if all_records[idx].project.is_none() && rec.project.is_some() {
+                                    all_records[idx].project = rec.project.clone();
+                                }
+                            } else {
+                                let idx = all_records.len();
+                                codex_exact_slots.insert((sig, occ), idx);
                                 all_records.push(rec.clone());
                             }
                         }
@@ -2943,7 +2988,8 @@ mod tests {
             bytes.len() >= 16_384,
             "fixture must span multiple SQLite pages"
         );
-        for b in &mut bytes[8_192..] {
+        let last_page_start = bytes.len() - 4_096;
+        for b in &mut bytes[last_page_start..] {
             *b = 0xFF;
         }
         fs::write(&cache_path, &bytes).unwrap();
@@ -2956,8 +3002,13 @@ mod tests {
         };
         let mut st = PersistentScannerState::new();
         let first = st.scan_isolated(&cache_path, &dirs, None, now_ms);
-        assert_eq!(first.records.len(), 1);
+        assert!(first.records.len() > 1);
         assert!(st.pending_dirty_keys.is_empty());
+        let has_corrupt_backup = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(has_corrupt_backup);
 
         let live_key = canonical_key(&claude_path);
         st.entries.get_mut(&live_key).unwrap().oversized_lines = 1;
@@ -2968,7 +3019,7 @@ mod tests {
         let warm = reopened.scan_isolated(&cache_path, &dirs, None, now_ms + 1_000);
         assert_eq!(warm.work_items_executed, 0);
         assert_eq!(warm.cached_hits, 1);
-        assert_eq!(warm.records.len(), 1);
+        assert_eq!(warm.records.len(), first.records.len());
         let claude_status = warm
             .statuses
             .iter()
@@ -3004,20 +3055,20 @@ mod tests {
         assert!(reopened.pending_dirty_keys.contains(&deleted_key));
         let fresh_cache = root.join("recovered-after-retry.db");
         let after_retry = reopened.scan_isolated(&fresh_cache, &dirs, None, now_ms + 2_000);
-        assert_eq!(after_retry.records.len(), 2);
+        assert_eq!(after_retry.records.len(), first.records.len() + 1);
         let persisted = UsageSqlCache::open_at(&fresh_cache)
             .unwrap()
             .load_all_entries()
             .unwrap();
         assert!(persisted.contains_key(&deleted_key));
 
-        let mk_cx = |ts: i64, tok: u64, dk: Option<&str>| UsageRecord {
+        let mk_cx = |ts: i64, tok: u64, dk: Option<&str>, proj: Option<&str>| UsageRecord {
             provider: UsageProviderKind::Codex,
             timestamp_ms: ts,
             model: "gpt-5.3-codex".into(),
             rate_model: None,
             session_id: "resumed-1".into(),
-            project: None,
+            project: proj.map(Into::into),
             totals: UsageTokenTotals {
                 uncached_input_tokens: tok,
                 cached_input_tokens: 0,
@@ -3052,10 +3103,10 @@ mod tests {
             mk_entry(
                 "/Users/demo/.codex/sessions/2026/11/19/part-1.jsonl",
                 vec![
-                    mk_cx(recent_ms - 5_000, 300, None),
-                    mk_cx(recent_ms - 2_000, 400, Some("codex:resumed-1:resp-a")),
-                    mk_cx(recent_ms - 2_000, 700, Some("codex:resumed-1:resp-b")),
-                    mk_cx(recent_ms - 1_000, 250, None),
+                    mk_cx(recent_ms - 5_000, 300, None, None),
+                    mk_cx(recent_ms - 2_000, 400, Some("codex:resumed-1:resp-a"), None),
+                    mk_cx(recent_ms - 2_000, 700, Some("codex:resumed-1:resp-b"), None),
+                    mk_cx(recent_ms - 1_000, 250, None, None),
                 ],
             ),
         );
@@ -3064,15 +3115,38 @@ mod tests {
             mk_entry(
                 "/Users/demo/.codex/sessions/2026/11/20/part-2.jsonl",
                 vec![
-                    mk_cx(recent_ms - 5_000, 300, None),
-                    mk_cx(recent_ms - 2_000, 700, Some("codex:resumed-1:resp-b")),
-                    mk_cx(recent_ms - 1_000, 550, None),
-                    mk_cx(recent_ms, 800, None),
+                    mk_cx(
+                        recent_ms - 5_000,
+                        300,
+                        None,
+                        Some("/Users/demo/dev/exact-proj"),
+                    ),
+                    mk_cx(
+                        recent_ms - 2_000,
+                        700,
+                        Some("codex:resumed-1:resp-b"),
+                        Some("/Users/demo/dev/dk-proj"),
+                    ),
+                    mk_cx(recent_ms - 1_000, 550, None, None),
+                    mk_cx(recent_ms, 800, None, None),
                 ],
             ),
         );
         let assembled = assemble_all_records(&entries, 0);
         assert_eq!(assembled.len(), 6);
+        let exact_rec = assembled
+            .iter()
+            .find(|r| r.timestamp_ms == recent_ms - 5_000)
+            .unwrap();
+        assert_eq!(
+            exact_rec.project.as_deref(),
+            Some("/Users/demo/dev/exact-proj")
+        );
+        let dk_rec = assembled
+            .iter()
+            .find(|r| r.dedupe_key.as_deref() == Some("codex:resumed-1:resp-b"))
+            .unwrap();
+        assert_eq!(dk_rec.project.as_deref(), Some("/Users/demo/dev/dk-proj"));
         let total_tok: u64 = assembled.iter().map(|r| r.totals.total_tokens()).sum();
         assert_eq!(
             total_tok,
@@ -3084,6 +3158,11 @@ mod tests {
 
     #[test]
     fn receiver_panic_during_scoped_scan_unwinds_cleanly_without_deadlocking_workers() {
+        assert_eq!(
+            RATES_REFRESH_COOLDOWN,
+            crate::usage::pricing::RATES_CACHE_TTL
+        );
+
         let root =
             std::env::temp_dir().join(format!("ai_usage_panic_unwind_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -3111,12 +3190,20 @@ mod tests {
                 pi_state: None,
             });
         }
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_work_items_scoped(&items, 2, 0, |_outcome| {
-                panic!("simulated receiver panic");
-            });
-        }));
-        assert!(res.is_err());
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_work_items_scoped(&items, 2, 0, |_outcome| {
+                    std::thread::sleep(Duration::from_millis(25));
+                    panic!("simulated receiver panic");
+                });
+            }));
+            let _ = done_tx.send(res.is_err());
+        });
+        let panicked = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scoped workers deadlocked on receiver panic");
+        assert!(panicked);
 
         let _ = fs::remove_dir_all(&root);
     }

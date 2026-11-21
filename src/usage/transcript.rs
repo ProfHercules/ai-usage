@@ -291,10 +291,10 @@ where
             break;
         }
         if truncated {
-            oversized_lines += 1;
             if !ended_with_nl {
                 break;
             }
+            oversized_lines += 1;
             next_offset += n as u64;
             continue;
         }
@@ -533,5 +533,55 @@ mod tests {
         assert_eq!(second.records.len(), 2);
         assert_eq!(second.records[0].totals.uncached_input_tokens, 999);
         assert_eq!(second.records[1].totals.uncached_input_tokens, 200);
+    }
+
+    #[test]
+    fn unterminated_oversized_line_is_counted_once_when_completed() {
+        let dir = TestTempDir::new("oversized_once");
+        let path = dir.path().join("huge.jsonl");
+        let prefix = "{\"tok\":100}\n";
+        let mut f = fs::File::create(&path).unwrap();
+        use std::io::Write;
+        f.write_all(prefix.as_bytes()).unwrap();
+        let chunk = vec![b'a'; 1024 * 1024];
+        for _ in 0..17 {
+            f.write_all(&chunk).unwrap();
+        }
+        f.flush().unwrap();
+        drop(f);
+
+        let first = read_transcript_file(&path, &["\"tok\""], 0, None, parse_simple_marker_line)
+            .expect("read unterminated oversized");
+        assert_eq!(first.records.len(), 1);
+        assert_eq!(first.oversized_lines, 0);
+        assert_eq!(first.next_offset, prefix.len() as u64);
+
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"\n{\"tok\":200}\n").unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        let second = read_transcript_file(
+            &path,
+            &["\"tok\""],
+            first.next_offset,
+            first.guard_hash,
+            parse_simple_marker_line,
+        )
+        .expect("read completed oversized");
+        assert!(!second.reset_occurred);
+        assert_eq!(second.oversized_lines, 1);
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].totals.uncached_input_tokens, 200);
+
+        let third = read_transcript_file(
+            &path,
+            &["\"tok\""],
+            second.next_offset,
+            second.guard_hash,
+            parse_simple_marker_line,
+        )
+        .expect("read after completed oversized");
+        assert_eq!(third.oversized_lines, 0);
     }
 }

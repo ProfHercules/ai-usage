@@ -189,12 +189,10 @@ pub fn resolve_opencode_dirs(home: &Path) -> Vec<PathBuf> {
 }
 
 fn normalize_opencode_ts_ms(raw: i64) -> Option<i64> {
-    let ms = if raw > 0 && raw < 1_000_000_000_000 {
-        raw.saturating_mul(1_000)
-    } else {
-        raw
-    };
-    validate_timestamp_ms(ms)
+    if raw <= 0 {
+        return None;
+    }
+    validate_timestamp_ms(raw).or_else(|| raw.checked_mul(1_000).and_then(validate_timestamp_ms))
 }
 
 pub fn parse_opencode_message(
@@ -610,7 +608,9 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             {
                 rec.project = Some(dir.as_str().into());
             }
-            if let Some(seq_num) = seq {
+            if let Some(seq_num) = seq
+                && !rec.session_id.is_empty()
+            {
                 let copy_of = resolve_original(&rec.session_id, seq_num, rec.timestamp_ms);
                 if !originals.insert(copy_of) {
                     continue;
@@ -868,16 +868,36 @@ mod tests {
             [&after_bad_ts],
         )
         .unwrap();
+        let no_sid_a = format!(
+            "{{\"id\":\"orphan-a\",\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{}}},\"tokens\":{{\"input\":50,\"output\":5}}}}",
+            since_ms + 30_000
+        );
+        let no_sid_b = format!(
+            "{{\"id\":\"orphan-b\",\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{}}},\"tokens\":{{\"input\":60,\"output\":6}}}}",
+            since_ms + 31_000
+        );
+        conn.execute(
+            "INSERT INTO session_message VALUES ('orphan-a', NULL, 1, ?1, 'assistant', ?2)",
+            rusqlite::params![since_ms + 30_000, &no_sid_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('orphan-b', NULL, 1, ?1, 'assistant', ?2)",
+            rusqlite::params![since_ms + 31_000, &no_sid_b],
+        )
+        .unwrap();
         drop(conn);
 
         let recs = read_opencode_db_records(&db_path, since_ms).unwrap();
-        assert_eq!(recs.len(), 3);
+        assert_eq!(recs.len(), 5);
         assert_eq!(recs[0].timestamp_ms, (base_sec + 60) * 1_000);
         assert_eq!(recs[0].totals.total_tokens(), 120);
         assert_eq!(recs[1].timestamp_ms, since_ms + 10_000);
         assert_eq!(recs[1].totals.total_tokens(), 230);
         assert_eq!(recs[2].timestamp_ms, since_ms + 20_000);
         assert_eq!(recs[2].totals.total_tokens(), 440);
+        assert_eq!(recs[3].totals.total_tokens(), 55);
+        assert_eq!(recs[4].totals.total_tokens(), 66);
 
         let _ = fs::remove_dir_all(&dir);
     }

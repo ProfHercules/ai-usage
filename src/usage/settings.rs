@@ -435,16 +435,24 @@ impl AppSettings {
     }
 
     pub fn load_from(path: &std::path::Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(_) => return Self::default(),
+        };
+        let backup_corrupt = || {
+            let ts = chrono::Utc::now().timestamp_millis();
+            let backup = path.with_extension(format!("json.corrupt-{ts}"));
+            let _ = fs::copy(path, backup);
+        };
+        let Ok(raw) = std::str::from_utf8(&bytes) else {
+            backup_corrupt();
             return Self::default();
         };
-        let mut s = match serde_json::from_str::<Self>(&raw) {
+        let mut s = match serde_json::from_str::<Self>(raw) {
             Ok(parsed) => parsed,
             Err(_) => {
-                let ts = chrono::Utc::now().timestamp_millis();
-                let backup = path.with_extension(format!("json.corrupt-{ts}"));
-                let _ = fs::copy(path, backup);
-                Self::recover_fields_from_json(&raw)
+                backup_corrupt();
+                Self::recover_fields_from_json(raw)
             }
         };
         s.sanitize();
@@ -457,6 +465,7 @@ impl AppSettings {
         else {
             return s;
         };
+        s.settings_version = 0;
         let parse_field = |k: &str| map.get(k).cloned();
         if let Some(v) =
             parse_field("settings_version").and_then(|v| serde_json::from_value::<u32>(v).ok())
@@ -1034,6 +1043,7 @@ mod tests {
 
         let partial_bad = r#"{
             "window": "FutureWindowPresetV9",
+            "tray_display": "today-cost",
             "ui_scale": null,
             "hidden_providers": ["codex", "future-provider"],
             "selected_projects": ["/Users/demo/dev/app"],
@@ -1047,6 +1057,7 @@ mod tests {
 
         let loaded = AppSettings::load_from(&path);
         assert_eq!(loaded.window, default_window());
+        assert_eq!(loaded.tray_display, TrayDisplayMode::ActiveWindow);
         assert_eq!(loaded.ui_scale, default_ui_scale());
         assert_eq!(loaded.retention_days, None);
         assert!(loaded.hidden_providers.contains(&UsageProviderKind::Codex));
@@ -1070,6 +1081,18 @@ mod tests {
             reloaded.model_aliases.get("custom-a").map(String::as_str),
             Some("claude-opus-4-6")
         );
+
+        let utf8_dir = dir.join("bad_utf8");
+        fs::create_dir_all(&utf8_dir).unwrap();
+        let bad_utf8_path = utf8_dir.join("settings.json");
+        fs::write(&bad_utf8_path, [0xFFu8, 0xFE, 0x00, 0x7B]).unwrap();
+        let fallback = AppSettings::load_from(&bad_utf8_path);
+        assert_eq!(fallback.window, default_window());
+        let has_utf8_backup = fs::read_dir(&utf8_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt-"));
+        assert!(has_utf8_backup);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -598,13 +598,11 @@ fn read_database(
             let mut stmt = tx
                 .prepare("SELECT idx, data FROM gen_metadata WHERE data IS NOT NULL ORDER BY rowid")
                 .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                let (idx, data) = row.map_err(|e| e.to_string())?;
+            let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let (Ok(idx), Ok(data)) = (row.get::<_, i64>(0), row.get::<_, Vec<u8>>(1)) else {
+                    continue;
+                };
                 if let Ok(entry) = decode_metadata_zero_copy(&data, false) {
                     generations.push((idx, entry));
                 }
@@ -621,11 +619,11 @@ fn read_database(
             let mut stmt = tx
                 .prepare("SELECT data FROM trajectory_metadata_blob WHERE data IS NOT NULL LIMIT 4")
                 .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                let blob = row.map_err(|e| e.to_string())?;
+            let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let Ok(blob) = row.get::<_, Vec<u8>>(0) else {
+                    continue;
+                };
                 let (ts, proj) = decode_trajectory_metadata_zero_copy(&blob);
                 if trajectory_ts.is_none() {
                     trajectory_ts = ts;
@@ -646,13 +644,12 @@ fn read_database(
                     "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY rowid",
                 )
                 .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                let (idx, metadata) = row.map_err(|e| e.to_string())?;
+            let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let (Ok(idx), Ok(metadata)) = (row.get::<_, i64>(0), row.get::<_, Vec<u8>>(1))
+                else {
+                    continue;
+                };
                 if let Ok(entry) = decode_metadata_zero_copy(&metadata, true) {
                     steps.push((idx, entry));
                 }
@@ -1041,6 +1038,46 @@ fn merge_candidates(candidates: Vec<AntigravityCandidate>) -> Vec<AntigravityCan
         .collect()
 }
 
+pub fn resolve_antigravity_candidate_timestamps(
+    units: &[&AntigravityDbCacheUnit],
+) -> Vec<Vec<i64>> {
+    let mut groups: Vec<Group> = Vec::new();
+    let mut identities: HashMap<&str, usize> = HashMap::new();
+    let mut offsets: Vec<(usize, usize)> = Vec::with_capacity(units.len());
+
+    for unit in units {
+        let start = groups.len();
+        for candidate in &unit.candidates {
+            let idx = groups.len();
+            groups.push(Group {
+                candidate: candidate.clone(),
+                parent: idx,
+                size: 1,
+                owner: idx,
+            });
+            for key in &candidate.keys {
+                if let Some(&existing) = identities.get(key.as_str()) {
+                    uf_merge(&mut groups, idx, existing);
+                }
+                identities.insert(key.as_str(), idx);
+            }
+        }
+        offsets.push((start, unit.candidates.len()));
+    }
+
+    offsets
+        .into_iter()
+        .map(|(start, len)| {
+            (start..start + len)
+                .map(|i| {
+                    let root = uf_find(&mut groups, i);
+                    groups[root].candidate.record.timestamp_ms
+                })
+                .collect()
+        })
+        .collect()
+}
+
 pub fn finalize_antigravity_units(
     units: &[&AntigravityDbCacheUnit],
     since_ms: i64,
@@ -1381,7 +1418,14 @@ mod tests {
             let mut step_root = Vec::new();
             encode_field_bytes(9, &usage, &mut step_root);
 
+            conn.execute(
+                "INSERT INTO gen_metadata VALUES ('bad-idx', 'not-a-blob')",
+                [],
+            )
+            .unwrap();
             conn.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&gen_root])
+                .unwrap();
+            conn.execute("INSERT INTO steps VALUES ('bad-idx', 'not-a-blob')", [])
                 .unwrap();
             conn.execute("INSERT INTO steps VALUES (0, ?1)", [&step_root])
                 .unwrap();

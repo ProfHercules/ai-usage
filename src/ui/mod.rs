@@ -708,10 +708,10 @@ impl UsageApp {
         if let Some(snap) = snapshot {
             state.earliest_record_ms = snap.earliest_record_ms;
             state.providers_with_data = snap.providers_with_data;
-            if snap.has_records {
-                state.has_hydrated_data = true;
-            }
             if snap.query_gen >= state.pending_query_gen {
+                if snap.has_records {
+                    state.has_hydrated_data = true;
+                }
                 state.view = snap.view;
                 state.applied_query_gen = state.applied_query_gen.max(snap.query_gen);
                 state.reconcile_selected_model();

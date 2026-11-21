@@ -10,7 +10,7 @@ use super::types::{CategoryCost, UsageRecord, UsageSpeed, UsageTokenTotals};
 
 const LITELLM_RAW_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
-const RATES_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const RATES_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 const FIRST_PARTY_PROVIDERS: &[&str] = &[
     "anthropic",

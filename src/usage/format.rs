@@ -557,11 +557,14 @@ pub fn parse_timestamp_f64_ms(f: f64) -> Option<i64> {
     if !f.is_finite() || f <= 0.0 {
         return None;
     }
-    let ms = if f > 1e12 { f } else { f * 1000.0 };
-    if ms < MIN_VALID_TIMESTAMP_MS as f64 || ms > MAX_VALID_TIMESTAMP_MS as f64 {
-        return None;
+    if f >= MIN_VALID_TIMESTAMP_MS as f64 && f <= MAX_VALID_TIMESTAMP_MS as f64 {
+        return validate_timestamp_ms(f.trunc() as i64);
     }
-    validate_timestamp_ms(ms.trunc() as i64)
+    let ms = f * 1000.0;
+    if ms >= MIN_VALID_TIMESTAMP_MS as f64 && ms <= MAX_VALID_TIMESTAMP_MS as f64 {
+        return validate_timestamp_ms(ms.trunc() as i64);
+    }
+    None
 }
 
 pub fn parse_timestamp_str_ms(raw: &str) -> Option<i64> {
@@ -797,6 +800,10 @@ mod tests {
         assert_eq!(
             parse_timestamp_f64_ms(1_795_000_000.0),
             Some(1_795_000_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_f64_ms(978_307_200_000.0),
+            Some(978_307_200_000)
         );
         assert_eq!(token_count_f64(Some(123.9)), 123);
         assert_eq!(token_count_f64(Some(-5.0)), 0);
