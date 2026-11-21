@@ -5,6 +5,14 @@ use super::types::{ChartResolution, UsageWindow, WindowPreset};
 
 pub const HOUR_MS: i64 = 3_600_000;
 pub const DAY_MS: i64 = 86_400_000;
+pub const MIN_VALID_TIMESTAMP_MS: i64 = 946_684_800_000; // 2000-01-01T00:00:00Z
+pub const MAX_VALID_TIMESTAMP_MS: i64 = 4_102_444_800_000; // 2100-01-01T00:00:00Z
+
+pub fn validate_timestamp_ms(ms: i64) -> Option<i64> {
+    (MIN_VALID_TIMESTAMP_MS..=MAX_VALID_TIMESTAMP_MS)
+        .contains(&ms)
+        .then_some(ms)
+}
 
 pub fn format_usd(value: f64) -> String {
     if !value.is_finite() {
@@ -12,11 +20,16 @@ pub fn format_usd(value: f64) -> String {
     }
     let negative = value < 0.0;
     let abs = value.abs();
-    let cents = (abs * 100.0).round() as u64;
+    let scaled = (abs * 100.0).round();
+    let cents = if scaled >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        scaled as u64
+    };
     let dollars = cents / 100;
     let rem = cents % 100;
     let grouped = format_u64_commas(dollars);
-    if negative {
+    if negative && cents > 0 {
         format!("-${grouped}.{rem:02}")
     } else {
         format!("${grouped}.{rem:02}")
@@ -447,11 +460,14 @@ pub fn parse_timestamp_str_or_num_ms(value: &serde_json::Value) -> Option<i64> {
 }
 
 pub fn parse_timestamp_f64_ms(f: f64) -> Option<i64> {
-    if !f.is_finite() {
+    if !f.is_finite() || f <= 0.0 {
         return None;
     }
-    let ms = if f.abs() > 1e12 { f } else { f * 1000.0 };
-    Some(ms.trunc() as i64)
+    let ms = if f > 1e12 { f } else { f * 1000.0 };
+    if ms < MIN_VALID_TIMESTAMP_MS as f64 || ms > MAX_VALID_TIMESTAMP_MS as f64 {
+        return None;
+    }
+    validate_timestamp_ms(ms.trunc() as i64)
 }
 
 pub fn parse_timestamp_str_ms(raw: &str) -> Option<i64> {
@@ -460,7 +476,7 @@ pub fn parse_timestamp_str_ms(raw: &str) -> Option<i64> {
         return None;
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.timestamp_millis());
+        return validate_timestamp_ms(dt.timestamp_millis());
     }
     if let Ok(n) = s.parse::<f64>()
         && n.is_finite()
@@ -685,5 +701,22 @@ mod tests {
             assert_eq!(cache.day_for_ms(ts), expected);
             assert_eq!(cache.week_for_ms(ts), week_start_day(&expected));
         }
+    }
+
+    #[test]
+    fn format_usd_avoids_negative_zero_and_timestamp_validator_rejects_corrupt_values() {
+        assert_eq!(format_usd(-0.001), "$0.00");
+        assert_eq!(format_usd(-0.004), "$0.00");
+        assert_eq!(format_usd(-0.01), "-$0.01");
+        assert_eq!(format_usd(f64::NAN), "$0.00");
+        assert_eq!(parse_timestamp_f64_ms(0.0), None);
+        assert_eq!(parse_timestamp_f64_ms(-1000.0), None);
+        assert_eq!(parse_timestamp_f64_ms(1.0), None);
+        assert_eq!(parse_timestamp_f64_ms(1e30), None);
+        assert_eq!(parse_timestamp_str_ms("1970-01-01T00:00:00Z"), None);
+        assert_eq!(
+            parse_timestamp_f64_ms(1_795_000_000.0),
+            Some(1_795_000_000_000)
+        );
     }
 }

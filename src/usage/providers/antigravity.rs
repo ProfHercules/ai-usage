@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::usage::format::normalize_project_path;
+use crate::usage::format::{normalize_project_path, validate_timestamp_ms};
 use crate::usage::transcript::{expand_home_path, file_mtime_ms};
 use crate::usage::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
 
@@ -103,7 +103,11 @@ fn decode_timestamp_slice(bytes: &[u8]) -> Option<i64> {
         }
     }
     if seconds > 0 {
-        Some((seconds as i64) * 1000 + (nanos / 1_000_000) as i64)
+        let secs = i64::try_from(seconds).ok()?;
+        let ms = secs
+            .checked_mul(1000)?
+            .checked_add((nanos / 1_000_000) as i64)?;
+        validate_timestamp_ms(ms)
     } else {
         None
     }
@@ -539,6 +543,19 @@ pub fn read_antigravity_db_unit(path: &Path) -> Result<AntigravityDbCacheUnit, S
     read_database(path, &session_id, fallback_ts)
 }
 
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, String> {
+    let mut cols = HashSet::new();
+    let query = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        cols.insert(row.map_err(|e| e.to_string())?);
+    }
+    Ok(cols)
+}
+
 fn read_database(
     path: &Path,
     session_id: &str,
@@ -569,15 +586,22 @@ fn read_database(
     }
 
     let mut generations: Vec<(i64, MetadataEntry)> = Vec::new();
-    if tables.contains("gen_metadata")
-        && let Ok(mut stmt) = conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY rowid")
-        && let Ok(rows) = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-    {
-        for row in rows.flatten() {
-            if let Ok(entry) = decode_metadata_zero_copy(&row.1, false) {
-                generations.push((row.0, entry));
+    if tables.contains("gen_metadata") {
+        let cols = table_columns(&conn, "gen_metadata")?;
+        if cols.contains("idx") && cols.contains("data") {
+            let mut stmt = conn
+                .prepare("SELECT idx, data FROM gen_metadata ORDER BY rowid")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (idx, data) = row.map_err(|e| e.to_string())?;
+                if let Ok(entry) = decode_metadata_zero_copy(&data, false) {
+                    generations.push((idx, entry));
+                }
             }
         }
     }
@@ -585,32 +609,47 @@ fn read_database(
 
     let mut trajectory_ts: Option<i64> = None;
     let mut trajectory_project: Option<String> = None;
-    if tables.contains("trajectory_metadata_blob")
-        && let Ok(mut stmt) = conn.prepare("SELECT data FROM trajectory_metadata_blob LIMIT 4")
-        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))
-    {
-        for blob in rows.flatten() {
-            let (ts, proj) = decode_trajectory_metadata_zero_copy(&blob);
-            if trajectory_ts.is_none() {
-                trajectory_ts = ts;
-            }
-            if trajectory_project.is_none() {
-                trajectory_project = proj;
+    if tables.contains("trajectory_metadata_blob") {
+        let cols = table_columns(&conn, "trajectory_metadata_blob")?;
+        if cols.contains("data") {
+            let mut stmt = conn
+                .prepare("SELECT data FROM trajectory_metadata_blob LIMIT 4")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, Vec<u8>>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let blob = row.map_err(|e| e.to_string())?;
+                let (ts, proj) = decode_trajectory_metadata_zero_copy(&blob);
+                if trajectory_ts.is_none() {
+                    trajectory_ts = ts;
+                }
+                if trajectory_project.is_none() {
+                    trajectory_project = proj;
+                }
             }
         }
     }
 
     let mut steps: Vec<(i64, MetadataEntry)> = Vec::new();
-    if tables.contains("steps")
-        && let Ok(mut stmt) = conn
-            .prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY rowid")
-        && let Ok(rows) = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-    {
-        for row in rows.flatten() {
-            if let Ok(entry) = decode_metadata_zero_copy(&row.1, true) {
-                steps.push((row.0, entry));
+    if tables.contains("steps") {
+        let cols = table_columns(&conn, "steps")?;
+        if cols.contains("idx") && cols.contains("metadata") {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY rowid",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (idx, metadata) = row.map_err(|e| e.to_string())?;
+                if let Ok(entry) = decode_metadata_zero_copy(&metadata, true) {
+                    steps.push((idx, entry));
+                }
             }
         }
     }
@@ -1175,5 +1214,38 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn antigravity_handles_overflowing_timestamp_and_propagates_sqlite_errors() {
+        let mut huge_ts = Vec::new();
+        encode_field_varint(1, u64::MAX, &mut huge_ts);
+        assert_eq!(decode_timestamp_slice(&huge_ts), None);
+
+        let dir = std::env::temp_dir().join(format!("ai_usage_ag_err_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("locked.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)", [])
+                .unwrap();
+            conn.execute("INSERT INTO gen_metadata VALUES (0, X'00')", [])
+                .unwrap();
+        }
+        let locker = Connection::open(&db_path).unwrap();
+        locker
+            .execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE;
+                 BEGIN EXCLUSIVE;
+                 INSERT INTO gen_metadata VALUES (1, X'00');",
+            )
+            .unwrap();
+        assert!(read_antigravity_db_unit(&db_path).is_err());
+        locker
+            .execute_batch("ROLLBACK; PRAGMA locking_mode = NORMAL;")
+            .unwrap();
+        drop(locker);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

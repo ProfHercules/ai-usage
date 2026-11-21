@@ -132,12 +132,14 @@ pub fn parse_claude_line(line: &str, fallback_project: Option<&str>) -> Vec<Usag
         return Vec::new();
     }
 
-    let dedupe_key = match (message.id.as_deref(), record.request_id.as_deref()) {
+    let msg_id = message.id.as_deref().filter(|s| !s.is_empty());
+    let req_id = record.request_id.as_deref().filter(|s| !s.is_empty());
+    let dedupe_key = match (msg_id, req_id) {
         (None, None) => None,
         (m, r) => Some(format!("{}:{}", m.unwrap_or(""), r.unwrap_or(""))),
     };
 
-    let reported_cost_usd = record.cost_usd.filter(|v| v.is_finite());
+    let reported_cost_usd = record.cost_usd.filter(|v| v.is_finite() && *v >= 0.0);
     let session_id = record.session_id.as_deref().unwrap_or_default().to_string();
     let project = record
         .cwd
@@ -151,30 +153,33 @@ pub fn parse_claude_line(line: &str, fallback_project: Option<&str>) -> Vec<Usag
         UsageSpeed::Standard
     };
 
-    let executor = UsageRecord {
-        provider: UsageProviderKind::Claude,
-        timestamp_ms,
-        model: model.to_string(),
-        rate_model: None,
-        session_id: session_id.clone(),
-        project: project.clone(),
-        totals: UsageTokenTotals {
-            uncached_input_tokens: token_count_f64(usage.input_tokens),
-            cached_input_tokens: token_count_f64(usage.cache_read_input_tokens),
-            cache_creation_tokens: token_count_f64(usage.cache_creation_input_tokens),
-            output_tokens: token_count_f64(usage.output_tokens),
-            reasoning_tokens: 0,
-        },
-        cache_creation_1h_tokens: usage
-            .cache_creation
-            .as_ref()
-            .map_or(0, |c| token_count_f64(c.ephemeral_1h_input_tokens)),
-        reported_cost_usd,
-        speed,
-        dedupe_key: dedupe_key.clone(),
+    let executor_totals = UsageTokenTotals {
+        uncached_input_tokens: token_count_f64(usage.input_tokens),
+        cached_input_tokens: token_count_f64(usage.cache_read_input_tokens),
+        cache_creation_tokens: token_count_f64(usage.cache_creation_input_tokens),
+        output_tokens: token_count_f64(usage.output_tokens),
+        reasoning_tokens: 0,
     };
 
-    let mut records = vec![executor];
+    let mut records = Vec::new();
+    if executor_totals.total_tokens() > 0 || reported_cost_usd.is_some() {
+        records.push(UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms,
+            model: model.to_string(),
+            rate_model: None,
+            session_id: session_id.clone(),
+            project: project.clone(),
+            totals: executor_totals,
+            cache_creation_1h_tokens: usage
+                .cache_creation
+                .as_ref()
+                .map_or(0, |c| token_count_f64(c.ephemeral_1h_input_tokens)),
+            reported_cost_usd,
+            speed,
+            dedupe_key: dedupe_key.clone(),
+        });
+    }
 
     if let Some(iterations) = usage.iterations {
         for (index, advisor) in iterations.into_iter().enumerate() {
@@ -185,6 +190,16 @@ pub fn parse_claude_line(line: &str, fallback_project: Option<&str>) -> Vec<Usag
             if advisor_model.is_empty() || advisor_model == CLAUDE_SYNTHETIC_MODEL {
                 continue;
             }
+            let advisor_totals = UsageTokenTotals {
+                uncached_input_tokens: token_count_f64(advisor.input_tokens),
+                cached_input_tokens: token_count_f64(advisor.cache_read_input_tokens),
+                cache_creation_tokens: token_count_f64(advisor.cache_creation_input_tokens),
+                output_tokens: token_count_f64(advisor.output_tokens),
+                reasoning_tokens: 0,
+            };
+            if advisor_totals.total_tokens() == 0 {
+                continue;
+            }
             records.push(UsageRecord {
                 provider: UsageProviderKind::Claude,
                 timestamp_ms,
@@ -192,13 +207,7 @@ pub fn parse_claude_line(line: &str, fallback_project: Option<&str>) -> Vec<Usag
                 rate_model: None,
                 session_id: session_id.clone(),
                 project: project.clone(),
-                totals: UsageTokenTotals {
-                    uncached_input_tokens: token_count_f64(advisor.input_tokens),
-                    cached_input_tokens: token_count_f64(advisor.cache_read_input_tokens),
-                    cache_creation_tokens: token_count_f64(advisor.cache_creation_input_tokens),
-                    output_tokens: token_count_f64(advisor.output_tokens),
-                    reasoning_tokens: 0,
-                },
+                totals: advisor_totals,
                 cache_creation_1h_tokens: advisor
                     .cache_creation
                     .as_ref()
@@ -268,5 +277,17 @@ mod tests {
     fn skips_synthetic_claude_records() {
         let line = r#"{"type":"assistant","timestamp":"2026-11-18T12:00:00Z","message":{"model":"<synthetic>","usage":{"input_tokens":10,"output_tokens":10}}}"#;
         assert!(parse_claude_line(line, None).is_empty());
+    }
+
+    #[test]
+    fn ignores_negative_cost_empty_dedupe_ids_and_zero_token_frames() {
+        let neg_cost = r#"{"type":"assistant","timestamp":"2026-11-18T12:00:00Z","costUSD":-5.0,"requestId":"","message":{"id":"","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":20}}}"#;
+        let recs = parse_claude_line(neg_cost, None);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].reported_cost_usd, None);
+        assert_eq!(recs[0].dedupe_key, None);
+
+        let zero_frame = r#"{"type":"assistant","timestamp":"2026-11-18T12:00:00Z","sessionId":"s-empty","message":{"model":"claude-opus-5-5","usage":{"input_tokens":0,"output_tokens":0}}}"#;
+        assert!(parse_claude_line(zero_frame, None).is_empty());
     }
 }

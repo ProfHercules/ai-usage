@@ -158,6 +158,7 @@ pub fn parse_pi_line(line: &str, state: &mut PiScanState) -> Vec<UsageRecord> {
 
     let model = match (provider_opt.as_deref(), rate_model.as_deref()) {
         (Some(prov), Some(rm)) => format!("{prov}/{rm}"),
+        (None, Some(rm)) => rm.to_string(),
         _ => "Tools/summaries".to_string(),
     };
 
@@ -218,5 +219,12 @@ mod tests {
         assert_eq!(recs[0].model, "anthropic/claude-sonnet-4-6");
         assert_eq!(recs[0].rate_model.as_deref(), Some("claude-sonnet-4-6"));
         assert!((recs[0].reported_cost_usd.unwrap() - 0.012).abs() < 1e-9);
+
+        let no_prov = parse_pi_line(
+            r#"{"type":"usage","id":"e2","timestamp":"2026-11-18T12:01:00Z","model":"gpt-5.3-codex","usage":{"input":50,"output":25}}"#,
+            &mut st,
+        );
+        assert_eq!(no_prov.len(), 1);
+        assert_eq!(no_prov[0].model, "gpt-5.3-codex");
     }
 }

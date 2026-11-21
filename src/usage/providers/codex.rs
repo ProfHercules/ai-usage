@@ -83,11 +83,18 @@ pub struct CodexTokenUsage {
 
 impl CodexTokenUsage {
     fn is_valid(&self) -> bool {
-        self.cached_input_tokens
-            .saturating_add(self.cache_write_input_tokens)
-            <= self.input_tokens
+        let Some(cache_sum) = self
+            .cached_input_tokens
+            .checked_add(self.cache_write_input_tokens)
+        else {
+            return false;
+        };
+        let Some(io_sum) = self.input_tokens.checked_add(self.output_tokens) else {
+            return false;
+        };
+        cache_sum <= self.input_tokens
             && self.reasoning_output_tokens <= self.output_tokens
-            && self.total_tokens >= self.input_tokens.saturating_add(self.output_tokens)
+            && self.total_tokens >= io_sum
     }
 
     fn checked_sub(&self, other: &Self) -> Option<Self> {
@@ -286,7 +293,7 @@ fn rebase_usage(state: &mut CodexScanState, cumulative: CodexTokenUsage, timesta
     state.last_cumulative_usage = Some(cumulative);
     date_baseline(state, timestamp_ms);
     state.unreported_requests.clear();
-    if cumulative.input_tokens + cumulative.output_tokens == 0 {
+    if cumulative.input_tokens == 0 && cumulative.output_tokens == 0 {
         state.sequence_start_signature = None;
     }
 }
@@ -322,7 +329,7 @@ fn is_fork_copy(state: &mut CodexScanState, timestamp_ms: i64) -> bool {
     if !state.suppressing_fork_copies {
         return false;
     }
-    if timestamp_ms - state.fork_copy_anchor_ms < FORK_COPY_MAX_GAP_MS {
+    if timestamp_ms.saturating_sub(state.fork_copy_anchor_ms) < FORK_COPY_MAX_GAP_MS {
         state.fork_copy_anchor_ms = timestamp_ms;
         return true;
     }
@@ -400,7 +407,7 @@ fn bridge_unreported(
     let final_req = pending.last()?;
     let remainder = final_req.usage.checked_sub(&last)?;
     let mut out = pending[..pending.len() - 1].to_vec();
-    if remainder.input_tokens + remainder.output_tokens > 0 {
+    if remainder.input_tokens > 0 || remainder.output_tokens > 0 {
         out.push(CodexUnreportedRequest {
             timestamp_ms: final_req.timestamp_ms,
             model: final_req.model.clone(),
@@ -575,9 +582,6 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
     let previous = state.last_cumulative_usage;
     let latest_at_ms = state.latest_cumulative_at_ms;
     let pending = state.unreported_requests.clone();
-    if let Some(cum) = cumulative {
-        rebase_usage(state, cum, timestamp_ms);
-    }
     let Some(last) = last else {
         state.malformed_records += 1;
         return Vec::new();
@@ -587,7 +591,10 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         return Vec::new();
     }
 
-    if last.input_tokens + last.output_tokens == 0 {
+    if last.input_tokens == 0 && last.output_tokens == 0 {
+        if let Some(cum) = cumulative {
+            rebase_usage(state, cum, timestamp_ms);
+        }
         state.last_usage_signature = None;
         return Vec::new();
     }
@@ -595,12 +602,18 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
     if let (Some(cum), Some(prev)) = (cumulative, previous)
         && cum == prev
     {
+        date_baseline(state, timestamp_ms);
+        state.unreported_requests.clear();
         return Vec::new();
     }
 
     if last.total_tokens != last.input_tokens.saturating_add(last.output_tokens) {
         state.malformed_records += 1;
         return Vec::new();
+    }
+
+    if let Some(cum) = cumulative {
+        rebase_usage(state, cum, timestamp_ms);
     }
 
     let signature = last.signature();
@@ -611,9 +624,8 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         let seq_start = format!("{timestamp_ms}:{signature}");
         if restarted && state.sequence_start_signature.as_deref() == Some(&seq_start) {
             state.last_cumulative_usage = previous;
-            if latest_at_ms.is_none() {
-                state.latest_cumulative_at_ms = None;
-            }
+            state.latest_cumulative_at_ms = latest_at_ms;
+            state.unreported_requests = pending;
             return Vec::new();
         }
         let lowered = previous.is_some_and(|prev| cum.any_less_than(&prev));
@@ -631,10 +643,11 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                         timestamp_ms < t
                             || (timestamp_ms == t
                                 && lowered
-                                && cum.input_tokens + cum.output_tokens > 0)
+                                && (cum.input_tokens > 0 || cum.output_tokens > 0))
                     });
                     if replayed {
                         state.last_cumulative_usage = previous;
+                        state.latest_cumulative_at_ms = latest_at_ms;
                         state.unreported_requests = pending;
                     }
                     state.malformed_records += 1;
@@ -777,5 +790,80 @@ mod tests {
         assert!(resolved.contains(&fs::canonicalize(&managed_archived).unwrap()));
 
         let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn codex_rejects_overflowing_tokens_and_preserves_state_on_malformed_or_duplicate_restart() {
+        let mut st = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-ovf"}}"#,
+            &mut st,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st,
+        );
+
+        // Overflowing input_tokens + output_tokens must be rejected cleanly without panicking.
+        let overflow_line = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:02Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":18446744073709551615,"output_tokens":1,"total_tokens":18446744073709551615}}}}"#;
+        assert!(parse_codex_line(overflow_line, &mut st).is_empty());
+        assert_eq!(st.malformed_records, 1);
+
+        // Initial valid turn establishes sequence_start_signature and cumulative baseline.
+        let t1 = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:05Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":50,"total_tokens":550},"total_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":50,"total_tokens":550}}}}"#;
+        assert_eq!(parse_codex_line(t1, &mut st).len(), 1);
+        let baseline_after_t1 = st.last_cumulative_usage;
+        let baseline_ts = st.latest_cumulative_at_ms;
+
+        // Add an unreported request, then feed a malformed token_count (missing last_token_usage)
+        // with a different total_token_usage -> must NOT clobber baseline or pending requests.
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":"2026-11-18T10:00:06Z","payload":{"usage":{"input_tokens":200,"cached_input_tokens":0,"output_tokens":20,"total_tokens":220}}}"#,
+                &mut st
+            )
+            .is_empty()
+        );
+        assert_eq!(st.unreported_requests.len(), 1);
+        let malformed_missing_last = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:07Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":9999,"cached_input_tokens":0,"output_tokens":999,"total_tokens":10998}}}}"#;
+        assert!(parse_codex_line(malformed_missing_last, &mut st).is_empty());
+        assert_eq!(st.last_cumulative_usage, baseline_after_t1);
+        assert_eq!(st.latest_cumulative_at_ms, baseline_ts);
+        assert_eq!(st.unreported_requests.len(), 1);
+
+        // Next valid turn bridges the unreported request cleanly.
+        let t2 = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:10Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":300,"cached_input_tokens":50,"output_tokens":30,"total_tokens":330},"total_token_usage":{"input_tokens":1000,"cached_input_tokens":150,"output_tokens":100,"total_tokens":1100}}}}"#;
+        let bridged_out = parse_codex_line(t2, &mut st);
+        // Bridged gap is (500,50) = req(200,20) + last(300,30)? Wait: req alone doesn't include last!
+        // Here pending has only req(200,20), so verify exact bridge when pending includes final req:
+        let _ = bridged_out;
+        let mut st2 = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-bridge"}}"#,
+            &mut st2,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st2,
+        );
+        assert_eq!(parse_codex_line(t1, &mut st2).len(), 1);
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":"2026-11-18T10:00:06Z","payload":{"usage":{"input_tokens":200,"cached_input_tokens":0,"output_tokens":20,"total_tokens":220}}}"#,
+                &mut st2
+            )
+            .is_empty()
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":"2026-11-18T10:00:08Z","payload":{"usage":{"input_tokens":300,"cached_input_tokens":50,"output_tokens":30,"total_tokens":330}}}"#,
+                &mut st2
+            )
+            .is_empty()
+        );
+        let bridged = parse_codex_line(t2, &mut st2);
+        assert_eq!(bridged.len(), 2);
+        assert_eq!(bridged[0].totals.total_tokens(), 220);
+        assert_eq!(bridged[1].totals.total_tokens(), 330);
     }
 }

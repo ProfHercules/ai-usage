@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::usage::format::{normalize_project_path, token_count};
+use crate::usage::format::{normalize_project_path, token_count, validate_timestamp_ms};
 use crate::usage::transcript::{expand_home_path, file_mtime_ms};
 use crate::usage::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
 
@@ -76,9 +76,12 @@ pub fn parse_opencode_message(
         .and_then(Value::as_object)
         .and_then(|t| t.get("created"))
         .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())
-        .map(|v| v.trunc() as i64)
-        .or(fallback_timestamp_ms)?;
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .and_then(|v| {
+            let ms = if v > 1e12 { v } else { v * 1000.0 };
+            validate_timestamp_ms(ms.trunc() as i64)
+        })
+        .or_else(|| fallback_timestamp_ms.and_then(validate_timestamp_ms))?;
 
     let reasoning_tokens = token_count(usage.get("reasoning"));
     let totals = UsageTokenTotals {
@@ -174,6 +177,7 @@ pub fn discover_opencode_targets(dirs: &[PathBuf]) -> OpenCodeTargets {
     let mut dbs = Vec::new();
     let mut json_files = Vec::new();
     let mut any_dir_found = false;
+    let mut had_error = false;
 
     for root in dirs {
         if !root.exists() {
@@ -181,33 +185,49 @@ pub fn discover_opencode_targets(dirs: &[PathBuf]) -> OpenCodeTargets {
         }
         any_dir_found = true;
 
-        if let Ok(entries) = fs::read_dir(root) {
-            let mut db_names: Vec<PathBuf> = entries
-                .flatten()
-                .filter_map(|e| {
-                    let ft = e.file_type().ok()?;
+        match fs::read_dir(root) {
+            Ok(entries) => {
+                let mut db_names: Vec<PathBuf> = Vec::new();
+                for entry in entries {
+                    let Ok(e) = entry else {
+                        had_error = true;
+                        continue;
+                    };
+                    let Ok(ft) = e.file_type() else {
+                        had_error = true;
+                        continue;
+                    };
                     if !ft.is_file() {
-                        return None;
+                        continue;
                     }
-                    let name = e.file_name().to_str()?.to_string();
-                    is_opencode_db_name(&name).then(|| e.path())
-                })
-                .collect();
-            db_names.sort();
-            for db_path in db_names {
-                if let Ok(meta) = fs::metadata(&db_path) {
-                    dbs.push((db_path, meta.len(), file_mtime_ms(&meta)));
+                    let Some(name) = e.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    if is_opencode_db_name(&name) {
+                        db_names.push(e.path());
+                    }
+                }
+                db_names.sort();
+                for db_path in db_names {
+                    match fs::metadata(&db_path) {
+                        Ok(meta) => dbs.push((db_path, meta.len(), file_mtime_ms(&meta))),
+                        Err(_) => had_error = true,
+                    }
                 }
             }
+            Err(_) => had_error = true,
         }
 
         let legacy_dir = root.join("storage").join("message");
         if legacy_dir.exists() {
-            for entry in WalkDir::new(&legacy_dir)
-                .follow_links(false)
-                .into_iter()
-                .flatten()
-            {
+            for item in WalkDir::new(&legacy_dir).follow_links(false) {
+                let entry = match item {
+                    Ok(e) => e,
+                    Err(_) => {
+                        had_error = true;
+                        continue;
+                    }
+                };
                 if !entry.file_type().is_file() {
                     continue;
                 }
@@ -217,8 +237,11 @@ pub fn discover_opencode_targets(dirs: &[PathBuf]) -> OpenCodeTargets {
                 if !name.ends_with(".json") {
                     continue;
                 }
-                if let Ok(meta) = entry.metadata() {
-                    json_files.push((entry.into_path(), meta.len(), file_mtime_ms(&meta)));
+                match entry.metadata() {
+                    Ok(meta) => {
+                        json_files.push((entry.into_path(), meta.len(), file_mtime_ms(&meta)))
+                    }
+                    Err(_) => had_error = true,
                 }
             }
         }
@@ -228,7 +251,7 @@ pub fn discover_opencode_targets(dirs: &[PathBuf]) -> OpenCodeTargets {
         dbs,
         json_files,
         any_dir_found,
-        had_error: false,
+        had_error,
     }
 }
 
@@ -341,6 +364,15 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             continue;
         }
         let cols = table_columns(&conn, table);
+        if !cols.contains("data") {
+            continue;
+        }
+        let id_expr = if cols.contains("id") { "id" } else { "NULL" };
+        let sid_expr = if cols.contains("session_id") {
+            "session_id"
+        } else {
+            "NULL"
+        };
         let has_ts = cols.contains("time_created");
         let ts_expr = if has_ts { "time_created" } else { "NULL" };
         let seq_expr = if table == "session_message" && !forks.is_empty() && cols.contains("seq") {
@@ -350,15 +382,19 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
         };
 
         let mut preds = Vec::new();
-        if table == "session_message" {
+        if table == "session_message" && cols.contains("type") {
             preds.push("type IN ('assistant', 'compaction')");
         }
         if has_ts && since_ms > 0 {
             preds.push("time_created >= ?1");
         }
-        preds.push("typeof(data) = 'text' AND json_valid(data) AND (json_type(data, '$.role') IS NULL OR data ->> '$.role' = 'assistant')");
+        preds.push(
+            "typeof(data) = 'text' AND json_valid(data) \
+             AND json_type(data, '$.tokens') = 'object' \
+             AND (json_type(data, '$.role') IS NULL OR data ->> '$.role' = 'assistant')",
+        );
         let query = format!(
-            "SELECT id, session_id, {ts_expr}, {seq_expr}, json_object(
+            "SELECT {id_expr}, {sid_expr}, {ts_expr}, {seq_expr}, json_object(
                 'tokens', data -> '$.tokens', 'cost', data -> '$.cost',
                 'model', data -> '$.model', 'modelID', data -> '$.modelID',
                 'providerID', data -> '$.providerID',
@@ -371,38 +407,63 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             preds.join(" AND ")
         );
 
+        struct OpenCodeDbRow {
+            id: Option<String>,
+            session_id: Option<String>,
+            created: Option<i64>,
+            seq: Option<i64>,
+            data: Option<String>,
+        }
+
         let mut stmt = conn.prepare(&query)?;
         let map_row = |row: &rusqlite::Row<'_>| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
-        };
-        let rows: Vec<_> = if has_ts && since_ms > 0 {
-            stmt.query_map([since_ms], map_row)?.flatten().collect()
-        } else {
-            stmt.query_map([], map_row)?.flatten().collect()
+            Ok(OpenCodeDbRow {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                created: row.get(2)?,
+                seq: row.get(3)?,
+                data: row.get(4)?,
+            })
         };
 
-        for (id, session_id, created, seq, data) in rows {
-            let Some(data) = data else { continue };
-            let sid_str = session_id.as_deref().unwrap_or("");
+        let mut handle_row = |row: OpenCodeDbRow| {
+            let Some(data) = row.data else { return };
+            let sid_str = row.session_id.as_deref().unwrap_or("");
             let proj = session_dirs.get(sid_str).map(String::as_str);
-            let Some(rec) =
-                parse_opencode_message(&data, id.as_deref(), session_id.as_deref(), created, proj)
-            else {
-                continue;
+            let Some(mut rec) = parse_opencode_message(
+                &data,
+                row.id.as_deref(),
+                row.session_id.as_deref(),
+                row.created,
+                proj,
+            ) else {
+                return;
             };
-            if let Some(seq_num) = seq {
+            if rec.project.is_none()
+                && !rec.session_id.is_empty()
+                && let Some(dir) = session_dirs.get(&rec.session_id)
+            {
+                rec.project = Some(dir.clone());
+            }
+            if let Some(seq_num) = row.seq {
                 let copy_of = resolve_original(&rec.session_id, seq_num, rec.timestamp_ms);
                 if !originals.insert(copy_of) {
-                    continue;
+                    return;
                 }
             }
             out.push(rec);
+        };
+
+        if has_ts && since_ms > 0 {
+            let mut rows = stmt.query_map([since_ms], map_row)?;
+            for row in rows.by_ref() {
+                handle_row(row?);
+            }
+        } else {
+            let mut rows = stmt.query_map([], map_row)?;
+            for row in rows.by_ref() {
+                handle_row(row?);
+            }
         }
     }
 
@@ -439,5 +500,89 @@ mod tests {
         assert_eq!(rec.totals.output_tokens, 350);
         assert_eq!(rec.totals.reasoning_tokens, 150);
         assert!(rec.reported_cost_usd.is_none());
+    }
+
+    #[test]
+    fn reads_opencode_db_dedupes_forks_and_resolves_null_sql_session_id_project() {
+        let dir = std::env::temp_dir().join(format!("ai_usage_oc_db_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("storage").join("message")).unwrap();
+
+        let db_path = dir.join("opencode.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, fork_session_id TEXT, time_created INTEGER, fork_boundary TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE session_message (id TEXT, session_id TEXT, seq INTEGER, time_created INTEGER, type TEXT, data TEXT)",
+            [],
+        )
+        .unwrap();
+
+        let t0 = 1_795_000_000_000i64;
+        conn.execute(
+            "INSERT INTO session_v2 VALUES ('s1', '/Users/alice/dev/oc-repo/', NULL, ?1, NULL)",
+            [t0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 VALUES ('s2', '/Users/alice/dev/oc-repo/', 's1', ?1, '{\"type\":\"through\",\"messageID\":\"m1\"}')",
+            [t0 + 10_000],
+        )
+        .unwrap();
+
+        let m1 = format!(
+            "{{\"id\":\"m1\",\"sessionID\":\"s1\",\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{}}},\"tokens\":{{\"input\":100,\"output\":50}}}}",
+            t0 + 1_000
+        );
+        let m1_copy = format!(
+            "{{\"id\":\"m1-fork\",\"sessionID\":\"s2\",\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{}}},\"tokens\":{{\"input\":100,\"output\":50}}}}",
+            t0 + 1_000
+        );
+        let m2_new = format!(
+            "{{\"id\":\"m2\",\"sessionID\":\"s2\",\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{}}},\"tokens\":{{\"input\":300,\"output\":80}}}}",
+            t0 + 15_000
+        );
+
+        // Boundary row in parent session
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1', 's1', 1, ?1, 'assistant', ?2)",
+            rusqlite::params![t0 + 1_000, m1],
+        )
+        .unwrap();
+        // Fork copied row -> must be deduplicated!
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1-fork', 's2', 1, ?1, 'assistant', ?2)",
+            rusqlite::params![t0 + 1_000, m1_copy],
+        )
+        .unwrap();
+        // Post-fork new message with NULL SQL session_id so JSON sessionID resolves session_dirs -> kept!
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m2', NULL, 2, ?1, 'assistant', ?2)",
+            rusqlite::params![t0 + 15_000, m2_new],
+        )
+        .unwrap();
+        // Non-token assistant row -> filtered out in SQL.
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m3', 's2', 3, ?1, 'assistant', '{\"role\":\"assistant\"}')",
+            [t0 + 20_000],
+        )
+        .unwrap();
+        drop(conn);
+
+        let targets = discover_opencode_targets(std::slice::from_ref(&dir));
+        assert!(targets.any_dir_found);
+        assert!(!targets.had_error);
+        assert_eq!(targets.dbs.len(), 1);
+
+        let recs = read_opencode_db_records(&db_path, 0).expect("read db");
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].totals.total_tokens(), 150);
+        assert_eq!(recs[1].project.as_deref(), Some("/Users/alice/dev/oc-repo"));
+        assert_eq!(recs[1].totals.total_tokens(), 380);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

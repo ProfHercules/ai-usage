@@ -3,7 +3,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::usage::format::{normalize_project_path, parse_timestamp_f64_ms, token_count_f64};
+use crate::usage::format::{
+    normalize_project_path, parse_timestamp_str_or_num_ms, token_count_f64, validate_timestamp_ms,
+};
 use crate::usage::transcript::expand_home_path;
 use crate::usage::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
 
@@ -23,7 +25,7 @@ pub fn resolve_grok_dirs(home: &Path) -> Vec<PathBuf> {
 #[derive(Deserialize)]
 struct GrokRawLine<'a> {
     #[serde(default)]
-    timestamp: Option<f64>,
+    timestamp: Option<serde_json::Value>,
     #[serde(default, borrow)]
     params: Option<GrokRawParams<'a>>,
 }
@@ -142,9 +144,14 @@ pub fn parse_grok_line(line: &str) -> Vec<UsageRecord> {
     let timestamp_ms = params
         ._meta
         .and_then(|m| m.agent_timestamp_ms)
-        .filter(|v| v.is_finite())
-        .map(|v| v.trunc() as i64)
-        .or_else(|| parsed.timestamp.and_then(parse_timestamp_f64_ms));
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .and_then(|v| validate_timestamp_ms(v.trunc() as i64))
+        .or_else(|| {
+            parsed
+                .timestamp
+                .as_ref()
+                .and_then(parse_timestamp_str_or_num_ms)
+        });
     let Some(timestamp_ms) = timestamp_ms else {
         return Vec::new();
     };
