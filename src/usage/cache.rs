@@ -9,9 +9,300 @@ use super::providers::antigravity::AntigravityDbCacheUnit;
 use super::providers::codex::CodexScanState;
 use super::providers::pi::PiScanState;
 use super::settings::app_data_dir;
-use super::types::{UsageProviderKind, UsageRecord};
+use super::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 4;
+pub const CACHE_SCHEMA_VERSION: u32 = 5;
+const RECORDS_BIN_VERSION: u8 = 1;
+const MAX_DECODE_ITEMS: usize = 5_000_000;
+
+fn write_uvarint(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn read_uvarint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let &b = buf.get(*pos)?;
+        *pos += 1;
+        if shift == 63 && b > 1 {
+            return None;
+        }
+        val |= u64::from(b & 0x7f) << shift;
+        if b < 0x80 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift >= 70 {
+            return None;
+        }
+    }
+}
+
+#[inline]
+fn zigzag_encode(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+#[inline]
+fn zigzag_decode(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+fn encode_records_bin<'a>(records: &'a [UsageRecord]) -> Vec<u8> {
+    if records.is_empty() {
+        return vec![RECORDS_BIN_VERSION, 0, 0];
+    }
+
+    let mut strs: Vec<&'a str> = Vec::new();
+    let mut str_idx: HashMap<&'a str, u32> = HashMap::new();
+    let mut intern = |s: &'a str| -> u32 {
+        if let Some(&idx) = str_idx.get(s) {
+            idx
+        } else {
+            let idx = strs.len() as u32;
+            strs.push(s);
+            str_idx.insert(s, idx);
+            idx
+        }
+    };
+
+    struct PackedIdx {
+        model: u32,
+        rate_model: u32,
+        session: u32,
+        project: u32,
+    }
+    let mut idxs = Vec::with_capacity(records.len());
+    for r in records {
+        let model = intern(&r.model);
+        let rate_model = r.rate_model.as_deref().map(&mut intern).unwrap_or(u32::MAX);
+        let session = intern(&r.session_id);
+        let project = r.project.as_deref().map(&mut intern).unwrap_or(u32::MAX);
+        idxs.push(PackedIdx {
+            model,
+            rate_model,
+            session,
+            project,
+        });
+    }
+
+    let mut out = Vec::with_capacity(records.len() * 36 + strs.len() * 24 + 16);
+    out.push(RECORDS_BIN_VERSION);
+    write_uvarint(strs.len() as u64, &mut out);
+    for s in &strs {
+        write_uvarint(s.len() as u64, &mut out);
+        out.extend_from_slice(s.as_bytes());
+    }
+    write_uvarint(records.len() as u64, &mut out);
+
+    let mut prev_ts = 0i64;
+    for (r, ix) in records.iter().zip(&idxs) {
+        let prov = match r.provider {
+            UsageProviderKind::Claude => 0u8,
+            UsageProviderKind::Codex => 1,
+            UsageProviderKind::Antigravity => 2,
+            UsageProviderKind::OpenCode => 3,
+            UsageProviderKind::Grok => 4,
+            UsageProviderKind::Pi => 5,
+            UsageProviderKind::Muse => 6,
+        };
+        let speed = match r.speed {
+            UsageSpeed::Standard => 0u8,
+            UsageSpeed::Fast => 1,
+            UsageSpeed::Ultrafast => 2,
+        };
+        let mut flags = (prov & 0x07) | ((speed & 0x03) << 3);
+        if ix.rate_model != u32::MAX {
+            flags |= 1 << 5;
+        }
+        if ix.project != u32::MAX {
+            flags |= 1 << 6;
+        }
+        if r.reported_cost_usd.is_some() {
+            flags |= 1 << 7;
+        }
+        out.push(flags);
+
+        let mut flags2 = 0u8;
+        if r.dedupe_key.is_some() {
+            flags2 |= 1;
+        }
+        if r.cache_creation_1h_tokens > 0 {
+            flags2 |= 2;
+        }
+        if r.totals.reasoning_tokens > 0 {
+            flags2 |= 4;
+        }
+        if r.totals.cache_creation_tokens > 0 {
+            flags2 |= 8;
+        }
+        out.push(flags2);
+
+        write_uvarint(
+            zigzag_encode(r.timestamp_ms.wrapping_sub(prev_ts)),
+            &mut out,
+        );
+        prev_ts = r.timestamp_ms;
+
+        write_uvarint(u64::from(ix.model), &mut out);
+        if ix.rate_model != u32::MAX {
+            write_uvarint(u64::from(ix.rate_model), &mut out);
+        }
+        write_uvarint(u64::from(ix.session), &mut out);
+        if ix.project != u32::MAX {
+            write_uvarint(u64::from(ix.project), &mut out);
+        }
+        write_uvarint(r.totals.uncached_input_tokens, &mut out);
+        write_uvarint(r.totals.cached_input_tokens, &mut out);
+        if r.totals.cache_creation_tokens > 0 {
+            write_uvarint(r.totals.cache_creation_tokens, &mut out);
+        }
+        write_uvarint(r.totals.output_tokens, &mut out);
+        if r.totals.reasoning_tokens > 0 {
+            write_uvarint(r.totals.reasoning_tokens, &mut out);
+        }
+        if r.cache_creation_1h_tokens > 0 {
+            write_uvarint(r.cache_creation_1h_tokens, &mut out);
+        }
+        if let Some(c) = r.reported_cost_usd {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        if let Some(ref dk) = r.dedupe_key {
+            write_uvarint(dk.len() as u64, &mut out);
+            out.extend_from_slice(dk.as_bytes());
+        }
+    }
+    out
+}
+
+fn decode_records_bin(buf: &[u8]) -> Option<Vec<UsageRecord>> {
+    if buf.first() != Some(&RECORDS_BIN_VERSION) {
+        return None;
+    }
+    let mut pos = 1usize;
+    let str_count = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
+    if str_count > MAX_DECODE_ITEMS || str_count > buf.len().saturating_sub(pos) {
+        return None;
+    }
+    let mut strs: Vec<&str> = Vec::with_capacity(str_count);
+    for _ in 0..str_count {
+        let len = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
+        let end = pos.checked_add(len)?;
+        let s = std::str::from_utf8(buf.get(pos..end)?).ok()?;
+        pos = end;
+        strs.push(s);
+    }
+    let rec_count = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
+    if rec_count > MAX_DECODE_ITEMS || rec_count > buf.len().saturating_sub(pos) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rec_count);
+    let mut prev_ts = 0i64;
+    for _ in 0..rec_count {
+        let flags = *buf.get(pos)?;
+        let flags2 = *buf.get(pos + 1)?;
+        pos += 2;
+        let provider = match flags & 0x07 {
+            0 => UsageProviderKind::Claude,
+            1 => UsageProviderKind::Codex,
+            2 => UsageProviderKind::Antigravity,
+            3 => UsageProviderKind::OpenCode,
+            4 => UsageProviderKind::Grok,
+            5 => UsageProviderKind::Pi,
+            6 => UsageProviderKind::Muse,
+            _ => return None,
+        };
+        let speed = match (flags >> 3) & 0x03 {
+            0 => UsageSpeed::Standard,
+            1 => UsageSpeed::Fast,
+            2 => UsageSpeed::Ultrafast,
+            _ => return None,
+        };
+        let dt = zigzag_decode(read_uvarint(buf, &mut pos)?);
+        let timestamp_ms = prev_ts.wrapping_add(dt);
+        prev_ts = timestamp_ms;
+
+        let model = (*strs.get(usize::try_from(read_uvarint(buf, &mut pos)?).ok()?)?).to_string();
+        let rate_model = if (flags & (1 << 5)) != 0 {
+            Some((*strs.get(usize::try_from(read_uvarint(buf, &mut pos)?).ok()?)?).to_string())
+        } else {
+            None
+        };
+        let session_id =
+            (*strs.get(usize::try_from(read_uvarint(buf, &mut pos)?).ok()?)?).to_string();
+        let project = if (flags & (1 << 6)) != 0 {
+            Some((*strs.get(usize::try_from(read_uvarint(buf, &mut pos)?).ok()?)?).to_string())
+        } else {
+            None
+        };
+        let uncached_input_tokens = read_uvarint(buf, &mut pos)?;
+        let cached_input_tokens = read_uvarint(buf, &mut pos)?;
+        let cache_creation_tokens = if (flags2 & 8) != 0 {
+            read_uvarint(buf, &mut pos)?
+        } else {
+            0
+        };
+        let output_tokens = read_uvarint(buf, &mut pos)?;
+        let reasoning_tokens = if (flags2 & 4) != 0 {
+            read_uvarint(buf, &mut pos)?
+        } else {
+            0
+        };
+        let cache_creation_1h_tokens = if (flags2 & 2) != 0 {
+            read_uvarint(buf, &mut pos)?
+        } else {
+            0
+        };
+        let reported_cost_usd = if (flags & (1 << 7)) != 0 {
+            let slice = buf.get(pos..pos + 8)?;
+            pos += 8;
+            Some(f64::from_le_bytes(slice.try_into().ok()?))
+        } else {
+            None
+        };
+        let dedupe_key = if (flags2 & 1) != 0 {
+            let len = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
+            let end = pos.checked_add(len)?;
+            let s = std::str::from_utf8(buf.get(pos..end)?).ok()?;
+            pos = end;
+            Some(s.to_string())
+        } else {
+            None
+        };
+
+        out.push(UsageRecord {
+            provider,
+            timestamp_ms,
+            model,
+            rate_model,
+            session_id,
+            project,
+            totals: UsageTokenTotals {
+                uncached_input_tokens,
+                cached_input_tokens,
+                cache_creation_tokens,
+                output_tokens,
+                reasoning_tokens,
+            },
+            cache_creation_1h_tokens,
+            reported_cost_usd,
+            speed,
+            dedupe_key,
+        });
+    }
+    (pos == buf.len()).then_some(out)
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedFileEntry {
@@ -112,7 +403,7 @@ impl UsageSqlCache {
                 codex_state_json TEXT,
                 pi_state_json TEXT,
                 ag_unit_json TEXT,
-                records_json TEXT NOT NULL,
+                records_blob BLOB NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );",
         )?;
@@ -124,12 +415,17 @@ impl UsageSqlCache {
         let mut stmt = self.conn.prepare(
             "SELECT key, provider, file_size, mtime_ms, next_offset, scanned_since_ms, guard_hash,
                     fingerprint, codex_state_json, pi_state_json, ag_unit_json,
-                    records_json, updated_at_ms
+                    records_blob, updated_at_ms
              FROM cached_files",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let mut map = HashMap::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
             let provider_raw: String = row.get(1)?;
+            let Some(provider) = UsageProviderKind::from_id(&provider_raw) else {
+                continue;
+            };
             let file_size_raw: i64 = row.get(2)?;
             let mtime_ms: i64 = row.get(3)?;
             let next_offset_raw: i64 = row.get(4)?;
@@ -139,51 +435,13 @@ impl UsageSqlCache {
             let codex_state_json: Option<String> = row.get(8)?;
             let pi_state_json: Option<String> = row.get(9)?;
             let ag_unit_json: Option<String> = row.get(10)?;
-            let records_json: String = row.get(11)?;
+            let Ok(records_blob) = row.get_ref(11)?.as_bytes() else {
+                continue;
+            };
+            let Some(records) = decode_records_bin(records_blob) else {
+                continue;
+            };
             let updated_at_ms: i64 = row.get(12)?;
-            Ok((
-                key,
-                provider_raw,
-                file_size_raw,
-                mtime_ms,
-                next_offset_raw,
-                scanned_since_ms,
-                guard_hash_raw,
-                fingerprint,
-                codex_state_json,
-                pi_state_json,
-                ag_unit_json,
-                records_json,
-                updated_at_ms,
-            ))
-        })?;
-
-        let mut map = HashMap::new();
-        for row in rows {
-            let Ok((
-                key,
-                provider_raw,
-                file_size_raw,
-                mtime_ms,
-                next_offset_raw,
-                scanned_since_ms,
-                guard_hash_raw,
-                fingerprint,
-                codex_state_json,
-                pi_state_json,
-                ag_unit_json,
-                records_json,
-                updated_at_ms,
-            )) = row
-            else {
-                continue;
-            };
-            let Some(provider) = UsageProviderKind::from_id(&provider_raw) else {
-                continue;
-            };
-            let Ok(records) = serde_json::from_str::<Vec<UsageRecord>>(&records_json) else {
-                continue;
-            };
             let codex_state = codex_state_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<CodexScanState>(s).ok());
@@ -226,7 +484,7 @@ impl UsageSqlCache {
                 "INSERT INTO cached_files (
                     key, provider, file_size, mtime_ms, next_offset, scanned_since_ms, guard_hash,
                     fingerprint, codex_state_json, pi_state_json, ag_unit_json,
-                    records_json, updated_at_ms
+                    records_blob, updated_at_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(key) DO UPDATE SET
                     provider = excluded.provider,
@@ -239,12 +497,11 @@ impl UsageSqlCache {
                     codex_state_json = excluded.codex_state_json,
                     pi_state_json = excluded.pi_state_json,
                     ag_unit_json = excluded.ag_unit_json,
-                    records_json = excluded.records_json,
+                    records_blob = excluded.records_blob,
                     updated_at_ms = excluded.updated_at_ms",
             )?;
             for entry in entries {
-                let records_json =
-                    serde_json::to_string(&entry.records).unwrap_or_else(|_| "[]".into());
+                let records_blob = encode_records_bin(&entry.records);
                 let codex_state_json = entry
                     .codex_state
                     .as_ref()
@@ -269,7 +526,7 @@ impl UsageSqlCache {
                     codex_state_json,
                     pi_state_json,
                     ag_unit_json,
-                    records_json,
+                    records_blob,
                     entry.updated_at_ms,
                 ])?;
             }
@@ -605,5 +862,72 @@ mod tests {
 
         let after = UsageSqlCache::open_at(&live_path).expect("reopen after lock");
         assert_eq!(after.load_all_entries().expect("reload").len(), 1);
+    }
+
+    #[test]
+    fn compact_binary_codec_roundtrips_all_variants_and_rejects_corrupt_blobs() {
+        let records = vec![
+            UsageRecord {
+                provider: UsageProviderKind::Claude,
+                timestamp_ms: 1_795_000_000_000,
+                model: "claude-opus-4-6".into(),
+                rate_model: None,
+                session_id: "s1".into(),
+                project: Some("/Users/dev/app".into()),
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 100,
+                    cached_input_tokens: 5_000,
+                    cache_creation_tokens: 400,
+                    output_tokens: 250,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 150,
+                reported_cost_usd: Some(0.123456),
+                speed: UsageSpeed::Fast,
+                dedupe_key: Some("m1:r1".into()),
+            },
+            UsageRecord {
+                provider: UsageProviderKind::Muse,
+                timestamp_ms: 1_794_999_000_000, // negative delta from previous
+                model: "gemini-3.5-flash".into(),
+                rate_model: Some("gemini-3.5-flash-base".into()),
+                session_id: String::new(),
+                project: None,
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 0,
+                    cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    output_tokens: 90,
+                    reasoning_tokens: 45,
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: None,
+                speed: UsageSpeed::Ultrafast,
+                dedupe_key: None,
+            },
+        ];
+        let encoded = encode_records_bin(&records);
+        let decoded = decode_records_bin(&encoded).expect("decode valid");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].provider, UsageProviderKind::Claude);
+        assert_eq!(decoded[0].speed, UsageSpeed::Fast);
+        assert_eq!(decoded[0].cache_creation_1h_tokens, 150);
+        assert_eq!(decoded[0].reported_cost_usd, Some(0.123456));
+        assert_eq!(decoded[0].dedupe_key.as_deref(), Some("m1:r1"));
+        assert_eq!(decoded[1].provider, UsageProviderKind::Muse);
+        assert_eq!(decoded[1].timestamp_ms, 1_794_999_000_000);
+        assert_eq!(
+            decoded[1].rate_model.as_deref(),
+            Some("gemini-3.5-flash-base")
+        );
+        assert_eq!(decoded[1].totals.reasoning_tokens, 45);
+        assert_eq!(decoded[1].speed, UsageSpeed::Ultrafast);
+
+        // Corrupt / truncated blobs safely return None
+        assert!(decode_records_bin(&[]).is_none());
+        assert!(decode_records_bin(&[99, 0, 0]).is_none());
+        assert!(decode_records_bin(&encoded[..encoded.len() - 3]).is_none());
+        // Huge claimed string count rejected without huge allocation
+        assert!(decode_records_bin(&[1, 0xff, 0xff, 0xff, 0xff, 0x0f]).is_none());
     }
 }
