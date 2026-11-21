@@ -1,13 +1,163 @@
 use rusqlite::{Connection, OpenFlags};
-use serde_json::Value;
+use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::usage::format::{normalize_project_path, token_count, validate_timestamp_ms};
+use crate::usage::format::{
+    normalize_project_path, parse_timestamp_f64_ms, token_count_f64, validate_timestamp_ms,
+};
 use crate::usage::transcript::{expand_home_path, file_mtime_ms};
 use crate::usage::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaybeToken {
+    Uint(u64),
+    Float(f64),
+    Other(serde::de::IgnoredAny),
+}
+
+impl MaybeToken {
+    #[inline]
+    fn as_u64(&self) -> u64 {
+        match *self {
+            Self::Uint(u) => u,
+            Self::Float(f) => token_count_f64(Some(f)),
+            Self::Other(_) => 0,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaybeF64 {
+    Num(f64),
+    Other(serde::de::IgnoredAny),
+}
+
+impl MaybeF64 {
+    #[inline]
+    fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Self::Num(f) => Some(f),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaybeStr<'a> {
+    #[serde(borrow)]
+    Str(Cow<'a, str>),
+    Other(serde::de::IgnoredAny),
+}
+
+impl<'a> MaybeStr<'a> {
+    #[inline]
+    fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_ref()),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaybeObj<T> {
+    Obj(T),
+    Other(serde::de::IgnoredAny),
+}
+
+impl<T> MaybeObj<T> {
+    #[inline]
+    fn as_ref(&self) -> Option<&T> {
+        match self {
+            Self::Obj(v) => Some(v),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenCodeRawCache {
+    #[serde(default)]
+    read: Option<MaybeToken>,
+    #[serde(default)]
+    write: Option<MaybeToken>,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeRawTokens {
+    #[serde(default)]
+    input: Option<MaybeToken>,
+    #[serde(default)]
+    output: Option<MaybeToken>,
+    #[serde(default)]
+    reasoning: Option<MaybeToken>,
+    #[serde(default)]
+    cache: Option<MaybeObj<OpenCodeRawCache>>,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeRawModel<'a> {
+    #[serde(default, borrow)]
+    id: Option<MaybeStr<'a>>,
+    #[serde(rename = "modelID", default, borrow)]
+    model_id: Option<MaybeStr<'a>>,
+    #[serde(rename = "providerID", default, borrow)]
+    provider_id: Option<MaybeStr<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeRawPath<'a> {
+    #[serde(default, borrow)]
+    cwd: Option<MaybeStr<'a>>,
+    #[serde(default, borrow)]
+    root: Option<MaybeStr<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeRawLocation<'a> {
+    #[serde(default, borrow)]
+    directory: Option<MaybeStr<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeRawTime {
+    #[serde(default)]
+    created: Option<MaybeF64>,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeRawMsg<'a> {
+    #[serde(default, borrow)]
+    id: Option<MaybeStr<'a>>,
+    #[serde(rename = "sessionID", default, borrow)]
+    session_id: Option<MaybeStr<'a>>,
+    #[serde(default, borrow)]
+    role: Option<MaybeStr<'a>>,
+    #[serde(default)]
+    tokens: Option<MaybeObj<OpenCodeRawTokens>>,
+    #[serde(default, borrow)]
+    model: Option<MaybeObj<OpenCodeRawModel<'a>>>,
+    #[serde(rename = "modelID", default, borrow)]
+    model_id: Option<MaybeStr<'a>>,
+    #[serde(rename = "providerID", default, borrow)]
+    provider_id: Option<MaybeStr<'a>>,
+    #[serde(default)]
+    time: Option<MaybeObj<OpenCodeRawTime>>,
+    #[serde(default, borrow)]
+    path: Option<MaybeObj<OpenCodeRawPath<'a>>>,
+    #[serde(default, borrow)]
+    location: Option<MaybeObj<OpenCodeRawLocation<'a>>>,
+    #[serde(default)]
+    cost: Option<MaybeF64>,
+}
 
 pub fn resolve_opencode_dirs(home: &Path) -> Vec<PathBuf> {
     let raw_roots: Vec<PathBuf> = match std::env::var("OPENCODE_DATA_DIR") {
@@ -45,50 +195,53 @@ pub fn parse_opencode_message(
     fallback_timestamp_ms: Option<i64>,
     fallback_project: Option<&str>,
 ) -> Option<UsageRecord> {
-    let parsed: Value = serde_json::from_str(source).ok()?;
-    let msg = parsed.as_object()?;
-    if let Some(role) = msg.get("role").and_then(Value::as_str)
+    let msg: OpenCodeRawMsg<'_> = serde_json::from_str(source).ok()?;
+    if let Some(role) = msg.role.as_ref().and_then(MaybeStr::as_deref)
         && role != "assistant"
     {
         return None;
     }
-    let usage = msg.get("tokens").and_then(Value::as_object)?;
-    let cache = usage.get("cache").and_then(Value::as_object);
-    let model_ref = msg.get("model").and_then(Value::as_object);
+    let usage = msg.tokens.as_ref().and_then(MaybeObj::as_ref)?;
+    let cache = usage.cache.as_ref().and_then(MaybeObj::as_ref);
+    let model_ref = msg.model.as_ref().and_then(MaybeObj::as_ref);
     let model = model_ref
         .and_then(|m| {
-            m.get("id")
-                .or_else(|| m.get("modelID"))
-                .and_then(Value::as_str)
+            m.id.as_ref()
+                .and_then(MaybeStr::as_deref)
+                .or_else(|| m.model_id.as_ref().and_then(MaybeStr::as_deref))
         })
-        .or_else(|| msg.get("modelID").and_then(Value::as_str))
+        .or_else(|| msg.model_id.as_ref().and_then(MaybeStr::as_deref))
         .unwrap_or("")
         .to_string();
     if model.is_empty() {
         return None;
     }
     let provider_id = model_ref
-        .and_then(|m| m.get("providerID").and_then(Value::as_str))
-        .or_else(|| msg.get("providerID").and_then(Value::as_str))
+        .and_then(|m| m.provider_id.as_ref().and_then(MaybeStr::as_deref))
+        .or_else(|| msg.provider_id.as_ref().and_then(MaybeStr::as_deref))
         .unwrap_or("");
     let timestamp_ms = msg
-        .get("time")
-        .and_then(Value::as_object)
-        .and_then(|t| t.get("created"))
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .and_then(|v| {
-            let ms = if v > 1e12 { v } else { v * 1000.0 };
-            validate_timestamp_ms(ms.trunc() as i64)
-        })
+        .time
+        .as_ref()
+        .and_then(MaybeObj::as_ref)
+        .and_then(|t| t.created.as_ref().and_then(MaybeF64::as_f64))
+        .and_then(parse_timestamp_f64_ms)
         .or_else(|| fallback_timestamp_ms.and_then(validate_timestamp_ms))?;
 
-    let reasoning_tokens = token_count(usage.get("reasoning"));
+    let reasoning_tokens = usage.reasoning.as_ref().map_or(0, MaybeToken::as_u64);
     let totals = UsageTokenTotals {
-        uncached_input_tokens: token_count(usage.get("input")),
-        cached_input_tokens: token_count(cache.and_then(|c| c.get("read"))),
-        cache_creation_tokens: token_count(cache.and_then(|c| c.get("write"))),
-        output_tokens: token_count(usage.get("output")).saturating_add(reasoning_tokens),
+        uncached_input_tokens: usage.input.as_ref().map_or(0, MaybeToken::as_u64),
+        cached_input_tokens: cache
+            .and_then(|c| c.read.as_ref())
+            .map_or(0, MaybeToken::as_u64),
+        cache_creation_tokens: cache
+            .and_then(|c| c.write.as_ref())
+            .map_or(0, MaybeToken::as_u64),
+        output_tokens: usage
+            .output
+            .as_ref()
+            .map_or(0, MaybeToken::as_u64)
+            .saturating_add(reasoning_tokens),
         reasoning_tokens,
     };
     if totals.total_tokens() == 0 {
@@ -96,37 +249,44 @@ pub fn parse_opencode_message(
     }
 
     let id = fallback_id.filter(|s| !s.is_empty()).or_else(|| {
-        msg.get("id")
-            .and_then(Value::as_str)
+        msg.id
+            .as_ref()
+            .and_then(MaybeStr::as_deref)
             .filter(|s| !s.is_empty())
     });
     let session_id = fallback_session_id
         .filter(|s| !s.is_empty())
-        .or_else(|| msg.get("sessionID").and_then(Value::as_str))
+        .or_else(|| msg.session_id.as_ref().and_then(MaybeStr::as_deref))
         .unwrap_or("")
         .to_string();
 
     let project = fallback_project
         .and_then(normalize_project_path)
         .or_else(|| {
-            msg.get("path")
-                .and_then(Value::as_object)
-                .and_then(|p| p.get("cwd").or_else(|| p.get("root")))
-                .and_then(Value::as_str)
+            msg.path
+                .as_ref()
+                .and_then(MaybeObj::as_ref)
+                .and_then(|p| {
+                    p.cwd
+                        .as_ref()
+                        .and_then(MaybeStr::as_deref)
+                        .or_else(|| p.root.as_ref().and_then(MaybeStr::as_deref))
+                })
                 .and_then(normalize_project_path)
         })
         .or_else(|| {
-            msg.get("location")
-                .and_then(Value::as_object)
-                .and_then(|l| l.get("directory"))
-                .and_then(Value::as_str)
+            msg.location
+                .as_ref()
+                .and_then(MaybeObj::as_ref)
+                .and_then(|l| l.directory.as_ref().and_then(MaybeStr::as_deref))
                 .and_then(normalize_project_path)
         });
 
     let free = matches!(provider_id, "opencode" | "opencode-go") && model.ends_with("-free");
     let reported_cost_usd = msg
-        .get("cost")
-        .and_then(Value::as_f64)
+        .cost
+        .as_ref()
+        .and_then(MaybeF64::as_f64)
         .filter(|&c| c.is_finite() && (c > 0.0 || (free && c == 0.0)));
 
     let rate_model = if provider_id == "opencode-go" && !model.contains('/') {
@@ -388,19 +548,9 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
         if has_ts && since_ms > 0 {
             preds.push("time_created >= ?1");
         }
-        preds.push(
-            "typeof(data) = 'text' AND json_valid(data) \
-             AND json_type(data, '$.tokens') = 'object' \
-             AND (json_type(data, '$.role') IS NULL OR data ->> '$.role' = 'assistant')",
-        );
+        preds.push("typeof(data) = 'text' AND instr(data, '\"tokens\"') > 0");
         let query = format!(
-            "SELECT {id_expr}, {sid_expr}, {ts_expr}, {seq_expr}, json_object(
-                'tokens', data -> '$.tokens', 'cost', data -> '$.cost',
-                'model', data -> '$.model', 'modelID', data -> '$.modelID',
-                'providerID', data -> '$.providerID',
-                'path', data -> '$.path', 'location', data -> '$.location',
-                'time', data -> '$.time', 'id', data -> '$.id', 'sessionID', data -> '$.sessionID'
-             )
+            "SELECT {id_expr}, {sid_expr}, {ts_expr}, {seq_expr}, data
              FROM {table}
              WHERE {}
              ORDER BY rowid",
