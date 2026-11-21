@@ -2982,3 +2982,73 @@ pub fn scenes() -> &'static [SceneEntry] {
         }),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage::scanner::ScanCompletedMeta;
+
+    #[test]
+    fn remerge_current_buckets_updates_today_totals_synchronously() {
+        let mut app = UsageApp::with_runtime(
+            AppSettings::default(),
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            true,
+        );
+        app.load_demo();
+        let full_today_tokens = app.view.today_tokens;
+        assert!(full_today_tokens > 0);
+
+        let project = app
+            .view
+            .all_projects
+            .first()
+            .expect("demo has projects")
+            .project_key
+            .clone();
+        app.settings.selected_projects.insert(project);
+        app.remerge_current_buckets();
+        assert!(app.view.today_tokens < full_today_tokens);
+
+        app.settings.selected_projects.clear();
+        app.remerge_current_buckets();
+        assert_eq!(app.view.today_tokens, full_today_tokens);
+
+        app.settings
+            .hidden_providers
+            .insert(UsageProviderKind::Claude);
+        app.remerge_current_buckets();
+        assert!(app.view.today_tokens < full_today_tokens);
+    }
+
+    #[test]
+    fn poll_clears_scanning_when_completed_matches_active_scan_id() {
+        let mut app = UsageApp::with_runtime(
+            AppSettings::default(),
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            true,
+        );
+        app.is_scanning = true;
+        app.active_scan_id = 3;
+        {
+            let mut mb = app.mailbox.lock().unwrap();
+            mb.completed = Some(ScanCompletedMeta {
+                scan_id: 3,
+                silent: false,
+                statuses: Vec::new(),
+                scanned_at_ms: 1_795_200_000_000,
+            });
+            mb.dirty = true;
+        }
+        let mut tx = Tx::default();
+        let changed = UsageApp::poll(&mut app, 0.0, &mut tx);
+        assert!(changed);
+        assert!(!app.is_scanning);
+        assert!(app.has_scanned_once);
+        assert_eq!(app.last_refreshed_at_ms, Some(1_795_200_000_000));
+    }
+}

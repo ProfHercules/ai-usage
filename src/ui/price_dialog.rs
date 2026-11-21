@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, TextInput};
@@ -55,6 +55,7 @@ impl PriceDialogForm {
 
     pub fn parse_submission(
         &self,
+        existing_aliases: &BTreeMap<String, String>,
     ) -> Result<(String, Option<String>, Option<ModelPriceOverride>), String> {
         let model = self.model.text.trim().to_string();
         if model.is_empty() {
@@ -67,6 +68,19 @@ impl PriceDialogForm {
             } else if a == model {
                 return Err("Alias target cannot be the same as the model ID.".to_string());
             } else {
+                let mut cursor = a;
+                let mut visited = HashSet::new();
+                while let Some(next) = existing_aliases.get(cursor).map(|s| s.trim()) {
+                    if next == model {
+                        return Err(format!(
+                            "Alias cycle detected: {model} → {a} loops back to {model}."
+                        ));
+                    }
+                    if !visited.insert(cursor) {
+                        break;
+                    }
+                    cursor = next;
+                }
                 Some(a.to_string())
             }
         };
@@ -249,35 +263,38 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
             Button::new("Save price / alias")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
-                .on_press(|s: &mut UsageApp| match s.price_form.parse_submission() {
-                    Ok((model, alias, price)) => {
-                        match alias {
-                            Some(target) => {
-                                s.settings.model_aliases.insert(model.clone(), target);
+                .on_press(|s: &mut UsageApp| {
+                    match s.price_form.parse_submission(&s.settings.model_aliases) {
+                        Ok((model, alias, price)) => {
+                            match alias {
+                                Some(target) => {
+                                    s.settings.model_aliases.insert(model.clone(), target);
+                                }
+                                None => {
+                                    s.settings.model_aliases.remove(&model);
+                                }
                             }
-                            None => {
-                                s.settings.model_aliases.remove(&model);
+                            match price {
+                                Some(ov) => {
+                                    s.settings.price_overrides.insert(model.clone(), ov);
+                                }
+                                None => {
+                                    s.settings.price_overrides.remove(&model);
+                                }
                             }
+                            s.save_settings_if_live();
+                            s.price_form.error = None;
+                            s.price_form.open_for(
+                                None,
+                                &s.settings.price_overrides,
+                                &s.settings.model_aliases,
+                            );
+                            s.recompute();
+                            s.sync_tray();
                         }
-                        match price {
-                            Some(ov) => {
-                                s.settings.price_overrides.insert(model.clone(), ov);
-                            }
-                            None => {
-                                s.settings.price_overrides.remove(&model);
-                            }
+                        Err(msg) => {
+                            s.price_form.error = Some(msg);
                         }
-                        s.save_settings_if_live();
-                        s.price_form.error = None;
-                        s.price_form.open_for(
-                            None,
-                            &s.settings.price_overrides,
-                            &s.settings.model_aliases,
-                        );
-                        s.recompute();
-                    }
-                    Err(msg) => {
-                        s.price_form.error = Some(msg);
                     }
                 })
                 .build(&theme.kit),
@@ -368,6 +385,7 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                                         s.settings.model_aliases.remove(&n2);
                                         s.save_settings_if_live();
                                         s.recompute();
+                                        s.sync_tray();
                                     })
                                     .build(&theme.kit),
                             ),
@@ -399,4 +417,50 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
         .child(body)
         .on_close(|s: &mut UsageApp| s.price_form.open = false)
         .build(&theme.kit, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn price_dialog_validates_rates_and_rejects_alias_cycles() {
+        let mut aliases = BTreeMap::new();
+        aliases.insert("m2".to_string(), "m3".to_string());
+        aliases.insert("m3".to_string(), "m1".to_string());
+
+        let mut form = PriceDialogForm {
+            model: TextEdit::new("m1"),
+            alias_target: TextEdit::new("m2"),
+            ..Default::default()
+        };
+        let err = form.parse_submission(&aliases).unwrap_err();
+        assert!(err.contains("cycle"), "unexpected error: {err}");
+
+        // Non-cyclic alias + valid rates succeed
+        form.alias_target = TextEdit::new("claude-opus-4-6");
+        form.input_per_m = TextEdit::new("5.0");
+        form.output_per_m = TextEdit::new("25.0");
+        form.cache_read_per_m = TextEdit::new("0.5");
+        let (model, alias, price) = form.parse_submission(&aliases).unwrap();
+        assert_eq!(model, "m1");
+        assert_eq!(alias.as_deref(), Some("claude-opus-4-6"));
+        let ov = price.unwrap();
+        assert_eq!(ov.input_per_million, 5.0);
+        assert_eq!(ov.output_per_million, 25.0);
+        assert_eq!(ov.cache_read_per_million, Some(0.5));
+
+        // Negative rate rejected
+        form.input_per_m = TextEdit::new("-1.0");
+        assert!(form.parse_submission(&aliases).is_err());
+
+        // open_for hydrates saved override and alias
+        let mut overrides = BTreeMap::new();
+        overrides.insert("m1".to_string(), ov);
+        let mut loaded = PriceDialogForm::default();
+        loaded.open_for(Some("m1"), &overrides, &aliases);
+        assert!(loaded.open);
+        assert_eq!(loaded.input_per_m.text, "5");
+        assert_eq!(loaded.output_per_m.text, "25");
+    }
 }

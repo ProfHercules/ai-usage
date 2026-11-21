@@ -1,9 +1,11 @@
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::format::parse_ymd;
 use super::types::{BreakdownMode, ChartMode, UsageMetric, UsageProviderKind, WindowPreset};
 
 pub const CURRENT_SETTINGS_VERSION: u32 = 2;
@@ -368,6 +370,29 @@ impl AppSettings {
             } else {
                 placement.scale = placement.scale.clamp(0.5, 4.0);
                 self.window_placement = Some(placement);
+            }
+        }
+
+        let clean_day = |opt: &Option<String>| {
+            opt.as_deref()
+                .and_then(parse_ymd)
+                .filter(|d| (2000..=2100).contains(&d.year()))
+                .map(|d| d.format("%Y-%m-%d").to_string())
+        };
+        let valid_since = clean_day(&self.custom_since_day);
+        let valid_until = clean_day(&self.custom_until_day);
+        match (valid_since, valid_until) {
+            (Some(s), Some(u)) if s <= u => {
+                self.custom_since_day = Some(s);
+                self.custom_until_day = Some(u);
+            }
+            (Some(s), Some(u)) => {
+                self.custom_since_day = Some(u);
+                self.custom_until_day = Some(s);
+            }
+            (s, u) => {
+                self.custom_since_day = s;
+                self.custom_until_day = u;
             }
         }
 
@@ -815,5 +840,11 @@ mod tests {
             Some("dst")
         );
         assert!(!settings.model_aliases.contains_key("self-map"));
+
+        settings.custom_since_day = Some("0026-01-01".into());
+        settings.custom_until_day = Some("2026-03-01".into());
+        settings.sanitize();
+        assert_eq!(settings.custom_since_day, None);
+        assert_eq!(settings.custom_until_day.as_deref(), Some("2026-03-01"));
     }
 }

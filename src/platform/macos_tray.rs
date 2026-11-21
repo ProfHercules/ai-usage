@@ -124,10 +124,45 @@ fn command_from_tag(tag: NSInteger) -> Option<TrayCommand> {
     }
 }
 
+#[derive(Default)]
+struct MenuRebuildGate {
+    menu_open: bool,
+    pending: Option<TraySnapshot>,
+}
+
+impl MenuRebuildGate {
+    fn begin_tracking(&mut self) {
+        self.menu_open = true;
+    }
+
+    fn request_rebuild(&mut self, snap: &TraySnapshot) -> bool {
+        if self.menu_open {
+            self.pending = Some(snap.clone());
+            false
+        } else {
+            true
+        }
+    }
+
+    fn end_tracking(&mut self) -> Option<TraySnapshot> {
+        self.menu_open = false;
+        self.pending.take()
+    }
+}
+
 struct TrayHandlerIvars {
     on_cmd: Arc<dyn Fn(TrayCommand) + Send + Sync + 'static>,
     status_item: Retained<NSStatusItem>,
     menu: RefCell<Retained<NSMenu>>,
+    rebuild_gate: RefCell<MenuRebuildGate>,
+}
+
+struct TrackingResetGuard<'a>(&'a RefCell<MenuRebuildGate>);
+
+impl Drop for TrackingResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().menu_open = false;
+    }
 }
 
 define_class!(
@@ -157,8 +192,16 @@ define_class!(
                 if is_context_click {
                     (self.ivars().on_cmd)(TrayCommand::HidePopover);
                     let menu = self.ivars().menu.borrow().clone();
-                    #[allow(deprecated)]
-                    self.ivars().status_item.popUpStatusItemMenu(&menu);
+                    self.ivars().rebuild_gate.borrow_mut().begin_tracking();
+                    let pending = {
+                        let _guard = TrackingResetGuard(&self.ivars().rebuild_gate);
+                        #[allow(deprecated)]
+                        self.ivars().status_item.popUpStatusItemMenu(&menu);
+                        self.ivars().rebuild_gate.borrow_mut().end_tracking()
+                    };
+                    if let Some(snap) = pending {
+                        self.rebuild_menu(mtm, &snap);
+                    }
                 } else {
                     (self.ivars().on_cmd)(TrayCommand::TogglePopover);
                 }
@@ -191,10 +234,150 @@ impl TrayActionHandler {
             on_cmd,
             status_item,
             menu: RefCell::new(menu),
+            rebuild_gate: RefCell::new(MenuRebuildGate::default()),
         });
         // SAFETY: `-[NSObject init]` is the designated initializer for `NSObject` subclasses
         // and `ivars` have been initialized via `set_ivars`.
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn request_rebuild_menu(&self, mtm: MainThreadMarker, snap: &TraySnapshot) {
+        if self.ivars().rebuild_gate.borrow_mut().request_rebuild(snap) {
+            self.rebuild_menu(mtm, snap);
+        }
+    }
+
+    fn rebuild_menu(&self, mtm: MainThreadMarker, snap: &TraySnapshot) {
+        let menu = self.ivars().menu.borrow();
+        menu.removeAllItems();
+        menu.setAutoenablesItems(false);
+
+        for line in format_menu_summary_lines(snap) {
+            let item = make_disabled_row(mtm, &line);
+            menu.addItem(&item);
+        }
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        menu.addItem(&self.make_action_item(mtm, "Show Full App", "o", TAG_SHOW_WINDOW, false));
+        if snap.window_visible {
+            menu.addItem(&self.make_action_item(mtm, "Hide Full App", "", TAG_HIDE_WINDOW, false));
+        }
+        menu.addItem(&self.make_action_item(mtm, "Refresh Usage", "r", TAG_REFRESH, false));
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let refresh_menu =
+            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Auto-Refresh"));
+        refresh_menu.setAutoenablesItems(false);
+        for &interval in AutoRefreshInterval::ALL {
+            refresh_menu.addItem(&self.make_action_item(
+                mtm,
+                interval.label(),
+                "",
+                tag_for_auto_refresh(interval),
+                snap.auto_refresh == interval,
+            ));
+        }
+        menu.addItem(&make_submenu_item(mtm, "Auto-Refresh", &refresh_menu));
+
+        let metric_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Metric"));
+        metric_menu.setAutoenablesItems(false);
+        metric_menu.addItem(&self.make_action_item(
+            mtm,
+            "Cost",
+            "",
+            TAG_METRIC_COST,
+            snap.metric == UsageMetric::Cost,
+        ));
+        metric_menu.addItem(&self.make_action_item(
+            mtm,
+            "Tokens",
+            "",
+            TAG_METRIC_TOKENS,
+            snap.metric == UsageMetric::Tokens,
+        ));
+        menu.addItem(&make_submenu_item(mtm, "Metric", &metric_menu));
+
+        let range_menu =
+            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Time Range"));
+        range_menu.setAutoenablesItems(false);
+        for preset in MENU_WINDOW_PRESETS {
+            range_menu.addItem(&self.make_action_item(
+                mtm,
+                preset.short_label(),
+                "",
+                tag_for_window(preset),
+                snap.window_preset == preset,
+            ));
+        }
+        menu.addItem(&make_submenu_item(mtm, "Time Range", &range_menu));
+
+        let display_menu =
+            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Menu Bar Display"));
+        display_menu.setAutoenablesItems(false);
+        for &mode in TrayDisplayMode::ALL {
+            display_menu.addItem(&self.make_action_item(
+                mtm,
+                mode.label(),
+                "",
+                tag_for_display(mode),
+                snap.tray_display == mode,
+            ));
+        }
+        menu.addItem(&make_submenu_item(mtm, "Menu Bar Display", &display_menu));
+
+        let next_menu_bar_only_tag = if snap.menu_bar_only {
+            TAG_MENU_BAR_ONLY_OFF
+        } else {
+            TAG_MENU_BAR_ONLY_ON
+        };
+        menu.addItem(&self.make_action_item(
+            mtm,
+            "Menu Bar Only (Hide Dock Icon)",
+            "",
+            next_menu_bar_only_tag,
+            snap.menu_bar_only,
+        ));
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        menu.addItem(&self.make_action_item(mtm, "Quit AI Usage", "q", TAG_QUIT, false));
+    }
+
+    fn make_action_item(
+        &self,
+        mtm: MainThreadMarker,
+        title: &str,
+        key_equivalent: &str,
+        tag: NSInteger,
+        checked: bool,
+    ) -> Retained<NSMenuItem> {
+        // SAFETY: `onMenuItemAction:` is implemented on `TrayActionHandler` with matching ABI,
+        // and `self` outlives all menu items owned by `self.ivars().menu`.
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(sel!(onMenuItemAction:)),
+                &NSString::from_str(key_equivalent),
+            )
+        };
+        // SAFETY: `self` is a valid `TrayActionHandler` target implementing `onMenuItemAction:`.
+        unsafe {
+            item.setTarget(Some(self));
+        }
+        if !key_equivalent.is_empty() {
+            item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        }
+        item.setTag(tag);
+        item.setEnabled(true);
+        item.setState(if checked {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        item
     }
 }
 
@@ -248,7 +431,7 @@ impl MacTrayController {
             last_snapshot: None,
         };
         let initial = TraySnapshot::default();
-        controller.rebuild_menu(mtm, &initial);
+        controller.handler.rebuild_menu(mtm, &initial);
         Some(controller)
     }
 
@@ -278,7 +461,7 @@ impl MacTrayController {
             button.setToolTip(Some(&NSString::from_str(&tooltip)));
         }
 
-        self.rebuild_menu(mtm, snap);
+        self.handler.request_rebuild_menu(mtm, snap);
     }
 
     fn status_item_screen_geometry(
@@ -368,147 +551,6 @@ impl MacTrayController {
         if !menu_bar_only && !dock_icon_png.is_empty() {
             let _ = rune::set_app_icon(dock_icon_png);
         }
-    }
-
-    fn rebuild_menu(&self, mtm: MainThreadMarker, snap: &TraySnapshot) {
-        let menu = self.handler.ivars().menu.borrow();
-        menu.removeAllItems();
-        menu.setAutoenablesItems(false);
-
-        // 1. Header summary rows (disabled, non-clickable).
-        for line in format_menu_summary_lines(snap) {
-            let item = make_disabled_row(mtm, &line);
-            menu.addItem(&item);
-        }
-
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-        // 2. Full App window visibility & refresh controls.
-        menu.addItem(&self.make_action_item(mtm, "Show Full App", "o", TAG_SHOW_WINDOW, false));
-        if snap.window_visible {
-            menu.addItem(&self.make_action_item(mtm, "Hide Full App", "", TAG_HIDE_WINDOW, false));
-        }
-        menu.addItem(&self.make_action_item(mtm, "Refresh Usage", "r", TAG_REFRESH, false));
-
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-        // 3. Auto-Refresh submenu.
-        let refresh_menu =
-            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Auto-Refresh"));
-        refresh_menu.setAutoenablesItems(false);
-        for &interval in AutoRefreshInterval::ALL {
-            refresh_menu.addItem(&self.make_action_item(
-                mtm,
-                interval.label(),
-                "",
-                tag_for_auto_refresh(interval),
-                snap.auto_refresh == interval,
-            ));
-        }
-        menu.addItem(&make_submenu_item(mtm, "Auto-Refresh", &refresh_menu));
-
-        // 4. Metric submenu.
-        let metric_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Metric"));
-        metric_menu.setAutoenablesItems(false);
-        metric_menu.addItem(&self.make_action_item(
-            mtm,
-            "Cost",
-            "",
-            TAG_METRIC_COST,
-            snap.metric == UsageMetric::Cost,
-        ));
-        metric_menu.addItem(&self.make_action_item(
-            mtm,
-            "Tokens",
-            "",
-            TAG_METRIC_TOKENS,
-            snap.metric == UsageMetric::Tokens,
-        ));
-        menu.addItem(&make_submenu_item(mtm, "Metric", &metric_menu));
-
-        // 5. Time Range submenu.
-        let range_menu =
-            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Time Range"));
-        range_menu.setAutoenablesItems(false);
-        for preset in MENU_WINDOW_PRESETS {
-            range_menu.addItem(&self.make_action_item(
-                mtm,
-                preset.short_label(),
-                "",
-                tag_for_window(preset),
-                snap.window_preset == preset,
-            ));
-        }
-        menu.addItem(&make_submenu_item(mtm, "Time Range", &range_menu));
-
-        // 6. Menu Bar Display submenu.
-        let display_menu =
-            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Menu Bar Display"));
-        display_menu.setAutoenablesItems(false);
-        for &mode in TrayDisplayMode::ALL {
-            display_menu.addItem(&self.make_action_item(
-                mtm,
-                mode.label(),
-                "",
-                tag_for_display(mode),
-                snap.tray_display == mode,
-            ));
-        }
-        menu.addItem(&make_submenu_item(mtm, "Menu Bar Display", &display_menu));
-
-        // 7. Menu Bar Only (Hide Dock Icon) toggle.
-        let next_menu_bar_only_tag = if snap.menu_bar_only {
-            TAG_MENU_BAR_ONLY_OFF
-        } else {
-            TAG_MENU_BAR_ONLY_ON
-        };
-        menu.addItem(&self.make_action_item(
-            mtm,
-            "Menu Bar Only (Hide Dock Icon)",
-            "",
-            next_menu_bar_only_tag,
-            snap.menu_bar_only,
-        ));
-
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-        // 8. Quit.
-        menu.addItem(&self.make_action_item(mtm, "Quit AI Usage", "q", TAG_QUIT, false));
-    }
-
-    fn make_action_item(
-        &self,
-        mtm: MainThreadMarker,
-        title: &str,
-        key_equivalent: &str,
-        tag: NSInteger,
-        checked: bool,
-    ) -> Retained<NSMenuItem> {
-        // SAFETY: `onMenuItemAction:` is implemented on `TrayActionHandler` with matching ABI,
-        // and `self.handler` outlives all menu items owned by `self.handler.ivars().menu`.
-        let item = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str(title),
-                Some(sel!(onMenuItemAction:)),
-                &NSString::from_str(key_equivalent),
-            )
-        };
-        // SAFETY: `self.handler` is a valid `TrayActionHandler` target implementing `onMenuItemAction:`.
-        unsafe {
-            item.setTarget(Some(&self.handler));
-        }
-        if !key_equivalent.is_empty() {
-            item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
-        }
-        item.setTag(tag);
-        item.setEnabled(true);
-        item.setState(if checked {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
-        item
     }
 }
 
@@ -616,5 +658,30 @@ mod tests {
             Some(TrayCommand::SetMenuBarOnly(false))
         );
         assert_eq!(command_from_tag(999), None);
+    }
+
+    #[test]
+    fn menu_rebuild_gate_defers_while_tracking_and_coalesces_to_latest() {
+        let mut gate = MenuRebuildGate::default();
+        let snap1 = TraySnapshot {
+            today_tokens: 100,
+            ..Default::default()
+        };
+        let snap2 = TraySnapshot {
+            today_tokens: 200,
+            ..Default::default()
+        };
+        let snap3 = TraySnapshot {
+            today_tokens: 300,
+            ..Default::default()
+        };
+
+        assert!(gate.request_rebuild(&snap1));
+        gate.begin_tracking();
+        assert!(!gate.request_rebuild(&snap2));
+        assert!(!gate.request_rebuild(&snap3));
+        let flushed = gate.end_tracking().expect("latest snapshot should flush");
+        assert_eq!(flushed.today_tokens, 300);
+        assert!(gate.request_rebuild(&snap1));
     }
 }

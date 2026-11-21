@@ -1,18 +1,108 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rune::{El, Image, ScrollSpec, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog};
 
-use crate::usage::aggregate::merge_buckets;
 use crate::usage::format::{format_percent, format_tokens, format_tokens_f64, format_usd};
 use crate::usage::types::{
-    ChartMode, ModelTotals, UNASSIGNED_PROJECT_KEY, UsageBucket, UsageMetric, UsageWindow,
+    CategoryCost, ChartMode, DailyTotals, HourlyTotals, ModelTotals, PeriodProviderValue,
+    SpeedCost, UNASSIGNED_PROJECT_KEY, UsageBucket, UsageMetric, UsageProviderKind, UsageWindow,
 };
 
 use super::chart::{ChartHover, ChartPeriods, ChartProps, render_provider_chart};
 use super::icons::provider_icon_el;
 use super::share_bar::{ShareSegment, render_share_bar};
 use super::theme::{UsageTheme, tnum};
+
+struct ModelDetailUsage {
+    daily: Vec<DailyTotals>,
+    hourly: Vec<HourlyTotals>,
+    category_cost: CategoryCost,
+    speed_cost: SpeedCost,
+}
+
+fn summarize_model_buckets(
+    buckets: &[UsageBucket],
+    provider: UsageProviderKind,
+    model_name: &str,
+    selected_projects: &BTreeSet<String>,
+) -> ModelDetailUsage {
+    let mut category_cost = CategoryCost::default();
+    let mut speed_cost = SpeedCost::default();
+    let mut by_day: BTreeMap<&str, (f64, u64)> = BTreeMap::new();
+    let mut by_hour: BTreeMap<i64, (f64, u64)> = BTreeMap::new();
+
+    for b in buckets {
+        if b.provider != provider || b.model != model_name {
+            continue;
+        }
+        if !selected_projects.is_empty()
+            && !selected_projects.contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
+        {
+            continue;
+        }
+        let tokens = b.totals.total_tokens();
+        category_cost.add_assign(b.category_cost);
+        speed_cost.add_assign(b.speed_cost);
+
+        let d = by_day.entry(b.day.as_str()).or_insert((0.0, 0));
+        d.0 += b.cost_usd;
+        d.1 = d.1.saturating_add(tokens);
+
+        if let Some(hour_ms) = b.hour_start_ms {
+            let h = by_hour.entry(hour_ms).or_insert((0.0, 0));
+            h.0 += b.cost_usd;
+            h.1 = h.1.saturating_add(tokens);
+        }
+    }
+
+    let daily = by_day
+        .into_iter()
+        .map(|(day, (cost_usd, total_tokens))| {
+            let mut by_provider = BTreeMap::new();
+            by_provider.insert(
+                provider,
+                PeriodProviderValue {
+                    cost_usd,
+                    total_tokens,
+                },
+            );
+            DailyTotals {
+                day: day.to_string(),
+                cost_usd,
+                total_tokens,
+                by_provider,
+            }
+        })
+        .collect();
+
+    let hourly = by_hour
+        .into_iter()
+        .map(|(hour_start_ms, (cost_usd, total_tokens))| {
+            let mut by_provider = BTreeMap::new();
+            by_provider.insert(
+                provider,
+                PeriodProviderValue {
+                    cost_usd,
+                    total_tokens,
+                },
+            );
+            HourlyTotals {
+                hour_start_ms,
+                cost_usd,
+                total_tokens,
+                by_provider,
+            }
+        })
+        .collect();
+
+    ModelDetailUsage {
+        daily,
+        hourly,
+        category_cost,
+        speed_cost,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_model_dialog<S: 'static>(
@@ -34,13 +124,8 @@ pub fn build_model_dialog<S: 'static>(
     on_chart_move: impl Fn(&mut S, usize, f32, f32, &mut rune::Tx) + 'static,
     on_chart_leave: impl Fn(&mut S, &mut rune::Tx) + 'static,
 ) {
-    let model_usage = merge_buckets(buckets, &BTreeSet::new(), |b| {
-        b.provider == model.provider
-            && b.model == model.model
-            && (selected_projects.is_empty()
-                || selected_projects
-                    .contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY)))
-    });
+    let model_usage =
+        summarize_model_buckets(buckets, model.provider, &model.model, selected_projects);
     let cost_unknown = model.is_cost_unknown();
     let per_million = model.cost_per_million_tokens();
     let hit_rate = model.cache_hit_rate();
@@ -334,4 +419,76 @@ pub fn render_speed_premium(premium_usd: f64, theme: &UsageTheme) -> El {
                 .font(tnum(12.0, 500.0, 16.0))
                 .color(theme.text),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage::aggregate::merge_buckets;
+    use crate::usage::types::UsageTokenTotals;
+
+    #[test]
+    fn summarize_model_buckets_matches_merge_buckets_for_selected_model() {
+        let mk = |day: &str, hour: Option<i64>, model: &str, proj: Option<&str>, cost: f64| {
+            UsageBucket {
+                day: day.to_string(),
+                hour_start_ms: hour,
+                provider: UsageProviderKind::Claude,
+                model: model.to_string(),
+                project: proj.map(str::to_string),
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 1_000,
+                    cached_input_tokens: 2_000,
+                    cache_creation_tokens: 0,
+                    output_tokens: 500,
+                    reasoning_tokens: 0,
+                },
+                cost_usd: cost,
+                cache_savings_usd: 0.25,
+                category_cost: CategoryCost {
+                    input: cost * 0.4,
+                    cache_read: cost * 0.1,
+                    cache_write: 0.0,
+                    output: cost * 0.5,
+                    unsplit: 0.0,
+                },
+                speed_cost: SpeedCost {
+                    standard: cost,
+                    fast: 0.0,
+                    ultrafast: 0.0,
+                    premium: 0.0,
+                },
+                records: 1,
+                unpriced_records: 0,
+                unpriced_tokens: 0,
+                provider_reported_records: 0,
+                sessions: vec!["s1".to_string()],
+            }
+        };
+
+        let buckets = vec![
+            mk("2026-11-20", Some(1000), "claude-opus-5-5", Some("/a"), 2.0),
+            mk("2026-11-20", Some(1000), "claude-opus-5-5", Some("/b"), 3.0),
+            mk("2026-11-20", Some(1000), "other-model", Some("/a"), 9.0),
+        ];
+        let selected = BTreeSet::from(["/a".to_string()]);
+        let summary = summarize_model_buckets(
+            &buckets,
+            UsageProviderKind::Claude,
+            "claude-opus-5-5",
+            &selected,
+        );
+        let merged = merge_buckets(&buckets, &BTreeSet::new(), |b| {
+            b.provider == UsageProviderKind::Claude
+                && b.model == "claude-opus-5-5"
+                && selected.contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
+        });
+
+        assert_eq!(summary.daily.len(), merged.daily.len());
+        assert_eq!(summary.daily[0].total_tokens, merged.daily[0].total_tokens);
+        assert!((summary.daily[0].cost_usd - merged.daily[0].cost_usd).abs() < 1e-9);
+        assert_eq!(summary.hourly.len(), merged.hourly.len());
+        assert!((summary.category_cost.output - merged.category_cost.output).abs() < 1e-9);
+        assert!((summary.speed_cost.standard - merged.speed_cost.standard).abs() < 1e-9);
+    }
 }

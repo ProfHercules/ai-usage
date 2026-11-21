@@ -30,6 +30,9 @@ impl CustomRangeForm {
         let Some(until) = parse_ymd(&self.until.text) else {
             return Err("Use YYYY-MM-DD format (e.g. 2026-01-15).".to_string());
         };
+        if !(2000..=2100).contains(&since.year()) || !(2000..=2100).contains(&until.year()) {
+            return Err("Dates must be between 2000-01-01 and 2100-12-31.".to_string());
+        }
         if since > until {
             return Err("Start date must be on or before end date.".to_string());
         }
@@ -207,4 +210,50 @@ pub fn build_custom_range_dialog(state: &UsageApp, theme: &UsageTheme, layer: &m
         .child(body)
         .on_close(close_dialog)
         .build(&theme.kit, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn custom_range_form_validates_format_order_and_year_bounds() {
+        let mut form = CustomRangeForm::default();
+        form.open_with("2026-01-01", "2026-01-31");
+        assert_eq!(
+            form.parse_dates().unwrap(),
+            ("2026-01-01".to_string(), "2026-01-31".to_string())
+        );
+
+        form.open_with("0026-01-01", "2026-01-31");
+        assert!(form.parse_dates().is_err());
+
+        form.open_with("2026-01-01", "2200-01-01");
+        assert!(form.parse_dates().is_err());
+
+        form.open_with("2026-02-01", "2026-01-01");
+        assert!(form.parse_dates().is_err());
+
+        form.open_with("not-a-date", "2026-01-01");
+        assert!(form.parse_dates().is_err());
+    }
+
+    #[test]
+    fn preset_ranges_cover_month_ytd_and_all_time() {
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 3, 15, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let presets = preset_ranges(now_ms, Some("2025-06-01"));
+        assert_eq!(presets[0].0, "This month");
+        assert_eq!(presets[0].1, "2026-03-01");
+        assert_eq!(presets[1].0, "Last month");
+        assert_eq!(presets[1].1, "2026-02-01");
+        assert_eq!(presets[1].2, "2026-02-28");
+        assert_eq!(presets[2].0, "YTD");
+        assert_eq!(presets[2].1, "2026-01-01");
+        assert_eq!(presets[5].0, "All time");
+        assert_eq!(presets[5].1, "2025-06-01");
+    }
 }
