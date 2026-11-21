@@ -4,15 +4,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::FxHashMap;
 use super::format::DAY_MS;
-use super::providers::antigravity::AntigravityDbCacheUnit;
+use super::providers::antigravity::{AntigravityCandidate, AntigravityDbCacheUnit};
 use super::providers::codex::CodexScanState;
 use super::providers::pi::PiScanState;
 use super::settings::app_data_dir;
 use super::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 5;
+pub const CACHE_SCHEMA_VERSION: u32 = 6;
 const RECORDS_BIN_VERSION: u8 = 1;
+const AG_UNIT_BIN_VERSION: u8 = 1;
 const MAX_DECODE_ITEMS: usize = 5_000_000;
 
 fn write_uvarint(mut v: u64, out: &mut Vec<u8>) {
@@ -59,13 +61,24 @@ fn zigzag_decode(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
-fn encode_records_bin<'a>(records: &'a [UsageRecord]) -> Vec<u8> {
-    if records.is_empty() {
-        return vec![RECORDS_BIN_VERSION, 0, 0];
+fn encode_records_bin(records: &[UsageRecord]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_records_into(records.iter(), records.len(), &mut out);
+    out
+}
+
+fn encode_records_into<'a>(
+    records: impl Iterator<Item = &'a UsageRecord> + Clone,
+    count: usize,
+    out: &mut Vec<u8>,
+) {
+    if count == 0 {
+        out.extend_from_slice(&[RECORDS_BIN_VERSION, 0, 0]);
+        return;
     }
 
     let mut strs: Vec<&'a str> = Vec::new();
-    let mut str_idx: HashMap<&'a str, u32> = HashMap::new();
+    let mut str_idx: FxHashMap<&'a str, u32> = FxHashMap::default();
     let mut intern = |s: &'a str| -> u32 {
         if let Some(&idx) = str_idx.get(s) {
             idx
@@ -83,8 +96,8 @@ fn encode_records_bin<'a>(records: &'a [UsageRecord]) -> Vec<u8> {
         session: u32,
         project: u32,
     }
-    let mut idxs = Vec::with_capacity(records.len());
-    for r in records {
+    let mut idxs = Vec::with_capacity(count);
+    for r in records.clone() {
         let model = intern(&r.model);
         let rate_model = r.rate_model.as_deref().map(&mut intern).unwrap_or(u32::MAX);
         let session = intern(&r.session_id);
@@ -97,17 +110,17 @@ fn encode_records_bin<'a>(records: &'a [UsageRecord]) -> Vec<u8> {
         });
     }
 
-    let mut out = Vec::with_capacity(records.len() * 36 + strs.len() * 24 + 16);
+    out.reserve(count * 36 + strs.len() * 24 + 16);
     out.push(RECORDS_BIN_VERSION);
-    write_uvarint(strs.len() as u64, &mut out);
+    write_uvarint(strs.len() as u64, out);
     for s in &strs {
-        write_uvarint(s.len() as u64, &mut out);
+        write_uvarint(s.len() as u64, out);
         out.extend_from_slice(s.as_bytes());
     }
-    write_uvarint(records.len() as u64, &mut out);
+    write_uvarint(count as u64, out);
 
     let mut prev_ts = 0i64;
-    for (r, ix) in records.iter().zip(&idxs) {
+    for (r, ix) in records.zip(&idxs) {
         let prov = match r.provider {
             UsageProviderKind::Claude => 0u8,
             UsageProviderKind::Codex => 1,
@@ -149,70 +162,72 @@ fn encode_records_bin<'a>(records: &'a [UsageRecord]) -> Vec<u8> {
         }
         out.push(flags2);
 
-        write_uvarint(
-            zigzag_encode(r.timestamp_ms.wrapping_sub(prev_ts)),
-            &mut out,
-        );
+        write_uvarint(zigzag_encode(r.timestamp_ms.wrapping_sub(prev_ts)), out);
         prev_ts = r.timestamp_ms;
 
-        write_uvarint(u64::from(ix.model), &mut out);
+        write_uvarint(u64::from(ix.model), out);
         if ix.rate_model != u32::MAX {
-            write_uvarint(u64::from(ix.rate_model), &mut out);
+            write_uvarint(u64::from(ix.rate_model), out);
         }
-        write_uvarint(u64::from(ix.session), &mut out);
+        write_uvarint(u64::from(ix.session), out);
         if ix.project != u32::MAX {
-            write_uvarint(u64::from(ix.project), &mut out);
+            write_uvarint(u64::from(ix.project), out);
         }
-        write_uvarint(r.totals.uncached_input_tokens, &mut out);
-        write_uvarint(r.totals.cached_input_tokens, &mut out);
+        write_uvarint(r.totals.uncached_input_tokens, out);
+        write_uvarint(r.totals.cached_input_tokens, out);
         if r.totals.cache_creation_tokens > 0 {
-            write_uvarint(r.totals.cache_creation_tokens, &mut out);
+            write_uvarint(r.totals.cache_creation_tokens, out);
         }
-        write_uvarint(r.totals.output_tokens, &mut out);
+        write_uvarint(r.totals.output_tokens, out);
         if r.totals.reasoning_tokens > 0 {
-            write_uvarint(r.totals.reasoning_tokens, &mut out);
+            write_uvarint(r.totals.reasoning_tokens, out);
         }
         if r.cache_creation_1h_tokens > 0 {
-            write_uvarint(r.cache_creation_1h_tokens, &mut out);
+            write_uvarint(r.cache_creation_1h_tokens, out);
         }
         if let Some(c) = r.reported_cost_usd {
             out.extend_from_slice(&c.to_le_bytes());
         }
         if let Some(ref dk) = r.dedupe_key {
-            write_uvarint(dk.len() as u64, &mut out);
+            write_uvarint(dk.len() as u64, out);
             out.extend_from_slice(dk.as_bytes());
         }
     }
-    out
 }
 
 fn decode_records_bin(buf: &[u8]) -> Option<Vec<UsageRecord>> {
-    if buf.first() != Some(&RECORDS_BIN_VERSION) {
+    let mut pos = 0usize;
+    let out = decode_records_from(buf, &mut pos)?;
+    (pos == buf.len()).then_some(out)
+}
+
+fn decode_records_from(buf: &[u8], pos: &mut usize) -> Option<Vec<UsageRecord>> {
+    if buf.get(*pos) != Some(&RECORDS_BIN_VERSION) {
         return None;
     }
-    let mut pos = 1usize;
-    let str_count = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
-    if str_count > MAX_DECODE_ITEMS || str_count > buf.len().saturating_sub(pos) {
+    *pos += 1;
+    let str_count = usize::try_from(read_uvarint(buf, pos)?).ok()?;
+    if str_count > MAX_DECODE_ITEMS || str_count > buf.len().saturating_sub(*pos) {
         return None;
     }
     let mut strs: Vec<&str> = Vec::with_capacity(str_count);
     for _ in 0..str_count {
-        let len = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
+        let len = usize::try_from(read_uvarint(buf, pos)?).ok()?;
         let end = pos.checked_add(len)?;
-        let s = std::str::from_utf8(buf.get(pos..end)?).ok()?;
-        pos = end;
+        let s = std::str::from_utf8(buf.get(*pos..end)?).ok()?;
+        *pos = end;
         strs.push(s);
     }
-    let rec_count = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
-    if rec_count > MAX_DECODE_ITEMS || rec_count > buf.len().saturating_sub(pos) {
+    let rec_count = usize::try_from(read_uvarint(buf, pos)?).ok()?;
+    if rec_count > MAX_DECODE_ITEMS || rec_count > buf.len().saturating_sub(*pos) {
         return None;
     }
     let mut out = Vec::with_capacity(rec_count);
     let mut prev_ts = 0i64;
     for _ in 0..rec_count {
-        let flags = *buf.get(pos)?;
-        let flags2 = *buf.get(pos + 1)?;
-        pos += 2;
+        let flags = *buf.get(*pos)?;
+        let flags2 = *buf.get(*pos + 1)?;
+        *pos += 2;
         let provider = match flags & 0x07 {
             0 => UsageProviderKind::Claude,
             1 => UsageProviderKind::Codex,
@@ -229,53 +244,53 @@ fn decode_records_bin(buf: &[u8]) -> Option<Vec<UsageRecord>> {
             2 => UsageSpeed::Ultrafast,
             _ => return None,
         };
-        let dt = zigzag_decode(read_uvarint(buf, &mut pos)?);
+        let dt = zigzag_decode(read_uvarint(buf, pos)?);
         let timestamp_ms = prev_ts.wrapping_add(dt);
         prev_ts = timestamp_ms;
 
-        let model = (*strs.get(usize::try_from(read_uvarint(buf, &mut pos)?).ok()?)?).to_string();
+        let model = (*strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?).to_string();
         let rate_model = if (flags & (1 << 5)) != 0 {
-            Some((*strs.get(usize::try_from(read_uvarint(buf, &mut pos)?).ok()?)?).to_string())
+            Some((*strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?).to_string())
         } else {
             None
         };
-        let session_id =
-            (*strs.get(usize::try_from(read_uvarint(buf, &mut pos)?).ok()?)?).to_string();
+        let session_id = (*strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?).to_string();
         let project = if (flags & (1 << 6)) != 0 {
-            Some((*strs.get(usize::try_from(read_uvarint(buf, &mut pos)?).ok()?)?).to_string())
+            Some((*strs.get(usize::try_from(read_uvarint(buf, pos)?).ok()?)?).to_string())
         } else {
             None
         };
-        let uncached_input_tokens = read_uvarint(buf, &mut pos)?;
-        let cached_input_tokens = read_uvarint(buf, &mut pos)?;
+        let uncached_input_tokens = read_uvarint(buf, pos)?;
+        let cached_input_tokens = read_uvarint(buf, pos)?;
         let cache_creation_tokens = if (flags2 & 8) != 0 {
-            read_uvarint(buf, &mut pos)?
+            read_uvarint(buf, pos)?
         } else {
             0
         };
-        let output_tokens = read_uvarint(buf, &mut pos)?;
+        let output_tokens = read_uvarint(buf, pos)?;
         let reasoning_tokens = if (flags2 & 4) != 0 {
-            read_uvarint(buf, &mut pos)?
+            read_uvarint(buf, pos)?
         } else {
             0
         };
         let cache_creation_1h_tokens = if (flags2 & 2) != 0 {
-            read_uvarint(buf, &mut pos)?
+            read_uvarint(buf, pos)?
         } else {
             0
         };
         let reported_cost_usd = if (flags & (1 << 7)) != 0 {
-            let slice = buf.get(pos..pos + 8)?;
-            pos += 8;
+            let end = pos.checked_add(8)?;
+            let slice = buf.get(*pos..end)?;
+            *pos = end;
             Some(f64::from_le_bytes(slice.try_into().ok()?))
         } else {
             None
         };
         let dedupe_key = if (flags2 & 1) != 0 {
-            let len = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
+            let len = usize::try_from(read_uvarint(buf, pos)?).ok()?;
             let end = pos.checked_add(len)?;
-            let s = std::str::from_utf8(buf.get(pos..end)?).ok()?;
-            pos = end;
+            let s = std::str::from_utf8(buf.get(*pos..end)?).ok()?;
+            *pos = end;
             Some(s.to_string())
         } else {
             None
@@ -301,7 +316,128 @@ fn decode_records_bin(buf: &[u8]) -> Option<Vec<UsageRecord>> {
             dedupe_key,
         });
     }
-    (pos == buf.len()).then_some(out)
+    Some(out)
+}
+
+fn read_str<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    let len = usize::try_from(read_uvarint(buf, pos)?).ok()?;
+    let end = pos.checked_add(len)?;
+    let s = std::str::from_utf8(buf.get(*pos..end)?).ok()?;
+    *pos = end;
+    Some(s)
+}
+
+fn encode_ag_unit_bin(unit: &AntigravityDbCacheUnit) -> Vec<u8> {
+    let mut out = Vec::with_capacity(unit.candidates.len() * 64 + unit.models.len() * 24 + 32);
+    out.push(AG_UNIT_BIN_VERSION);
+    match unit.project.as_deref() {
+        Some(p) => {
+            out.push(1);
+            write_uvarint(p.len() as u64, &mut out);
+            out.extend_from_slice(p.as_bytes());
+        }
+        None => out.push(0),
+    }
+
+    write_uvarint(unit.models.len() as u64, &mut out);
+    for (&mid, name) in &unit.models {
+        write_uvarint(mid, &mut out);
+        match name.as_deref() {
+            Some(s) => {
+                out.push(1);
+                write_uvarint(s.len() as u64, &mut out);
+                out.extend_from_slice(s.as_bytes());
+            }
+            None => out.push(0),
+        }
+    }
+
+    encode_records_into(
+        unit.candidates.iter().map(|c| &c.record),
+        unit.candidates.len(),
+        &mut out,
+    );
+
+    for cand in &unit.candidates {
+        write_uvarint(cand.model_id, &mut out);
+        out.push(cand.model_quality);
+        out.push(cand.timestamp_quality);
+        write_uvarint(cand.keys.len() as u64, &mut out);
+        for k in &cand.keys {
+            write_uvarint(k.len() as u64, &mut out);
+            out.extend_from_slice(k.as_bytes());
+        }
+    }
+    out
+}
+
+fn decode_ag_unit_bin(buf: &[u8]) -> Option<AntigravityDbCacheUnit> {
+    if buf.first() != Some(&AG_UNIT_BIN_VERSION) {
+        return None;
+    }
+    let mut pos = 1usize;
+    let project = match *buf.get(pos)? {
+        0 => {
+            pos += 1;
+            None
+        }
+        1 => {
+            pos += 1;
+            Some(read_str(buf, &mut pos)?.to_string())
+        }
+        _ => return None,
+    };
+
+    let model_count = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
+    if model_count > MAX_DECODE_ITEMS || model_count > buf.len().saturating_sub(pos) {
+        return None;
+    }
+    let mut models = HashMap::with_capacity(model_count);
+    for _ in 0..model_count {
+        let mid = read_uvarint(buf, &mut pos)?;
+        let name = match *buf.get(pos)? {
+            0 => {
+                pos += 1;
+                None
+            }
+            1 => {
+                pos += 1;
+                Some(read_str(buf, &mut pos)?.to_string())
+            }
+            _ => return None,
+        };
+        models.insert(mid, name);
+    }
+
+    let records = decode_records_from(buf, &mut pos)?;
+    let mut candidates = Vec::with_capacity(records.len());
+    for record in records {
+        let model_id = read_uvarint(buf, &mut pos)?;
+        let model_quality = *buf.get(pos)?;
+        let timestamp_quality = *buf.get(pos + 1)?;
+        pos += 2;
+        let key_count = usize::try_from(read_uvarint(buf, &mut pos)?).ok()?;
+        if key_count > MAX_DECODE_ITEMS || key_count > buf.len().saturating_sub(pos) {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(key_count);
+        for _ in 0..key_count {
+            keys.push(read_str(buf, &mut pos)?.to_string());
+        }
+        candidates.push(AntigravityCandidate {
+            record,
+            model_id,
+            model_quality,
+            keys,
+            timestamp_quality,
+        });
+    }
+
+    (pos == buf.len()).then_some(AntigravityDbCacheUnit {
+        candidates,
+        models,
+        project,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -375,7 +511,7 @@ impl UsageSqlCache {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -16384;",
+             PRAGMA cache_size = -4096;",
         )?;
 
         let version: u32 = conn
@@ -402,7 +538,7 @@ impl UsageSqlCache {
                 fingerprint TEXT,
                 codex_state_json TEXT,
                 pi_state_json TEXT,
-                ag_unit_json TEXT,
+                ag_unit_blob BLOB,
                 records_blob BLOB NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );",
@@ -414,7 +550,7 @@ impl UsageSqlCache {
     pub fn load_all_entries(&self) -> rusqlite::Result<HashMap<String, CachedFileEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT key, provider, file_size, mtime_ms, next_offset, scanned_since_ms, guard_hash,
-                    fingerprint, codex_state_json, pi_state_json, ag_unit_json,
+                    fingerprint, codex_state_json, pi_state_json, ag_unit_blob,
                     records_blob, updated_at_ms
              FROM cached_files",
         )?;
@@ -434,7 +570,14 @@ impl UsageSqlCache {
             let fingerprint: Option<String> = row.get(7)?;
             let codex_state_json: Option<String> = row.get(8)?;
             let pi_state_json: Option<String> = row.get(9)?;
-            let ag_unit_json: Option<String> = row.get(10)?;
+            let ag_unit = match row.get_ref(10)?.as_bytes_or_null() {
+                Ok(Some(blob)) => match decode_ag_unit_bin(blob) {
+                    Some(unit) => Some(unit),
+                    None => continue,
+                },
+                Ok(None) => None,
+                Err(_) => continue,
+            };
             let Ok(records_blob) = row.get_ref(11)?.as_bytes() else {
                 continue;
             };
@@ -448,9 +591,6 @@ impl UsageSqlCache {
             let pi_state = pi_state_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<PiScanState>(s).ok());
-            let ag_unit = ag_unit_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<AntigravityDbCacheUnit>(s).ok());
 
             map.insert(
                 key.clone(),
@@ -497,7 +637,7 @@ impl UsageSqlCache {
             let mut stmt = tx.prepare(
                 "INSERT INTO cached_files (
                     key, provider, file_size, mtime_ms, next_offset, scanned_since_ms, guard_hash,
-                    fingerprint, codex_state_json, pi_state_json, ag_unit_json,
+                    fingerprint, codex_state_json, pi_state_json, ag_unit_blob,
                     records_blob, updated_at_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(key) DO UPDATE SET
@@ -510,7 +650,7 @@ impl UsageSqlCache {
                     fingerprint = excluded.fingerprint,
                     codex_state_json = excluded.codex_state_json,
                     pi_state_json = excluded.pi_state_json,
-                    ag_unit_json = excluded.ag_unit_json,
+                    ag_unit_blob = excluded.ag_unit_blob,
                     records_blob = excluded.records_blob,
                     updated_at_ms = excluded.updated_at_ms",
             )?;
@@ -524,10 +664,7 @@ impl UsageSqlCache {
                     .pi_state
                     .as_ref()
                     .and_then(|s| serde_json::to_string(s).ok());
-                let ag_unit_json = entry
-                    .ag_unit
-                    .as_ref()
-                    .and_then(|s| serde_json::to_string(s).ok());
+                let ag_unit_blob = entry.ag_unit.as_ref().map(encode_ag_unit_bin);
                 stmt.execute(params![
                     entry.key,
                     entry.provider.id(),
@@ -539,7 +676,7 @@ impl UsageSqlCache {
                     entry.fingerprint,
                     codex_state_json,
                     pi_state_json,
-                    ag_unit_json,
+                    ag_unit_blob,
                     records_blob,
                     entry.updated_at_ms,
                 ])?;
@@ -575,7 +712,7 @@ impl UsageSqlCache {
         };
         let cutoff = now_ms.saturating_sub(i64::from(days) * DAY_MS);
         let mut deleted_keys = Vec::new();
-        let mut dirty_entries = Vec::new();
+        let mut dirty_keys = Vec::new();
 
         for (key, entry) in entries.iter_mut() {
             let before_rec = entry.records.len();
@@ -602,7 +739,7 @@ impl UsageSqlCache {
                 deleted_keys.push(key.clone());
             } else if changed {
                 entry.scanned_since_ms = entry.scanned_since_ms.max(cutoff);
-                dirty_entries.push(entry.clone());
+                dirty_keys.push(key.clone());
             }
         }
 
@@ -612,8 +749,8 @@ impl UsageSqlCache {
         if !deleted_keys.is_empty() {
             self.delete_keys(&deleted_keys)?;
         }
-        if !dirty_entries.is_empty() {
-            self.upsert_batch(&dirty_entries)?;
+        if !dirty_keys.is_empty() {
+            self.upsert_keys(&dirty_keys, entries)?;
         }
         Ok(())
     }
@@ -941,7 +1078,44 @@ mod tests {
         assert!(decode_records_bin(&[]).is_none());
         assert!(decode_records_bin(&[99, 0, 0]).is_none());
         assert!(decode_records_bin(&encoded[..encoded.len() - 3]).is_none());
-        // Huge claimed string count rejected without huge allocation
         assert!(decode_records_bin(&[1, 0xff, 0xff, 0xff, 0xff, 0x0f]).is_none());
+    }
+
+    #[test]
+    fn ag_unit_binary_codec_roundtrips_and_rejects_corrupt_blobs() {
+        let mut models = HashMap::new();
+        models.insert(1, Some("claude-opus-4-6".to_string()));
+        models.insert(2, None);
+        let unit = AntigravityDbCacheUnit {
+            candidates: vec![AntigravityCandidate {
+                record: sample_record(1_795_000_000_000),
+                model_id: 1,
+                model_quality: 2,
+                keys: vec!["k-a".into(), "k-b".into()],
+                timestamp_quality: 3,
+            }],
+            models,
+            project: Some("/Users/dev/ag-proj".into()),
+        };
+
+        let encoded = encode_ag_unit_bin(&unit);
+        let decoded = decode_ag_unit_bin(&encoded).expect("decode valid ag unit");
+        assert_eq!(decoded.project.as_deref(), Some("/Users/dev/ag-proj"));
+        assert_eq!(decoded.models.len(), 2);
+        assert_eq!(
+            decoded.models.get(&1).and_then(|v| v.as_deref()),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(decoded.models.get(&2), Some(&None));
+        assert_eq!(decoded.candidates.len(), 1);
+        assert_eq!(decoded.candidates[0].model_id, 1);
+        assert_eq!(decoded.candidates[0].model_quality, 2);
+        assert_eq!(decoded.candidates[0].timestamp_quality, 3);
+        assert_eq!(decoded.candidates[0].keys, vec!["k-a", "k-b"]);
+        assert_eq!(decoded.candidates[0].record.timestamp_ms, 1_795_000_000_000);
+
+        assert!(decode_ag_unit_bin(&[]).is_none());
+        assert!(decode_ag_unit_bin(&[99, 0]).is_none());
+        assert!(decode_ag_unit_bin(&encoded[..encoded.len() - 2]).is_none());
     }
 }
