@@ -1,9 +1,9 @@
 use chrono::{Duration, TimeZone, Utc};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use super::format::{HOUR_MS, LocalDayCache, month_key, parse_ymd, shorten_home_path};
+use super::format::{HOUR_MS, LocalDayCache, parse_ymd, shorten_home_path};
 use super::pricing::{
     CostSource, ModelRate, RateTable, price_and_savings_with_rate, resolve_effective_rate,
 };
@@ -15,57 +15,28 @@ use super::types::{
     UNASSIGNED_PROJECT_KEY, UsageBucket, UsageProviderKind, UsageRecord, UsageSpeed,
     UsageTokenTotals, UsageWindow,
 };
+use super::{FxHashMap, FxHashSet};
 
-#[derive(Default)]
-struct FxHasher(u64);
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for c in chunks {
-            let word = u64::from_ne_bytes(*c);
-            h = (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rem.iter().enumerate() {
-                tail |= u64::from(b) << (i * 8);
-            }
-            h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        self.0 = h;
+#[inline]
+fn fast_trim(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return s;
     }
-
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    if bytes[0] > b' '
+        && bytes[bytes.len() - 1] > b' '
+        && bytes[0] < 0x80
+        && bytes[bytes.len() - 1] < 0x80
+    {
+        return s;
     }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
+    s.trim()
 }
 
-type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-type FxHashSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
+fn cached_home_dir() -> Option<&'static Path> {
+    static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    HOME.get_or_init(dirs::home_dir).as_deref()
+}
 
 pub fn resolve_model_aliases(aliases: &BTreeMap<String, String>) -> HashMap<String, String> {
     let trimmed: HashMap<&str, &str> = aliases
@@ -146,27 +117,138 @@ pub fn merge_usage_copies(held: &UsageRecord, copy: &UsageRecord) -> UsageRecord
 
 const NONE_IDX: u32 = u32::MAX;
 
-#[derive(Default)]
 struct StringPool {
     values: Vec<String>,
     index: FxHashMap<String, u32>,
+    last_id: u32,
+}
+
+impl Default for StringPool {
+    fn default() -> Self {
+        Self {
+            values: Vec::new(),
+            index: FxHashMap::default(),
+            last_id: NONE_IDX,
+        }
+    }
 }
 
 impl StringPool {
     #[inline]
     fn intern(&mut self, s: &str) -> u32 {
-        if let Some(&id) = self.index.get(s) {
-            return id;
+        if self.last_id != NONE_IDX && self.values[self.last_id as usize] == s {
+            return self.last_id;
         }
-        let id = self.values.len() as u32;
-        self.values.push(s.to_string());
-        self.index.insert(s.to_string(), id);
+        let id = if let Some(&id) = self.index.get(s) {
+            id
+        } else {
+            let id = self.values.len() as u32;
+            self.values.push(s.to_string());
+            self.index.insert(s.to_string(), id);
+            id
+        };
+        self.last_id = id;
         id
     }
 
     #[inline]
     fn get(&self, id: u32) -> &str {
         &self.values[id as usize]
+    }
+}
+
+struct BorrowedPool<'a> {
+    values: Vec<&'a str>,
+    index: FxHashMap<&'a str, u32>,
+    last_id: u32,
+}
+
+impl<'a> Default for BorrowedPool<'a> {
+    fn default() -> Self {
+        Self {
+            values: Vec::new(),
+            index: FxHashMap::default(),
+            last_id: NONE_IDX,
+        }
+    }
+}
+
+impl<'a> BorrowedPool<'a> {
+    #[inline]
+    fn intern(&mut self, s: &'a str) -> u32 {
+        if self.last_id != NONE_IDX && self.values[self.last_id as usize] == s {
+            return self.last_id;
+        }
+        let id = if let Some(&id) = self.index.get(s) {
+            id
+        } else {
+            let id = self.values.len() as u32;
+            self.values.push(s);
+            self.index.insert(s, id);
+            id
+        };
+        self.last_id = id;
+        id
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> &'a str {
+        self.values[id as usize]
+    }
+}
+
+enum SmallSessionIds {
+    Inline { ids: [u32; 4], len: u8 },
+    Set(FxHashSet<u32>),
+}
+
+impl Default for SmallSessionIds {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline {
+            ids: [0; 4],
+            len: 0,
+        }
+    }
+}
+
+impl SmallSessionIds {
+    #[inline]
+    fn insert(&mut self, id: u32) {
+        match self {
+            Self::Inline { ids, len } => {
+                let n = *len as usize;
+                for &existing in &ids[..n] {
+                    if existing == id {
+                        return;
+                    }
+                }
+                if n < 4 {
+                    ids[n] = id;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut set = FxHashSet::with_capacity_and_hasher(8, Default::default());
+                    for &existing in ids.iter() {
+                        set.insert(existing);
+                    }
+                    set.insert(id);
+                    *self = Self::Set(set);
+                }
+            }
+            Self::Set(set) => {
+                set.insert(id);
+            }
+        }
+    }
+
+    fn to_strings(&self, pool: &BorrowedPool<'_>) -> Vec<String> {
+        match self {
+            Self::Inline { ids, len } => ids[..*len as usize]
+                .iter()
+                .map(|&id| pool.get(id).to_string())
+                .collect(),
+            Self::Set(set) => set.iter().map(|&id| pool.get(id).to_string()).collect(),
+        }
     }
 }
 
@@ -184,7 +266,7 @@ struct CompactRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct BucketKey {
-    day_idx: u32,
+    period_idx: u32,
     hour_start_ms: Option<i64>,
     provider: UsageProviderKind,
     model_idx: u32,
@@ -201,7 +283,7 @@ struct MutableBucket {
     unpriced_records: u64,
     unpriced_tokens: u64,
     provider_reported_records: u64,
-    sessions: FxHashSet<u32>,
+    sessions: SmallSessionIds,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -219,19 +301,59 @@ pub fn aggregate_records(
     aliases: &HashMap<String, String>,
     project_resolver: &mut ProjectRootResolver,
 ) -> Vec<UsageBucket> {
-    let mut buckets: FxHashMap<BucketKey, MutableBucket> = FxHashMap::default();
-    let mut seen: FxHashMap<(UsageProviderKind, &str), (BucketKey, CompactRecord)> =
-        FxHashMap::default();
-    let mut day_cache = LocalDayCache::default();
+    let hourly_bounds = match (window.since_time_ms, window.until_time_ms) {
+        (Some(s), Some(u)) if window.resolution == ChartResolution::Hour => Some((s, u)),
+        _ => None,
+    };
 
-    let mut day_pool = StringPool::default();
+    let (coarse_min_ms, coarse_max_ms) = if let Some((s, u)) = hourly_bounds {
+        (s, u)
+    } else {
+        let cmin = parse_ymd(&window.since_day)
+            .and_then(|d| (d - Duration::days(1)).and_hms_opt(0, 0, 0))
+            .map(|dt| Utc.from_utc_datetime(&dt).timestamp_millis())
+            .unwrap_or(i64::MIN);
+        let cmax = parse_ymd(&window.until_day)
+            .and_then(|d| (d + Duration::days(2)).and_hms_opt(0, 0, 0))
+            .map(|dt| Utc.from_utc_datetime(&dt).timestamp_millis())
+            .unwrap_or(i64::MAX);
+        (cmin, cmax)
+    };
+
+    let mut in_win_total = 0usize;
+    let mut in_win_dedupe = 0usize;
+    for raw in records {
+        if raw.timestamp_ms >= coarse_min_ms && raw.timestamp_ms < coarse_max_ms {
+            in_win_total += 1;
+            if raw.dedupe_key.is_some() {
+                in_win_dedupe += 1;
+            }
+        }
+    }
+    if in_win_total == 0 {
+        return Vec::new();
+    }
+
+    let mut buckets: FxHashMap<BucketKey, MutableBucket> = FxHashMap::with_capacity_and_hasher(
+        (in_win_total / 8).clamp(16, 16384),
+        Default::default(),
+    );
+    let mut seen: FxHashMap<(UsageProviderKind, &str), (BucketKey, CompactRecord)> =
+        if in_win_dedupe > 0 {
+            FxHashMap::with_capacity_and_hasher(in_win_dedupe, Default::default())
+        } else {
+            FxHashMap::default()
+        };
+    let mut day_cache = LocalDayCache::default();
+    let mut day_in_window: Vec<u8> = Vec::new();
+
     let mut model_pool = StringPool::default();
     let mut proj_pool = StringPool::default();
-    let mut sess_pool = StringPool::default();
+    let mut sess_pool = BorrowedPool::default();
     let mut raw_proj_map: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut last_raw_proj: Option<(&str, u32)> = None;
     let mut rate_memo: FxHashMap<RateCacheKey, (Option<&ModelRate>, bool)> = FxHashMap::default();
 
-    // Pre-compute alias targets once per distinct alias (tiny map) so inner loop avoids String allocs.
     let mut alias_targets: FxHashMap<&str, (u32, u32, u32)> = FxHashMap::default();
     let has_aliases = !aliases.is_empty();
     if has_aliases {
@@ -253,68 +375,67 @@ pub fn aggregate_records(
         }
     }
 
-    let hourly_bounds = match (window.since_time_ms, window.until_time_ms) {
-        (Some(s), Some(u)) if window.resolution == ChartResolution::Hour => Some((s, u)),
-        _ => None,
-    };
-
-    let (coarse_min_ms, coarse_max_ms) = if let Some((s, u)) = hourly_bounds {
-        (s, u)
-    } else {
-        let cmin = parse_ymd(&window.since_day)
-            .and_then(|d| (d - Duration::days(1)).and_hms_opt(0, 0, 0))
-            .map(|dt| Utc.from_utc_datetime(&dt).timestamp_millis())
-            .unwrap_or(i64::MIN);
-        let cmax = parse_ymd(&window.until_day)
-            .and_then(|d| (d + Duration::days(2)).and_hms_opt(0, 0, 0))
-            .map(|dt| Utc.from_utc_datetime(&dt).timestamp_millis())
-            .unwrap_or(i64::MAX);
-        (cmin, cmax)
-    };
+    let resolution = window.resolution;
+    let since_day = window.since_day.as_str();
+    let until_day = window.until_day.as_str();
 
     for raw in records {
         if raw.timestamp_ms < coarse_min_ms || raw.timestamp_ms >= coarse_max_ms {
             continue;
         }
 
-        let (day_idx, hour_start_ms) = if let Some((since_ms, until_ms)) = hourly_bounds {
+        let (period_idx, hour_start_ms) = if let Some((since_ms, until_ms)) = hourly_bounds {
             if raw.timestamp_ms < since_ms || raw.timestamp_ms >= until_ms {
                 continue;
             }
             let hour_idx = (raw.timestamp_ms - since_ms).div_euclid(HOUR_MS);
             let h_start = since_ms + hour_idx * HOUR_MS;
-            let day_str = day_cache.day_for_ms(h_start);
-            (day_pool.intern(day_str), Some(h_start))
+            (day_cache.day_idx_for_ms(h_start), Some(h_start))
         } else {
-            let actual_day = day_cache.day_for_ms(raw.timestamp_ms);
-            if actual_day < window.since_day.as_str() || actual_day > window.until_day.as_str() {
+            let d_idx = day_cache.day_idx_for_ms(raw.timestamp_ms);
+            let d_pos = d_idx as usize;
+            if d_pos >= day_in_window.len() {
+                day_in_window.resize(d_pos + 1, 0);
+            }
+            let flag = day_in_window[d_pos];
+            let inside = if flag != 0 {
+                flag == 2
+            } else {
+                let actual_day = day_cache.day_str(d_idx);
+                let ok = actual_day >= since_day && actual_day <= until_day;
+                day_in_window[d_pos] = if ok { 2 } else { 1 };
+                ok
+            };
+            if !inside {
                 continue;
             }
-            let d_idx = match window.resolution {
-                ChartResolution::Hour | ChartResolution::Day => day_pool.intern(actual_day),
-                ChartResolution::Week => {
-                    let w = day_cache.week_for_ms(raw.timestamp_ms);
-                    day_pool.intern(&w)
-                }
-                ChartResolution::Month => {
-                    let m = month_key(actual_day);
-                    day_pool.intern(&m)
-                }
+            let p_idx = match resolution {
+                ChartResolution::Hour | ChartResolution::Day => d_idx,
+                ChartResolution::Week => day_cache.week_idx_for_day(d_idx),
+                ChartResolution::Month => day_cache.month_idx_for_day(d_idx),
             };
-            (d_idx, None)
+            (p_idx, None)
         };
 
         let project_idx = match raw.project.as_deref() {
             Some(raw_p) => {
-                let trimmed = raw_p.trim();
-                if trimmed.is_empty() {
-                    NONE_IDX
-                } else if let Some(&id) = raw_proj_map.get(trimmed) {
-                    id
+                if let Some((prev_p, prev_id)) = last_raw_proj
+                    && prev_p == raw_p
+                {
+                    prev_id
                 } else {
-                    let resolved = project_resolver.resolve(trimmed);
-                    let id = proj_pool.intern(&resolved);
-                    raw_proj_map.insert(trimmed, id);
+                    let trimmed = fast_trim(raw_p);
+                    let id = if trimmed.is_empty() {
+                        NONE_IDX
+                    } else if let Some(&id) = raw_proj_map.get(trimmed) {
+                        id
+                    } else {
+                        let resolved = project_resolver.resolve(trimmed);
+                        let id = proj_pool.intern(&resolved);
+                        raw_proj_map.insert(trimmed, id);
+                        id
+                    };
+                    last_raw_proj = Some((raw_p, id));
                     id
                 }
             }
@@ -322,7 +443,7 @@ pub fn aggregate_records(
         };
 
         let (model_idx, rate_model_idx, raw_model_idx) = if has_aliases
-            && let Some(&(dst_idx, ag_rm, pi_rm)) = alias_targets.get(raw.model.trim())
+            && let Some(&(dst_idx, ag_rm, pi_rm)) = alias_targets.get(fast_trim(&raw.model))
         {
             let rm_idx = match raw.provider {
                 UsageProviderKind::Antigravity => ag_rm,
@@ -358,7 +479,7 @@ pub fn aggregate_records(
         };
 
         let bkey = BucketKey {
-            day_idx,
+            period_idx,
             hour_start_ms,
             provider: raw.provider,
             model_idx,
@@ -442,26 +563,30 @@ pub fn aggregate_records(
 
     buckets
         .into_iter()
-        .map(|(k, b)| UsageBucket {
-            day: day_pool.get(k.day_idx).to_string(),
-            hour_start_ms: k.hour_start_ms,
-            provider: k.provider,
-            model: model_pool.get(k.model_idx).to_string(),
-            project: (k.project_idx != NONE_IDX).then(|| proj_pool.get(k.project_idx).to_string()),
-            totals: b.totals,
-            cost_usd: b.cost_usd,
-            cache_savings_usd: b.cache_savings_usd,
-            category_cost: b.category_cost,
-            speed_cost: b.speed_cost,
-            records: b.records,
-            unpriced_records: b.unpriced_records,
-            unpriced_tokens: b.unpriced_tokens,
-            provider_reported_records: b.provider_reported_records,
-            sessions: b
-                .sessions
-                .into_iter()
-                .map(|id| sess_pool.get(id).to_string())
-                .collect(),
+        .map(|(k, b)| {
+            let day = match resolution {
+                ChartResolution::Hour | ChartResolution::Day => day_cache.day_str(k.period_idx),
+                ChartResolution::Week => day_cache.week_str(k.period_idx),
+                ChartResolution::Month => day_cache.month_str(k.period_idx),
+            };
+            UsageBucket {
+                day: day.to_string(),
+                hour_start_ms: k.hour_start_ms,
+                provider: k.provider,
+                model: model_pool.get(k.model_idx).to_string(),
+                project: (k.project_idx != NONE_IDX)
+                    .then(|| proj_pool.get(k.project_idx).to_string()),
+                totals: b.totals,
+                cost_usd: b.cost_usd,
+                cache_savings_usd: b.cache_savings_usd,
+                category_cost: b.category_cost,
+                speed_cost: b.speed_cost,
+                records: b.records,
+                unpriced_records: b.unpriced_records,
+                unpriced_tokens: b.unpriced_tokens,
+                provider_reported_records: b.provider_reported_records,
+                sessions: b.sessions.to_strings(&sess_pool),
+            }
         })
         .collect()
 }
@@ -507,7 +632,7 @@ fn accumulate_into_buckets<'a>(
         unpriced_records: 0,
         unpriced_tokens: 0,
         provider_reported_records: 0,
-        sessions: FxHashSet::default(),
+        sessions: SmallSessionIds::default(),
     });
 
     bucket.totals.add_assign(rec.totals);
@@ -745,8 +870,7 @@ where
             .then_with(|| a.provider.cmp(&b.provider))
     });
 
-    let home_dir = dirs::home_dir();
-    let home_str = home_dir.as_deref().and_then(|p| p.to_str());
+    let home_str = cached_home_dir().and_then(|p| p.to_str());
 
     let mut basename_counts: FxHashMap<&str, usize> = FxHashMap::default();
     for &pk in by_project.keys() {

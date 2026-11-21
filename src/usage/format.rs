@@ -1,6 +1,7 @@
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
+use super::FxHashMap;
 use super::types::{ChartResolution, UsageWindow, WindowPreset};
 
 pub const HOUR_MS: i64 = 3_600_000;
@@ -220,33 +221,130 @@ pub fn local_day_string(timestamp_ms: i64) -> String {
     }
 }
 
-#[derive(Default)]
 pub struct LocalDayCache {
-    slot_days: HashMap<i64, String>,
-    week_days: HashMap<String, String>,
+    slot_to_day: FxHashMap<i64, u32>,
+    days: Vec<String>,
+    day_to_idx: FxHashMap<String, u32>,
+    day_to_week: Vec<u32>,
+    weeks: Vec<String>,
+    week_to_idx: FxHashMap<String, u32>,
+    day_to_month: Vec<u32>,
+    months: Vec<String>,
+    month_to_idx: FxHashMap<String, u32>,
+    last_slot: i64,
+    last_day_idx: u32,
+}
+
+impl Default for LocalDayCache {
+    fn default() -> Self {
+        Self {
+            slot_to_day: FxHashMap::default(),
+            days: Vec::new(),
+            day_to_idx: FxHashMap::default(),
+            day_to_week: Vec::new(),
+            weeks: Vec::new(),
+            week_to_idx: FxHashMap::default(),
+            day_to_month: Vec::new(),
+            months: Vec::new(),
+            month_to_idx: FxHashMap::default(),
+            last_slot: i64::MIN,
+            last_day_idx: u32::MAX,
+        }
+    }
 }
 
 impl LocalDayCache {
-    pub fn day_for_ms(&mut self, timestamp_ms: i64) -> &str {
+    #[inline]
+    pub fn day_idx_for_ms(&mut self, timestamp_ms: i64) -> u32 {
         let slot = timestamp_ms.div_euclid(900_000);
-        self.slot_days
-            .entry(slot)
-            .or_insert_with(|| local_day_string(timestamp_ms))
-            .as_str()
+        if self.last_day_idx != u32::MAX && self.last_slot == slot {
+            return self.last_day_idx;
+        }
+        let idx = if let Some(&cached) = self.slot_to_day.get(&slot) {
+            cached
+        } else {
+            let day = local_day_string(timestamp_ms);
+            let id = if let Some(&existing) = self.day_to_idx.get(&day) {
+                existing
+            } else {
+                let id = self.days.len() as u32;
+                self.day_to_idx.insert(day.clone(), id);
+                self.days.push(day);
+                self.day_to_week.push(u32::MAX);
+                self.day_to_month.push(u32::MAX);
+                id
+            };
+            self.slot_to_day.insert(slot, id);
+            id
+        };
+        self.last_slot = slot;
+        self.last_day_idx = idx;
+        idx
     }
 
-    pub fn week_for_ms(&mut self, timestamp_ms: i64) -> String {
-        let slot = timestamp_ms.div_euclid(900_000);
-        let day = self
-            .slot_days
-            .entry(slot)
-            .or_insert_with(|| local_day_string(timestamp_ms));
-        if let Some(week) = self.week_days.get(day.as_str()) {
-            return week.clone();
+    #[inline]
+    pub fn day_str(&self, day_idx: u32) -> &str {
+        &self.days[day_idx as usize]
+    }
+
+    #[inline]
+    pub fn day_for_ms(&mut self, timestamp_ms: i64) -> &str {
+        let idx = self.day_idx_for_ms(timestamp_ms);
+        &self.days[idx as usize]
+    }
+
+    #[inline]
+    pub fn week_idx_for_day(&mut self, day_idx: u32) -> u32 {
+        let cached = self.day_to_week[day_idx as usize];
+        if cached != u32::MAX {
+            return cached;
         }
-        let week = week_start_day(day.as_str());
-        self.week_days.insert(day.clone(), week.clone());
-        week
+        let week = week_start_day(&self.days[day_idx as usize]);
+        let wid = if let Some(&existing) = self.week_to_idx.get(&week) {
+            existing
+        } else {
+            let wid = self.weeks.len() as u32;
+            self.week_to_idx.insert(week.clone(), wid);
+            self.weeks.push(week);
+            wid
+        };
+        self.day_to_week[day_idx as usize] = wid;
+        wid
+    }
+
+    #[inline]
+    pub fn week_str(&self, week_idx: u32) -> &str {
+        &self.weeks[week_idx as usize]
+    }
+
+    pub fn week_for_ms(&mut self, timestamp_ms: i64) -> &str {
+        let day_idx = self.day_idx_for_ms(timestamp_ms);
+        let wid = self.week_idx_for_day(day_idx);
+        &self.weeks[wid as usize]
+    }
+
+    #[inline]
+    pub fn month_idx_for_day(&mut self, day_idx: u32) -> u32 {
+        let cached = self.day_to_month[day_idx as usize];
+        if cached != u32::MAX {
+            return cached;
+        }
+        let m = month_key(&self.days[day_idx as usize]);
+        let mid = if let Some(&existing) = self.month_to_idx.get(m) {
+            existing
+        } else {
+            let mid = self.months.len() as u32;
+            self.month_to_idx.insert(m.to_string(), mid);
+            self.months.push(m.to_string());
+            mid
+        };
+        self.day_to_month[day_idx as usize] = mid;
+        mid
+    }
+
+    #[inline]
+    pub fn month_str(&self, month_idx: u32) -> &str {
+        &self.months[month_idx as usize]
     }
 }
 
@@ -348,12 +446,8 @@ pub fn week_start_day(day: &str) -> String {
         .to_string()
 }
 
-pub fn month_key(day: &str) -> String {
-    if day.len() >= 7 {
-        day[..7].to_string()
-    } else {
-        day.to_string()
-    }
+pub fn month_key(day: &str) -> &str {
+    day.get(..7).unwrap_or(day)
 }
 
 pub fn enumerate_days(since_day: &str, until_day: &str) -> Vec<String> {
