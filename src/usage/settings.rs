@@ -396,17 +396,21 @@ impl AppSettings {
             }
         }
 
-        let clean_overrides: BTreeMap<String, ModelPriceOverride> =
-            std::mem::take(&mut self.price_overrides)
-                .into_iter()
-                .filter_map(|(k, v)| {
-                    let key = k.trim();
-                    (!key.is_empty() && v.is_valid()).then(|| (key.to_string(), v))
-                })
-                .collect();
+        let raw_overrides = std::mem::take(&mut self.price_overrides);
+        let mut clean_overrides: BTreeMap<String, ModelPriceOverride> = BTreeMap::new();
+        for (k, v) in raw_overrides {
+            let trimmed = k.trim();
+            if trimmed.is_empty() || !v.is_valid() {
+                continue;
+            }
+            let norm = trimmed.to_ascii_lowercase();
+            if trimmed == norm || !clean_overrides.contains_key(&norm) {
+                clean_overrides.insert(norm, v);
+            }
+        }
         self.price_overrides = clean_overrides;
 
-        let clean_aliases: BTreeMap<String, String> = std::mem::take(&mut self.model_aliases)
+        let raw_aliases: BTreeMap<String, String> = std::mem::take(&mut self.model_aliases)
             .into_iter()
             .filter_map(|(k, v)| {
                 let key = k.trim();
@@ -415,7 +419,11 @@ impl AppSettings {
                     .then(|| (key.to_string(), val.to_string()))
             })
             .collect();
-        self.model_aliases = clean_aliases;
+        let acyclic_keys = crate::usage::aggregate::resolve_model_aliases(&raw_aliases);
+        self.model_aliases = raw_aliases
+            .into_iter()
+            .filter(|(k, _)| acyclic_keys.contains_key(k))
+            .collect();
     }
 
     pub fn load() -> Self {
@@ -843,8 +851,26 @@ mod tests {
 
         settings.custom_since_day = Some("0026-01-01".into());
         settings.custom_until_day = Some("2026-03-01".into());
+        settings.price_overrides.insert(
+            "GOOD-MODEL".into(),
+            ModelPriceOverride {
+                input_per_million: 9.0,
+                output_per_million: 9.0,
+                cache_read_per_million: None,
+                cache_write_per_million: None,
+            },
+        );
+        settings.model_aliases.insert("c1".into(), "c2".into());
+        settings.model_aliases.insert("c2".into(), "c1".into());
         settings.sanitize();
         assert_eq!(settings.custom_since_day, None);
         assert_eq!(settings.custom_until_day.as_deref(), Some("2026-03-01"));
+        assert_eq!(settings.price_overrides.len(), 1);
+        assert_eq!(
+            settings.price_overrides["good-model"].input_per_million,
+            1.0
+        );
+        assert!(!settings.model_aliases.contains_key("c1"));
+        assert!(!settings.model_aliases.contains_key("c2"));
     }
 }

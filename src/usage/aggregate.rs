@@ -84,37 +84,6 @@ fn valid_reported_cost(cost: Option<f64>) -> Option<f64> {
     cost.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-pub fn merge_usage_copies(held: &UsageRecord, copy: &UsageRecord) -> UsageRecord {
-    let a = held.totals;
-    let b = copy.totals;
-    let reported_cost_usd = match (
-        valid_reported_cost(held.reported_cost_usd),
-        valid_reported_cost(copy.reported_cost_usd),
-    ) {
-        (Some(x), Some(y)) => Some(x.max(y)),
-        (a, b) => a.or(b),
-    };
-    let mut merged = held.clone();
-    if merged.session_id.is_empty() && !copy.session_id.is_empty() {
-        merged.session_id = copy.session_id.clone();
-    }
-    if merged.project.is_none() && copy.project.is_some() {
-        merged.project = copy.project.clone();
-    }
-    merged.cache_creation_1h_tokens = held
-        .cache_creation_1h_tokens
-        .max(copy.cache_creation_1h_tokens);
-    merged.totals = UsageTokenTotals {
-        uncached_input_tokens: a.uncached_input_tokens.max(b.uncached_input_tokens),
-        cached_input_tokens: a.cached_input_tokens.max(b.cached_input_tokens),
-        cache_creation_tokens: a.cache_creation_tokens.max(b.cache_creation_tokens),
-        output_tokens: a.output_tokens.max(b.output_tokens),
-        reasoning_tokens: a.reasoning_tokens.max(b.reasoning_tokens),
-    };
-    merged.reported_cost_usd = reported_cost_usd;
-    merged
-}
-
 const NONE_IDX: u32 = u32::MAX;
 
 struct StringPool {

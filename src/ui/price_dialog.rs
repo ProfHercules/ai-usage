@@ -30,8 +30,9 @@ impl PriceDialogForm {
         self.open = true;
         self.error = None;
         let name = model_name.unwrap_or("").trim();
+        let norm_key = name.to_ascii_lowercase();
         self.model = TextEdit::new(name);
-        if let Some(ov) = overrides.get(name) {
+        if let Some(ov) = overrides.get(&norm_key).or_else(|| overrides.get(name)) {
             self.input_per_m = TextEdit::new(format!("{}", ov.input_per_million));
             self.output_per_m = TextEdit::new(format!("{}", ov.output_per_million));
             self.cache_read_per_m = TextEdit::new(
@@ -77,7 +78,9 @@ impl PriceDialogForm {
                         ));
                     }
                     if !visited.insert(cursor) {
-                        break;
+                        return Err(format!(
+                            "Alias cycle detected: {a} points into an existing cycle."
+                        ));
                     }
                     cursor = next;
                 }
@@ -274,13 +277,12 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                                     s.settings.model_aliases.remove(&model);
                                 }
                             }
-                            match price {
-                                Some(ov) => {
-                                    s.settings.price_overrides.insert(model.clone(), ov);
-                                }
-                                None => {
-                                    s.settings.price_overrides.remove(&model);
-                                }
+                            let override_key = model.to_ascii_lowercase();
+                            s.settings
+                                .price_overrides
+                                .retain(|k, _| !k.eq_ignore_ascii_case(&override_key));
+                            if let Some(ov) = price {
+                                s.settings.price_overrides.insert(override_key, ov);
                             }
                             s.save_settings_if_live();
                             s.price_form.error = None;
@@ -436,6 +438,16 @@ mod tests {
         };
         let err = form.parse_submission(&aliases).unwrap_err();
         assert!(err.contains("cycle"), "unexpected error: {err}");
+
+        let mut pre_cycle = BTreeMap::new();
+        pre_cycle.insert("b".to_string(), "c".to_string());
+        pre_cycle.insert("c".to_string(), "b".to_string());
+        let into_cycle = PriceDialogForm {
+            model: TextEdit::new("a"),
+            alias_target: TextEdit::new("b"),
+            ..Default::default()
+        };
+        assert!(into_cycle.parse_submission(&pre_cycle).is_err());
 
         form.alias_target = TextEdit::new("claude-opus-4-6");
         form.input_per_m = TextEdit::new("5.0");

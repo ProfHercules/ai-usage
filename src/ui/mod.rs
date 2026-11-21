@@ -638,7 +638,13 @@ impl UsageApp {
         self.scan_active_provider = None;
         self.sync_tray();
         if let Some(ref scanner) = self.scanner {
-            scanner.scan_now(self.active_scan_id, fetch_rates, false);
+            if !scanner.scan_now(self.active_scan_id, fetch_rates, false) {
+                self.is_scanning = false;
+                self.sync_tray();
+            }
+        } else {
+            self.is_scanning = false;
+            self.sync_tray();
         }
     }
 
@@ -681,16 +687,19 @@ impl UsageApp {
         }
 
         if let Some(snap) = snapshot {
-            state.view = snap.view;
             state.earliest_record_ms = snap.earliest_record_ms;
             state.providers_with_data = snap.providers_with_data;
-            state.applied_query_gen = state.applied_query_gen.max(snap.query_gen);
             if snap.has_records {
                 state.has_hydrated_data = true;
             }
-            tx.instant();
-            changed = true;
-            tray_dirty = true;
+            if snap.query_gen >= state.pending_query_gen {
+                state.view = snap.view;
+                state.applied_query_gen = state.applied_query_gen.max(snap.query_gen);
+                state.reconcile_selected_model();
+                tx.instant();
+                changed = true;
+                tray_dirty = true;
+            }
         }
 
         if let Some(done) = completed {
@@ -817,12 +826,27 @@ impl UsageApp {
         self.sync_tray();
     }
 
+    fn reconcile_selected_model(&mut self) {
+        if let Some((prov, ref model_name)) = self.selected_model
+            && !self
+                .view
+                .merged
+                .models
+                .iter()
+                .any(|m| m.provider == prov && m.model == *model_name)
+        {
+            self.selected_model = None;
+            self.modal_chart_hover = None;
+        }
+    }
+
     fn commit_project_selection(&mut self) {
         self.save_settings_if_live();
         self.main_chart_hover = None;
         if !self.demo_mode {
             self.remerge_current_buckets();
         }
+        self.reconcile_selected_model();
         self.recompute();
         self.sync_tray();
     }
@@ -930,6 +954,7 @@ impl UsageApp {
         if !self.demo_mode {
             self.remerge_current_buckets();
         }
+        self.reconcile_selected_model();
         self.recompute();
         self.sync_tray();
     }
@@ -2986,7 +3011,7 @@ pub fn scenes() -> &'static [SceneEntry] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usage::scanner::ScanCompletedMeta;
+    use crate::usage::scanner::{ComputedSnapshot, ScanCompletedMeta};
 
     #[test]
     fn remerge_current_buckets_updates_today_totals_synchronously() {
@@ -3050,5 +3075,46 @@ mod tests {
         assert!(!app.is_scanning);
         assert!(app.has_scanned_once);
         assert_eq!(app.last_refreshed_at_ms, Some(1_795_200_000_000));
+    }
+
+    #[test]
+    fn poll_ignores_stale_query_gen_and_reconciles_missing_selected_model() {
+        let mut app = UsageApp::with_runtime(
+            AppSettings::default(),
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            true,
+        );
+        app.load_demo();
+        let initial_tokens = app.view.merged.total_tokens;
+        let first_model = app.view.merged.models[0].clone();
+        app.selected_model = Some((first_model.provider, first_model.model.clone()));
+
+        app.pending_query_gen = 5;
+        let stale_view = ViewData {
+            merged: MergedUsage::default(),
+            ..app.view.clone()
+        };
+        {
+            let mut mb = app.mailbox.lock().unwrap();
+            mb.snapshot = Some(ComputedSnapshot {
+                query_gen: 4,
+                view: stale_view,
+                earliest_record_ms: app.earliest_record_ms,
+                providers_with_data: app.providers_with_data.clone(),
+                has_records: true,
+            });
+            mb.dirty = true;
+        }
+        let mut tx = Tx::default();
+        let _ = UsageApp::poll(&mut app, 0.0, &mut tx);
+        assert_eq!(app.view.merged.total_tokens, initial_tokens);
+        assert!(app.selected_model.is_some());
+
+        app.settings.hidden_providers.insert(first_model.provider);
+        app.remerge_current_buckets();
+        app.reconcile_selected_model();
+        assert_eq!(app.selected_model, None);
     }
 }

@@ -74,7 +74,9 @@ impl<'a> ProtoIter<'a> {
                 WireValue::Fixed
             }
             2 => {
-                let len = read_varint(self.bytes, &mut self.offset)? as usize;
+                let raw_len = read_varint(self.bytes, &mut self.offset)?;
+                let len =
+                    usize::try_from(raw_len).map_err(|_| "length-delimited field overflow")?;
                 if len > self.bytes.len() - self.offset {
                     return Err("truncated length-delimited field");
                 }
@@ -532,7 +534,10 @@ pub struct AntigravityDiscovery {
 }
 
 pub fn read_antigravity_db_unit(path: &Path) -> Result<AntigravityDbCacheUnit, String> {
-    let fallback_ts = fs::metadata(path).map(|m| file_mtime_ms(&m)).unwrap_or(0);
+    let fallback_ts = fs::metadata(path)
+        .ok()
+        .map(|m| file_mtime_ms(&m))
+        .and_then(validate_timestamp_ms);
     let session_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -557,7 +562,7 @@ fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, Stri
 fn read_database(
     path: &Path,
     session_id: &str,
-    fallback_ts: i64,
+    fallback_ts: Option<i64>,
 ) -> Result<AntigravityDbCacheUnit, String> {
     let conn = Connection::open_with_flags(
         path,
@@ -728,9 +733,17 @@ fn read_database(
                 } else {
                     0
                 };
+                let Some(timestamp_ms) = entry
+                    .timestamp_ms
+                    .or(trajectory_ts)
+                    .or(fallback_ts)
+                    .and_then(validate_timestamp_ms)
+                else {
+                    continue;
+                };
                 let record = UsageRecord {
                     provider: UsageProviderKind::Antigravity,
-                    timestamp_ms: entry.timestamp_ms.or(trajectory_ts).unwrap_or(fallback_ts),
+                    timestamp_ms,
                     model: model.into(),
                     rate_model: None,
                     session_id: session_id.into(),
@@ -1244,6 +1257,24 @@ mod tests {
             .execute_batch("ROLLBACK; PRAGMA locking_mode = NORMAL;")
             .unwrap();
         drop(locker);
+
+        let no_ts_db = dir.join("no_ts.db");
+        {
+            let conn = Connection::open(&no_ts_db).unwrap();
+            conn.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)", [])
+                .unwrap();
+            let mut usage = Vec::new();
+            encode_field_varint(1, 500, &mut usage);
+            encode_field_varint(2, 100, &mut usage);
+            let mut gen_blob = Vec::new();
+            encode_field_bytes(1, b"gemini-4-neon", &mut gen_blob);
+            encode_field_bytes(3, &usage, &mut gen_blob);
+            conn.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&gen_blob])
+                .unwrap();
+        }
+        let unit = read_database(&no_ts_db, "no-ts", None).expect("read db without valid ts");
+        assert!(unit.candidates.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

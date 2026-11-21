@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use crate::usage::format::{normalize_project_path, token_count_f64};
+use crate::usage::format::{normalize_project_path, token_count_f64, validate_timestamp_ms};
 use crate::usage::transcript::expand_home_path;
 use crate::usage::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
 
@@ -115,7 +115,11 @@ pub fn parse_muse_line(line: &str) -> Vec<UsageRecord> {
     let Some(id) = obj.id.as_deref().filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
-    let Some(recorded_at_us) = obj.recorded_at.filter(|&v| v >= 0) else {
+    let Some(timestamp_ms) = obj
+        .recorded_at
+        .filter(|&v| v >= 0)
+        .and_then(|us| validate_timestamp_ms(us / 1_000))
+    else {
         return Vec::new();
     };
     let Some(stream) = obj.stream else {
@@ -183,7 +187,7 @@ pub fn parse_muse_line(line: &str) -> Vec<UsageRecord> {
 
     vec![UsageRecord {
         provider: UsageProviderKind::Muse,
-        timestamp_ms: recorded_at_us / 1_000,
+        timestamp_ms,
         model: model.into(),
         rate_model: None,
         session_id: session_id.into(),
@@ -238,5 +242,10 @@ mod tests {
         assert_eq!(recs[0].totals.output_tokens, 250);
         assert_eq!(recs[0].totals.reasoning_tokens, 100);
         assert_eq!(recs[0].dedupe_key.as_deref(), Some("muse:run-99"));
+
+        let epoch_zero = line.replace("1795000000000000", "0");
+        assert!(parse_muse_line(&epoch_zero).is_empty());
+        let far_future = line.replace("1795000000000000", "9000000000000000000");
+        assert!(parse_muse_line(&far_future).is_empty());
     }
 }

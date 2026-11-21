@@ -489,12 +489,17 @@ fn read_context_tiers(
 }
 
 fn merge_speed_rates(a: &SpeedRates, b: &SpeedRates) -> Option<SpeedRates> {
-    let fast = a.fast.or(b.fast);
-    let ultrafast = a.ultrafast.or(b.ultrafast);
-    if a.standard != b.standard || fast != b.fast.or(fast) || ultrafast != b.ultrafast.or(ultrafast)
-    {
+    if a.standard != b.standard {
         return None;
     }
+    let fast = match (a.fast, b.fast) {
+        (Some(x), Some(y)) if x != y => return None,
+        (x, y) => x.or(y),
+    };
+    let ultrafast = match (a.ultrafast, b.ultrafast) {
+        (Some(x), Some(y)) if x != y => return None,
+        (x, y) => x.or(y),
+    };
     Some(SpeedRates {
         standard: a.standard,
         fast,
@@ -796,9 +801,15 @@ pub fn fetch_remote_rates() -> Option<RateTable> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = path.with_extension("json.tmp");
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
     if fs::write(&tmp, &body).is_ok() {
-        let _ = fs::rename(&tmp, &path);
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
     Some(parsed.merge_fallback(RateTable::built_in_fallback()))
 }

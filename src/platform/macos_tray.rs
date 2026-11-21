@@ -49,16 +49,16 @@ const TAG_MENU_BAR_ONLY_ON: NSInteger = 40;
 const TAG_MENU_BAR_ONLY_OFF: NSInteger = 41;
 const TAG_AUTO_REFRESH_BASE: NSInteger = 50;
 
-fn tag_for_window(preset: WindowPreset) -> NSInteger {
+fn tag_for_window(preset: WindowPreset) -> Option<NSInteger> {
     match preset {
-        WindowPreset::Past24h => TAG_WINDOW_BASE,
-        WindowPreset::Days7 => TAG_WINDOW_BASE + 1,
-        WindowPreset::Days30 => TAG_WINDOW_BASE + 2,
-        WindowPreset::Days90 => TAG_WINDOW_BASE + 3,
-        WindowPreset::Months6 => TAG_WINDOW_BASE + 4,
-        WindowPreset::Year1 => TAG_WINDOW_BASE + 5,
-        WindowPreset::AllTime => TAG_WINDOW_BASE + 6,
-        WindowPreset::Custom => TAG_WINDOW_BASE + 2,
+        WindowPreset::Past24h => Some(TAG_WINDOW_BASE),
+        WindowPreset::Days7 => Some(TAG_WINDOW_BASE + 1),
+        WindowPreset::Days30 => Some(TAG_WINDOW_BASE + 2),
+        WindowPreset::Days90 => Some(TAG_WINDOW_BASE + 3),
+        WindowPreset::Months6 => Some(TAG_WINDOW_BASE + 4),
+        WindowPreset::Year1 => Some(TAG_WINDOW_BASE + 5),
+        WindowPreset::AllTime => Some(TAG_WINDOW_BASE + 6),
+        WindowPreset::Custom => None,
     }
 }
 
@@ -303,13 +303,15 @@ impl TrayActionHandler {
             NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Time Range"));
         range_menu.setAutoenablesItems(false);
         for preset in MENU_WINDOW_PRESETS {
-            range_menu.addItem(&self.make_action_item(
-                mtm,
-                preset.short_label(),
-                "",
-                tag_for_window(preset),
-                snap.window_preset == preset,
-            ));
+            if let Some(tag) = tag_for_window(preset) {
+                range_menu.addItem(&self.make_action_item(
+                    mtm,
+                    preset.short_label(),
+                    "",
+                    tag,
+                    snap.window_preset == preset,
+                ));
+            }
         }
         menu.addItem(&make_submenu_item(mtm, "Time Range", &range_menu));
 
@@ -633,10 +635,11 @@ mod tests {
         );
         for preset in MENU_WINDOW_PRESETS {
             assert_eq!(
-                command_from_tag(tag_for_window(preset)),
+                tag_for_window(preset).and_then(command_from_tag),
                 Some(TrayCommand::SetWindow(preset))
             );
         }
+        assert_eq!(tag_for_window(WindowPreset::Custom), None);
         for &mode in TrayDisplayMode::ALL {
             assert_eq!(
                 command_from_tag(tag_for_display(mode)),

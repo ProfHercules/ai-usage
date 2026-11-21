@@ -156,11 +156,12 @@ impl CodexTokenUsage {
 }
 
 fn read_nonneg_int(val: Option<&Value>) -> Option<u64> {
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
     let v = val?;
     if let Some(u) = v.as_u64() {
         Some(u)
     } else if let Some(f) = v.as_f64() {
-        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 {
+        if f.is_finite() && (0.0..MAX_EXACT_F64_INT).contains(&f) && f.fract() == 0.0 {
             Some(f as u64)
         } else {
             None
@@ -806,7 +807,9 @@ mod tests {
 
         let overflow_line = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:02Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":18446744073709551615,"output_tokens":1,"total_tokens":18446744073709551615}}}}"#;
         assert!(parse_codex_line(overflow_line, &mut st).is_empty());
-        assert_eq!(st.malformed_records, 1);
+        let huge_float_line = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:03Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1e25,"output_tokens":0,"total_tokens":1e25}}}}"#;
+        assert!(parse_codex_line(huge_float_line, &mut st).is_empty());
+        assert_eq!(st.malformed_records, 2);
 
         let t1 = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:05Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":50,"total_tokens":550},"total_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":50,"total_tokens":550}}}}"#;
         assert_eq!(parse_codex_line(t1, &mut st).len(), 1);

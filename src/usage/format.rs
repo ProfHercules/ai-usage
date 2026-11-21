@@ -587,21 +587,6 @@ pub fn token_count_f64(value: Option<f64>) -> u64 {
     }
 }
 
-pub fn token_count(value: Option<&serde_json::Value>) -> u64 {
-    match value {
-        Some(serde_json::Value::Number(n)) => {
-            if let Some(u) = n.as_u64() {
-                u
-            } else if let Some(i) = n.as_i64() {
-                i.max(0) as u64
-            } else {
-                token_count_f64(n.as_f64())
-            }
-        }
-        _ => 0,
-    }
-}
-
 pub fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
