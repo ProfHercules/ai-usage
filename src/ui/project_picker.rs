@@ -133,7 +133,7 @@ fn format_compact_usd(value: f64) -> String {
             s.as_str()
         };
         format!("${trimmed}M")
-    } else if value >= 1_000.0 {
+    } else if value >= 999.995 {
         let scaled = value / 1_000.0;
         let s = if scaled >= 100.0 {
             format!("{scaled:.0}")
@@ -756,6 +756,8 @@ mod tests {
         assert_eq!(format_compact_usd(0.0), "$0.00");
         assert_eq!(format_compact_usd(42.5), "$42.50");
         assert_eq!(format_compact_usd(999.99), "$999.99");
+        assert_eq!(format_compact_usd(999.995), "$1K");
+        assert_eq!(format_compact_usd(999.999), "$1K");
         assert_eq!(format_compact_usd(1_250.0), "$1.25K");
         assert_eq!(format_compact_usd(10_700.0), "$10.7K");
         assert_eq!(format_compact_usd(100_000.0), "$100K");

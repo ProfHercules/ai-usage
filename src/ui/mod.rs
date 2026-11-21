@@ -525,7 +525,7 @@ impl UsageApp {
             );
             state.worker = Some(worker);
             state.scanner = Some(scanner);
-            state.trigger_scan(true);
+            state.trigger_scan(false);
             state.sync_tray();
         }
     }
@@ -3165,5 +3165,46 @@ mod tests {
         assert!(changed);
         assert!(!app.is_computing());
         assert_eq!(app.applied_query_gen, 5);
+    }
+
+    #[test]
+    fn poll_does_not_hydrate_from_stale_query_gen_snapshot() {
+        let mut app = UsageApp::with_runtime(
+            AppSettings::default(),
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            true,
+        );
+        app.pending_query_gen = 2;
+        assert!(!app.has_hydrated_data);
+        {
+            let mut mb = app.mailbox.lock().unwrap();
+            mb.snapshot = Some(ComputedSnapshot {
+                query_gen: 1,
+                view: app.view.clone(),
+                earliest_record_ms: None,
+                providers_with_data: BTreeSet::new(),
+                has_records: true,
+            });
+            mb.dirty = true;
+        }
+        let mut tx = Tx::default();
+        let _ = UsageApp::poll(&mut app, 0.0, &mut tx);
+        assert!(!app.has_hydrated_data);
+
+        {
+            let mut mb = app.mailbox.lock().unwrap();
+            mb.snapshot = Some(ComputedSnapshot {
+                query_gen: 2,
+                view: app.view.clone(),
+                earliest_record_ms: None,
+                providers_with_data: BTreeSet::new(),
+                has_records: true,
+            });
+            mb.dirty = true;
+        }
+        let _ = UsageApp::poll(&mut app, 0.0, &mut tx);
+        assert!(app.has_hydrated_data);
     }
 }

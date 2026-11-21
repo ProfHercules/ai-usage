@@ -258,6 +258,8 @@ pub struct AppSettings {
     pub auto_refresh: AutoRefreshInterval,
     #[serde(default)]
     pub menu_bar_only: bool,
+    #[serde(skip)]
+    save_blocked_unbacked_corrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub fn default_ui_scale() -> f32 {
@@ -325,6 +327,9 @@ impl Default for AppSettings {
             tray_display: TrayDisplayMode::default(),
             auto_refresh: AutoRefreshInterval::default(),
             menu_bar_only: false,
+            save_blocked_unbacked_corrupt: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
         }
     }
 }
@@ -434,28 +439,96 @@ impl AppSettings {
         Self::load_from(&settings_path())
     }
 
+    fn append_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(suffix);
+        PathBuf::from(os)
+    }
+
+    fn write_corrupt_backup(path: &std::path::Path, bytes: &[u8]) -> bool {
+        static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ts = chrono::Utc::now().timestamp_millis();
+        let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let backup = Self::append_suffix(
+            path,
+            &format!(".corrupt-{ts:016}-{}-{seq:04}", std::process::id()),
+        );
+        let ok = fs::File::create(&backup)
+            .and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(bytes)?;
+                f.sync_all()
+            })
+            .is_ok();
+        if !ok {
+            let _ = fs::remove_file(&backup);
+            return false;
+        }
+        if let (Some(parent), Some(base_name)) =
+            (path.parent(), path.file_name().and_then(|n| n.to_str()))
+            && let Ok(rd) = fs::read_dir(parent)
+        {
+            let prefix = format!("{base_name}.corrupt-");
+            let mut backups: Vec<PathBuf> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name();
+                    name.to_str()
+                        .is_some_and(|s| s.starts_with(&prefix))
+                        .then(|| e.path())
+                })
+                .collect();
+            backups.sort();
+            let drop_count = backups.len().saturating_sub(3);
+            for old in backups.into_iter().take(drop_count) {
+                let _ = fs::remove_file(old);
+            }
+        }
+        true
+    }
+
     pub fn load_from(path: &std::path::Path) -> Self {
         let bytes = match fs::read(path) {
             Ok(b) => b,
-            Err(_) => return Self::default(),
-        };
-        let backup_corrupt = || {
-            let ts = chrono::Utc::now().timestamp_millis();
-            let backup = path.with_extension(format!("json.corrupt-{ts}"));
-            let _ = fs::copy(path, backup);
+            Err(err) => {
+                let s = Self::default();
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    s.save_blocked_unbacked_corrupt
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                return s;
+            }
         };
         let Ok(raw) = std::str::from_utf8(&bytes) else {
-            backup_corrupt();
-            return Self::default();
+            let backed_up = Self::write_corrupt_backup(path, &bytes);
+            let s = Self::default();
+            if backed_up {
+                s.save_to(path);
+            } else {
+                s.save_blocked_unbacked_corrupt
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            return s;
         };
+        let mut recovered = false;
+        let mut backed_up = true;
         let mut s = match serde_json::from_str::<Self>(raw) {
             Ok(parsed) => parsed,
             Err(_) => {
-                backup_corrupt();
+                recovered = true;
+                backed_up = Self::write_corrupt_backup(path, &bytes);
                 Self::recover_fields_from_json(raw)
             }
         };
         s.sanitize();
+        if recovered {
+            if backed_up {
+                s.save_to(path);
+            } else {
+                s.save_blocked_unbacked_corrupt
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
         s
     }
 
@@ -580,6 +653,22 @@ impl AppSettings {
     }
 
     pub fn save_to(&self, path: &std::path::Path) {
+        if self
+            .save_blocked_unbacked_corrupt
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            match fs::read(path) {
+                Ok(existing) => {
+                    if !Self::write_corrupt_backup(path, &existing) {
+                        return;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return,
+            }
+            self.save_blocked_unbacked_corrupt
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
         let mut sanitized = self.clone();
         sanitized.sanitize();
         if let Some(parent) = path.parent() {
@@ -590,7 +679,7 @@ impl AppSettings {
         };
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+        let tmp = Self::append_suffix(path, &format!(".{}.{seq}.tmp", std::process::id()));
         let wrote = fs::File::create(&tmp).and_then(|mut f| {
             use std::io::Write;
             f.write_all(json.as_bytes())?;
@@ -731,6 +820,7 @@ mod tests {
             tray_display: TrayDisplayMode::TodayCost,
             auto_refresh: AutoRefreshInterval::Minute1,
             menu_bar_only: true,
+            ..AppSettings::default()
         };
 
         let json = serde_json::to_string_pretty(&original).expect("serialize settings");
@@ -1068,17 +1158,26 @@ mod tests {
             Some("claude-opus-4-6")
         );
 
-        let has_backup = fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().contains("corrupt-"));
-        assert!(has_backup);
+        let backup_count = |d: &std::path::Path| -> usize {
+            fs::read_dir(d)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains("corrupt-"))
+                .count()
+        };
+        assert_eq!(backup_count(&dir), 1);
 
-        loaded.save_to(&path);
-        let reloaded = AppSettings::load_from(&path);
-        assert_eq!(reloaded.price_overrides["my-model"].input_per_million, 2.5);
+        let second_load = AppSettings::load_from(&path);
+        assert_eq!(backup_count(&dir), 1);
         assert_eq!(
-            reloaded.model_aliases.get("custom-a").map(String::as_str),
+            second_load.price_overrides["my-model"].input_per_million,
+            2.5
+        );
+        assert_eq!(
+            second_load
+                .model_aliases
+                .get("custom-a")
+                .map(String::as_str),
             Some("claude-opus-4-6")
         );
 
@@ -1088,11 +1187,33 @@ mod tests {
         fs::write(&bad_utf8_path, [0xFFu8, 0xFE, 0x00, 0x7B]).unwrap();
         let fallback = AppSettings::load_from(&bad_utf8_path);
         assert_eq!(fallback.window, default_window());
-        let has_utf8_backup = fs::read_dir(&utf8_dir)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().contains("corrupt-"));
-        assert!(has_utf8_backup);
+        assert_eq!(backup_count(&utf8_dir), 1);
+        let second_utf8 = AppSettings::load_from(&bad_utf8_path);
+        assert_eq!(second_utf8.window, default_window());
+        assert_eq!(backup_count(&utf8_dir), 1);
+
+        let blocked_dir = dir.join("blocked_backup");
+        fs::create_dir_all(&blocked_dir).unwrap();
+        let blocked_path = blocked_dir.join("settings.json");
+        let original_bad = br#"{"window":"BadFuture","ui_scale":1.25}"#;
+        fs::write(&blocked_path, original_bad).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let blocked_loaded = AppSettings::load_from(&blocked_path);
+            assert_eq!(blocked_loaded.ui_scale, 1.25);
+            assert_eq!(backup_count(&blocked_dir), 0);
+            blocked_loaded.save_to(&blocked_path);
+            assert_eq!(fs::read(&blocked_path).unwrap(), original_bad);
+            assert_eq!(backup_count(&blocked_dir), 0);
+
+            fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            blocked_loaded.save_to(&blocked_path);
+            assert_eq!(backup_count(&blocked_dir), 1);
+            blocked_loaded.save_to(&blocked_path);
+            assert_eq!(backup_count(&blocked_dir), 1);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

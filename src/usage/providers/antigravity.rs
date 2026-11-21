@@ -52,11 +52,12 @@ impl<'a> ProtoIter<'a> {
             return Ok(None);
         }
         let tag = read_varint(self.bytes, &mut self.offset)?;
-        let field_number = (tag >> 3) as u32;
+        let raw_field = tag >> 3;
         let wire_type = (tag & 0x07) as u8;
-        if field_number == 0 {
-            return Err("invalid field number 0");
+        if raw_field == 0 || raw_field > 0x1FFF_FFFF {
+            return Err("invalid protobuf field number");
         }
+        let field_number = raw_field as u32;
         let val = match wire_type {
             0 => WireValue::Varint(read_varint(self.bytes, &mut self.offset)?),
             1 => {
@@ -1039,13 +1040,14 @@ fn merge_candidates(candidates: Vec<AntigravityCandidate>) -> Vec<AntigravityCan
 }
 
 pub fn resolve_antigravity_candidate_timestamps(
-    units: &[&AntigravityDbCacheUnit],
-) -> Vec<Vec<i64>> {
+    units: &[(&AntigravityDbCacheUnit, bool)],
+) -> Vec<Vec<(i64, bool)>> {
     let mut groups: Vec<Group> = Vec::new();
+    let mut group_is_live: Vec<bool> = Vec::new();
     let mut identities: HashMap<&str, usize> = HashMap::new();
     let mut offsets: Vec<(usize, usize)> = Vec::with_capacity(units.len());
 
-    for unit in units {
+    for &(unit, is_live) in units {
         let start = groups.len();
         for candidate in &unit.candidates {
             let idx = groups.len();
@@ -1055,6 +1057,7 @@ pub fn resolve_antigravity_candidate_timestamps(
                 size: 1,
                 owner: idx,
             });
+            group_is_live.push(is_live);
             for key in &candidate.keys {
                 if let Some(&existing) = identities.get(key.as_str()) {
                     uf_merge(&mut groups, idx, existing);
@@ -1065,13 +1068,24 @@ pub fn resolve_antigravity_candidate_timestamps(
         offsets.push((start, unit.candidates.len()));
     }
 
+    let mut root_has_live = vec![false; groups.len()];
+    for (i, &is_live) in group_is_live.iter().enumerate() {
+        if is_live {
+            let root = uf_find(&mut groups, i);
+            root_has_live[root] = true;
+        }
+    }
+
     offsets
         .into_iter()
         .map(|(start, len)| {
             (start..start + len)
                 .map(|i| {
                     let root = uf_find(&mut groups, i);
-                    groups[root].candidate.record.timestamp_ms
+                    (
+                        groups[root].candidate.record.timestamp_ms,
+                        root_has_live[root],
+                    )
                 })
                 .collect()
         })
@@ -1342,6 +1356,11 @@ mod tests {
         encode_field_varint(1, 1_795_000_000, &mut wire_err);
         wire_err.push((3u8 << 3) | 7);
         assert_eq!(decode_timestamp_slice(&wire_err), None);
+
+        let mut truncated_tag = Vec::new();
+        encode_varint((1u64 << 35) | (1 << 3), &mut truncated_tag);
+        encode_varint(1_795_000_000, &mut truncated_tag);
+        assert_eq!(decode_timestamp_slice(&truncated_tag), None);
 
         let dir = std::env::temp_dir().join(format!("ai_usage_ag_err_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
