@@ -396,6 +396,10 @@ impl AppSettings {
             }
         }
 
+        if self.retention_days == Some(0) {
+            self.retention_days = None;
+        }
+
         let raw_overrides = std::mem::take(&mut self.price_overrides);
         let mut clean_overrides: BTreeMap<String, ModelPriceOverride> = BTreeMap::new();
         for (k, v) in raw_overrides {
@@ -427,19 +431,148 @@ impl AppSettings {
     }
 
     pub fn load() -> Self {
-        let path = settings_path();
+        Self::load_from(&settings_path())
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut s = match serde_json::from_str::<Self>(&raw) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                let ts = chrono::Utc::now().timestamp_millis();
+                let backup = path.with_extension(format!("json.corrupt-{ts}"));
+                let _ = fs::copy(path, backup);
+                Self::recover_fields_from_json(&raw)
+            }
+        };
         s.sanitize();
         s
     }
 
+    fn recover_fields_from_json(raw: &str) -> Self {
+        let mut s = Self::default();
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw)
+        else {
+            return s;
+        };
+        let parse_field = |k: &str| map.get(k).cloned();
+        if let Some(v) =
+            parse_field("settings_version").and_then(|v| serde_json::from_value::<u32>(v).ok())
+        {
+            s.settings_version = v;
+        }
+        if let Some(v) =
+            parse_field("theme").and_then(|v| serde_json::from_value::<ThemePreset>(v).ok())
+        {
+            s.theme = v;
+        }
+        if let Some(v) = parse_field("ui_scale").and_then(|v| serde_json::from_value::<f32>(v).ok())
+        {
+            s.ui_scale = v;
+        }
+        if let Some(v) =
+            parse_field("metric").and_then(|v| serde_json::from_value::<UsageMetric>(v).ok())
+        {
+            s.metric = v;
+        }
+        if let Some(v) =
+            parse_field("chart_mode").and_then(|v| serde_json::from_value::<ChartMode>(v).ok())
+        {
+            s.chart_mode = v;
+        }
+        if let Some(v) =
+            parse_field("window").and_then(|v| serde_json::from_value::<WindowPreset>(v).ok())
+        {
+            s.window = v;
+        }
+        if let Some(v) = parse_field("custom_since_day")
+            .and_then(|v| serde_json::from_value::<Option<String>>(v).ok())
+        {
+            s.custom_since_day = v;
+        }
+        if let Some(v) = parse_field("custom_until_day")
+            .and_then(|v| serde_json::from_value::<Option<String>>(v).ok())
+        {
+            s.custom_until_day = v;
+        }
+        if let Some(v) =
+            parse_field("breakdown").and_then(|v| serde_json::from_value::<BreakdownMode>(v).ok())
+        {
+            s.breakdown = v;
+        }
+        if let Some(serde_json::Value::Array(arr)) = map.get("selected_projects") {
+            s.selected_projects = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        } else if let Some(serde_json::Value::String(one)) = map
+            .get("selected_projects")
+            .or_else(|| map.get("selected_project"))
+        {
+            let trimmed = one.trim();
+            if !trimmed.is_empty() {
+                s.selected_projects.insert(trimmed.to_string());
+            }
+        }
+        if let Some(serde_json::Value::Array(arr)) = map.get("hidden_providers") {
+            s.hidden_providers = arr
+                .iter()
+                .filter_map(|v| serde_json::from_value::<UsageProviderKind>(v.clone()).ok())
+                .collect();
+        }
+        if let Some(serde_json::Value::Object(ov_map)) = map.get("price_overrides") {
+            for (k, v) in ov_map {
+                if let Ok(ov) = serde_json::from_value::<ModelPriceOverride>(v.clone()) {
+                    s.price_overrides.insert(k.clone(), ov);
+                }
+            }
+        }
+        if let Some(serde_json::Value::Object(al_map)) = map.get("model_aliases") {
+            for (k, v) in al_map {
+                if let Some(target) = v.as_str() {
+                    s.model_aliases.insert(k.clone(), target.to_string());
+                }
+            }
+        }
+        if let Some(v) = parse_field("retention_days")
+            .and_then(|v| serde_json::from_value::<Option<u32>>(v).ok())
+        {
+            s.retention_days = v;
+        }
+        if let Some(v) = parse_field("window_placement")
+            .and_then(|v| serde_json::from_value::<Option<SavedWindowPlacement>>(v).ok())
+        {
+            s.window_placement = v;
+        }
+        if let Some(v) = parse_field("tray_display")
+            .and_then(|v| serde_json::from_value::<TrayDisplayMode>(v).ok())
+        {
+            s.tray_display = v;
+        }
+        if let Some(v) = parse_field("auto_refresh")
+            .and_then(|v| serde_json::from_value::<AutoRefreshInterval>(v).ok())
+        {
+            s.auto_refresh = v;
+        }
+        if let Some(v) =
+            parse_field("menu_bar_only").and_then(|v| serde_json::from_value::<bool>(v).ok())
+        {
+            s.menu_bar_only = v;
+        }
+        s
+    }
+
     pub fn save(&self) {
+        self.save_to(&settings_path());
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) {
         let mut sanitized = self.clone();
         sanitized.sanitize();
-        let path = settings_path();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -449,8 +582,13 @@ impl AppSettings {
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
-        if fs::write(&tmp, json).is_ok() {
-            if fs::rename(&tmp, &path).is_err() {
+        let wrote = fs::File::create(&tmp).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()
+        });
+        if wrote.is_ok() {
+            if fs::rename(&tmp, path).is_err() {
                 let _ = fs::remove_file(&tmp);
             }
         } else {
@@ -878,5 +1016,61 @@ mod tests {
         );
         assert!(!settings.model_aliases.contains_key("c1"));
         assert!(!settings.model_aliases.contains_key("c2"));
+
+        settings.retention_days = Some(0);
+        settings.sanitize();
+        assert_eq!(settings.retention_days, None);
+    }
+
+    #[test]
+    fn load_from_recovers_valid_fields_and_backs_up_partially_invalid_settings_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_usage_settings_recover_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        let partial_bad = r#"{
+            "window": "FutureWindowPresetV9",
+            "ui_scale": null,
+            "hidden_providers": ["codex", "future-provider"],
+            "selected_projects": ["/Users/demo/dev/app"],
+            "price_overrides": {
+                "my-model": { "input_per_million": 2.5, "output_per_million": 10.0 }
+            },
+            "model_aliases": { "custom-a": "claude-opus-4-6" },
+            "retention_days": 0
+        }"#;
+        fs::write(&path, partial_bad).unwrap();
+
+        let loaded = AppSettings::load_from(&path);
+        assert_eq!(loaded.window, default_window());
+        assert_eq!(loaded.ui_scale, default_ui_scale());
+        assert_eq!(loaded.retention_days, None);
+        assert!(loaded.hidden_providers.contains(&UsageProviderKind::Codex));
+        assert!(loaded.selected_projects.contains("/Users/demo/dev/app"));
+        assert_eq!(loaded.price_overrides["my-model"].input_per_million, 2.5);
+        assert_eq!(
+            loaded.model_aliases.get("custom-a").map(String::as_str),
+            Some("claude-opus-4-6")
+        );
+
+        let has_backup = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("corrupt-"));
+        assert!(has_backup);
+
+        loaded.save_to(&path);
+        let reloaded = AppSettings::load_from(&path);
+        assert_eq!(reloaded.price_overrides["my-model"].input_per_million, 2.5);
+        assert_eq!(
+            reloaded.model_aliases.get("custom-a").map(String::as_str),
+            Some("claude-opus-4-6")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

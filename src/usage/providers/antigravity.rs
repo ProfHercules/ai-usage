@@ -94,7 +94,7 @@ fn decode_timestamp_slice(bytes: &[u8]) -> Option<i64> {
     let mut iter = ProtoIter::new(bytes);
     let mut seconds = 0u64;
     let mut nanos = 0u64;
-    while let Ok(Some((field, val))) = iter.next_field() {
+    while let Some((field, val)) = iter.next_field().ok()? {
         if let WireValue::Varint(v) = val {
             if field == 1 {
                 seconds = v;
@@ -103,7 +103,7 @@ fn decode_timestamp_slice(bytes: &[u8]) -> Option<i64> {
             }
         }
     }
-    if seconds > 0 {
+    if seconds > 0 && nanos < 1_000_000_000 {
         let secs = i64::try_from(seconds).ok()?;
         let ms = secs
             .checked_mul(1000)?
@@ -769,7 +769,7 @@ fn read_database(
     }
 
     Ok(AntigravityDbCacheUnit {
-        candidates,
+        candidates: merge_candidates(candidates),
         models,
         project: trajectory_project.map(Into::into),
     })
@@ -927,17 +927,38 @@ fn uf_merge(groups: &mut [Group], left: usize, right: usize) -> usize {
     let target = &mut groups[a];
 
     let first_is_target = target.owner < source_owner;
-    let (best_model, best_model_quality) = if source.model_quality > target.candidate.model_quality
-    {
-        (source.record.model.clone(), source.model_quality)
-    } else if source.model_quality < target.candidate.model_quality || first_is_target {
-        (
-            target.candidate.record.model.clone(),
-            target.candidate.model_quality,
-        )
-    } else {
-        (source.record.model.clone(), source.model_quality)
-    };
+    let (best_model, best_model_quality, best_model_id) =
+        if source.model_quality > target.candidate.model_quality {
+            (
+                source.record.model.clone(),
+                source.model_quality,
+                if source.model_id > 0 {
+                    source.model_id
+                } else {
+                    target.candidate.model_id
+                },
+            )
+        } else if source.model_quality < target.candidate.model_quality || first_is_target {
+            (
+                target.candidate.record.model.clone(),
+                target.candidate.model_quality,
+                if target.candidate.model_id > 0 {
+                    target.candidate.model_id
+                } else {
+                    source.model_id
+                },
+            )
+        } else {
+            (
+                source.record.model.clone(),
+                source.model_quality,
+                if source.model_id > 0 {
+                    source.model_id
+                } else {
+                    target.candidate.model_id
+                },
+            )
+        };
 
     let source_better_time = source.timestamp_quality > target.candidate.timestamp_quality
         || (source.timestamp_quality == target.candidate.timestamp_quality
@@ -976,13 +997,48 @@ fn uf_merge(groups: &mut [Group], left: usize, right: usize) -> usize {
         reasoning_tokens: x.reasoning_tokens.max(y.reasoning_tokens),
     };
 
+    for key in source.keys {
+        if !target.candidate.keys.contains(&key) {
+            target.candidate.keys.push(key);
+        }
+    }
     target.candidate.record = merged_rec;
+    target.candidate.model_id = best_model_id;
     target.candidate.model_quality = best_model_quality;
     target.candidate.timestamp_quality = best_ts_quality;
     target.owner = target.owner.min(source_owner);
     target.size += source_size;
     groups[b].parent = a;
     a
+}
+
+fn merge_candidates(candidates: Vec<AntigravityCandidate>) -> Vec<AntigravityCandidate> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    let mut groups: Vec<Group> = Vec::with_capacity(candidates.len());
+    let mut identities: HashMap<String, usize> = HashMap::new();
+    for candidate in candidates {
+        let idx = groups.len();
+        let keys = candidate.keys.clone();
+        groups.push(Group {
+            candidate,
+            parent: idx,
+            size: 1,
+            owner: idx,
+        });
+        for key in keys {
+            if let Some(&existing) = identities.get(&key) {
+                uf_merge(&mut groups, idx, existing);
+            }
+            identities.insert(key, idx);
+        }
+    }
+    groups
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, g)| (g.parent == idx).then_some(g.candidate))
+        .collect()
 }
 
 pub fn finalize_antigravity_units(
@@ -1236,6 +1292,20 @@ mod tests {
         encode_field_varint(1, u64::MAX, &mut huge_ts);
         assert_eq!(decode_timestamp_slice(&huge_ts), None);
 
+        let mut mul_ovf = Vec::new();
+        encode_field_varint(1, (i64::MAX as u64 / 1000) + 1, &mut mul_ovf);
+        assert_eq!(decode_timestamp_slice(&mul_ovf), None);
+
+        let mut bad_nanos = Vec::new();
+        encode_field_varint(1, 1_795_000_000, &mut bad_nanos);
+        encode_field_varint(2, 1_000_000_000, &mut bad_nanos);
+        assert_eq!(decode_timestamp_slice(&bad_nanos), None);
+
+        let mut wire_err = Vec::new();
+        encode_field_varint(1, 1_795_000_000, &mut wire_err);
+        wire_err.push((3u8 << 3) | 7);
+        assert_eq!(decode_timestamp_slice(&wire_err), None);
+
         let dir = std::env::temp_dir().join(format!("ai_usage_ag_err_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1267,16 +1337,68 @@ mod tests {
             conn.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)", [])
                 .unwrap();
             let mut usage = Vec::new();
-            encode_field_varint(1, 500, &mut usage);
-            encode_field_varint(2, 100, &mut usage);
-            let mut gen_blob = Vec::new();
-            encode_field_bytes(1, b"gemini-4-neon", &mut gen_blob);
-            encode_field_bytes(3, &usage, &mut gen_blob);
-            conn.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&gen_blob])
+            encode_field_varint(1, 1417, &mut usage);
+            encode_field_varint(2, 500, &mut usage);
+            encode_field_varint(3, 100, &mut usage);
+            let mut gen_inner = Vec::new();
+            encode_field_bytes(4, &usage, &mut gen_inner);
+            encode_field_bytes(19, b"gemini-4-neon", &mut gen_inner);
+            let mut gen_root = Vec::new();
+            encode_field_bytes(1, &gen_inner, &mut gen_root);
+            conn.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&gen_root])
                 .unwrap();
         }
-        let unit = read_database(&no_ts_db, "no-ts", None).expect("read db without valid ts");
-        assert!(unit.candidates.is_empty());
+        let unit_none = read_database(&no_ts_db, "no-ts", None).expect("read db without valid ts");
+        assert!(unit_none.candidates.is_empty());
+        let unit_some = read_database(&no_ts_db, "no-ts", Some(1_795_000_000_000))
+            .expect("read db with fallback ts");
+        assert_eq!(unit_some.candidates.len(), 1);
+
+        let merge_db = dir.join("merge_prune.db");
+        {
+            let conn = Connection::open(&merge_db).unwrap();
+            conn.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)", [])
+                .unwrap();
+            conn.execute("CREATE TABLE steps (idx INTEGER, metadata BLOB)", [])
+                .unwrap();
+            let mut usage = Vec::new();
+            encode_field_varint(1, 1417, &mut usage);
+            encode_field_varint(2, 600, &mut usage);
+            encode_field_varint(3, 200, &mut usage);
+            encode_field_bytes(11, b"req-old-1", &mut usage);
+            let old_sec = 1_790_000_000u64;
+            let mut old_ts = Vec::new();
+            encode_field_varint(1, old_sec, &mut old_ts);
+            let mut ts_wrap = Vec::new();
+            encode_field_bytes(4, &old_ts, &mut ts_wrap);
+            let mut gen_inner = Vec::new();
+            encode_field_bytes(4, &usage, &mut gen_inner);
+            encode_field_bytes(9, &ts_wrap, &mut gen_inner);
+            encode_field_bytes(19, b"gemini-4-neon", &mut gen_inner);
+            let mut gen_root = Vec::new();
+            encode_field_bytes(1, &gen_inner, &mut gen_root);
+
+            let mut step_root = Vec::new();
+            encode_field_bytes(9, &usage, &mut step_root);
+
+            conn.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&gen_root])
+                .unwrap();
+            conn.execute("INSERT INTO steps VALUES (0, ?1)", [&step_root])
+                .unwrap();
+        }
+        let today_ms = 1_795_000_000_000i64;
+        let merged_unit =
+            read_database(&merge_db, "merge-prune", Some(today_ms)).expect("read merged db");
+        assert_eq!(merged_unit.candidates.len(), 1);
+        assert_eq!(
+            merged_unit.candidates[0].record.timestamp_ms,
+            1_790_000_000_000
+        );
+        assert!(
+            merged_unit.candidates[0]
+                .keys
+                .contains(&"antigravity:11:req-old-1".to_string())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -143,14 +143,20 @@ fn nice_scale(peak: f64, count: usize) -> (f64, Vec<f64>) {
     };
     let step = factor * magnitude;
     if !step.is_finite() || step <= 0.0 {
-        return (0.0, vec![0.0]);
+        return (peak, vec![0.0, peak]);
     }
     let max = (peak / step).ceil() * step;
-    let mut ticks = Vec::new();
-    let mut v = 0.0;
-    while v <= max + step * 1e-6 {
+    if !max.is_finite() || max <= 0.0 {
+        return (peak, vec![0.0, peak]);
+    }
+    let tick_count = ((max / step).round() as usize).clamp(1, 32);
+    let mut ticks = Vec::with_capacity(tick_count + 1);
+    for i in 0..=tick_count {
+        let v = (i as f64) * step;
+        if !v.is_finite() {
+            break;
+        }
         ticks.push(v);
-        v += step;
     }
     (max, ticks)
 }
@@ -788,10 +794,19 @@ mod tests {
 
     #[test]
     fn nice_scale_terminates_cleanly_on_subnormal_and_non_finite_peaks() {
-        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::from_bits(1)] {
+        for bad in [
+            0.0,
+            -5.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::from_bits(1),
+            1.7e308,
+            f64::MAX,
+        ] {
             let (max, ticks) = nice_scale(bad, 3);
             assert!(max.is_finite());
             assert!(!ticks.is_empty());
+            assert!(ticks.len() <= 33);
         }
         let (max, ticks) = nice_scale(13.5, 3);
         assert!(max >= 13.5);

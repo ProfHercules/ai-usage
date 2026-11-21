@@ -127,7 +127,11 @@ fn format_compact_usd(value: f64) -> String {
         } else {
             format!("{scaled:.2}")
         };
-        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        let trimmed = if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            s.as_str()
+        };
         format!("${trimmed}M")
     } else if value >= 1_000.0 {
         let scaled = value / 1_000.0;
@@ -138,7 +142,11 @@ fn format_compact_usd(value: f64) -> String {
         } else {
             format!("{scaled:.2}")
         };
-        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        let trimmed = if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            s.as_str()
+        };
         format!("${trimmed}K")
     } else {
         format_usd(value)
@@ -750,6 +758,9 @@ mod tests {
         assert_eq!(format_compact_usd(999.99), "$999.99");
         assert_eq!(format_compact_usd(1_250.0), "$1.25K");
         assert_eq!(format_compact_usd(10_700.0), "$10.7K");
+        assert_eq!(format_compact_usd(100_000.0), "$100K");
+        assert_eq!(format_compact_usd(120_000.0), "$120K");
         assert_eq!(format_compact_usd(1_500_000.0), "$1.5M");
+        assert_eq!(format_compact_usd(100_000_000.0), "$100M");
     }
 }

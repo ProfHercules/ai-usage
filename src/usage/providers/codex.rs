@@ -603,11 +603,16 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         && cum == prev
     {
         date_baseline(state, timestamp_ms);
-        state.unreported_requests.clear();
         return Vec::new();
     }
 
     if last.total_tokens != last.input_tokens.saturating_add(last.output_tokens) {
+        if let Some(cum) = cumulative
+            && cum.total_tokens == cum.input_tokens.saturating_add(cum.output_tokens)
+            && previous.is_none_or(|prev| !cum.any_less_than(&prev))
+        {
+            rebase_usage(state, cum, timestamp_ms);
+        }
         state.malformed_records += 1;
         return Vec::new();
     }
@@ -854,9 +859,41 @@ mod tests {
             )
             .is_empty()
         );
+        let unchanged_counter = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:09Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":50,"total_tokens":550},"total_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":50,"total_tokens":550}}}}"#;
+        assert!(parse_codex_line(unchanged_counter, &mut st2).is_empty());
         let bridged = parse_codex_line(t2, &mut st2);
         assert_eq!(bridged.len(), 2);
         assert_eq!(bridged[0].totals.total_tokens(), 220);
         assert_eq!(bridged[1].totals.total_tokens(), 330);
+
+        let bad_last_good_cum = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:11Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"total_tokens":999},"total_token_usage":{"input_tokens":1100,"cached_input_tokens":150,"output_tokens":110,"total_tokens":1210}}}}"#;
+        assert!(parse_codex_line(bad_last_good_cum, &mut st2).is_empty());
+        let next_valid = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:12Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":200,"cached_input_tokens":0,"output_tokens":20,"total_tokens":220},"total_token_usage":{"input_tokens":1300,"cached_input_tokens":150,"output_tokens":130,"total_tokens":1430}}}}"#;
+        let recovered = parse_codex_line(next_valid, &mut st2);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].totals.total_tokens(), 220);
+
+        let mut st_fork = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-fork","forked_from_id":"s-parent"}}"#,
+            &mut st_fork,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st_fork,
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":"2026-11-18T10:00:00.800Z","payload":{"response_id":"r-copy","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"total_tokens":110}}}"#,
+                &mut st_fork,
+            )
+            .is_empty()
+        );
+        let live_after_gap = parse_codex_line(
+            r#"{"type":"token_usage_record","timestamp":"2026-11-18T10:00:01.200Z","payload":{"response_id":"r-live","usage":{"input_tokens":300,"cached_input_tokens":0,"output_tokens":30,"total_tokens":330}}}"#,
+            &mut st_fork,
+        );
+        assert_eq!(live_after_gap.len(), 1);
+        assert_eq!(live_after_gap[0].totals.total_tokens(), 330);
     }
 }

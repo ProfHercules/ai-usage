@@ -692,6 +692,7 @@ impl UsageApp {
         if let Some(failed_gen) = failed_query_gen {
             state.applied_query_gen = state.applied_query_gen.max(failed_gen);
             changed = true;
+            tray_dirty = true;
         }
 
         if let Some(p) = progress
@@ -721,7 +722,11 @@ impl UsageApp {
         }
 
         if let Some(done) = completed {
-            state.last_refreshed_at_ms = Some(done.scanned_at_ms);
+            state.last_refreshed_at_ms = Some(
+                state
+                    .last_refreshed_at_ms
+                    .map_or(done.scanned_at_ms, |prev| prev.max(done.scanned_at_ms)),
+            );
             if !done.silent && done.scan_id >= state.active_scan_id {
                 state.is_scanning = false;
                 state.scan_active_provider = None;

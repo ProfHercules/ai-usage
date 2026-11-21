@@ -765,24 +765,39 @@ pub fn rates_cache_path() -> PathBuf {
 }
 
 /// Loads cached LiteLLM rates from disk merged with built-in fallback rates.
-pub fn load_cached_rates() -> (RateTable, bool) {
-    let path = rates_cache_path();
-    let fresh = fs::metadata(&path)
+pub fn load_cached_rates() -> (RateTable, Option<i64>) {
+    load_cached_rates_from(&rates_cache_path())
+}
+
+fn load_cached_rates_from(path: &std::path::Path) -> (RateTable, Option<i64>) {
+    let fresh_mtime_ms = fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .is_some_and(|age| age < RATES_CACHE_TTL);
+        .and_then(|t| {
+            let age = SystemTime::now().duration_since(t).ok()?;
+            if age >= RATES_CACHE_TTL {
+                return None;
+            }
+            let unix_ms = t
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
+            Some(unix_ms)
+        });
 
-    if let Ok(raw) = fs::read_to_string(&path)
+    if let Ok(raw) = fs::read_to_string(path)
         && let Ok(json) = serde_json::from_str::<Value>(&raw)
     {
-        let parsed =
-            RateTable::parse_litellm_json(&json).merge_fallback(RateTable::built_in_fallback());
+        let parsed = RateTable::parse_litellm_json(&json);
         if !parsed.is_empty() {
-            return (parsed, fresh);
+            return (
+                parsed.merge_fallback(RateTable::built_in_fallback()),
+                fresh_mtime_ms,
+            );
         }
     }
-    (RateTable::built_in_fallback(), false)
+    (RateTable::built_in_fallback(), None)
 }
 
 /// Fetches latest LiteLLM pricing table over HTTPS on a background thread and updates disk cache.
@@ -804,7 +819,12 @@ pub fn fetch_remote_rates() -> Option<RateTable> {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
-    if fs::write(&tmp, &body).is_ok() {
+    let wrote = fs::File::create(&tmp).and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()
+    });
+    if wrote.is_ok() {
         if fs::rename(&tmp, &path).is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -974,5 +994,30 @@ mod tests {
         let unpriced = price_usage(&table, &neg_reported, None);
         assert_eq!(unpriced.cost_source, CostSource::Unpriced);
         assert_eq!(unpriced.cost_usd, 0.0);
+    }
+
+    #[test]
+    fn load_cached_rates_rejects_empty_json_as_stale_and_returns_mtime_when_valid() {
+        let dir =
+            std::env::temp_dir().join(format!("ai_usage_rates_empty_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let empty_path = dir.join("empty-rates.json");
+        fs::write(&empty_path, "{}").unwrap();
+        let (_, fresh_empty) = load_cached_rates_from(&empty_path);
+        assert!(fresh_empty.is_none());
+
+        let valid_path = dir.join("valid-rates.json");
+        fs::write(
+            &valid_path,
+            r#"{"anthropic/claude-sonnet-4-5":{"input_cost_per_token":0.000003,"output_cost_per_token":0.000015}}"#,
+        )
+        .unwrap();
+        let (table, fresh_valid) = load_cached_rates_from(&valid_path);
+        assert!(fresh_valid.is_some());
+        assert!(table.lookup("claude-sonnet-4-5").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

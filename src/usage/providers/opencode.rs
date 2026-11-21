@@ -437,6 +437,17 @@ fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<HashSet<Str
     Ok(cols)
 }
 
+fn sqlite_value_to_ts_ms(val: rusqlite::types::ValueRef<'_>) -> Option<i64> {
+    match val {
+        rusqlite::types::ValueRef::Integer(n) => normalize_opencode_ts_ms(n),
+        rusqlite::types::ValueRef::Real(f) => crate::usage::format::parse_timestamp_f64_ms(f),
+        rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(crate::usage::format::parse_timestamp_str_ms),
+        rusqlite::types::ValueRef::Null | rusqlite::types::ValueRef::Blob(_) => None,
+    }
+}
+
 pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<Vec<UsageRecord>> {
     let mut conn = Connection::open_with_flags(
         path,
@@ -463,11 +474,14 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
         if cols.contains("id") && cols.contains("directory") {
             let q = format!("SELECT id, directory FROM {tbl}");
             let mut stmt = tx.prepare(&q)?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-            })?;
-            for row in rows {
-                let (sid, dir) = row?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let Ok(sid) = row.get::<_, String>(0) else {
+                    continue;
+                };
+                let Ok(dir) = row.get::<_, Option<String>>(1) else {
+                    continue;
+                };
                 if let Some(d) = dir.and_then(|s| normalize_project_path(&s)) {
                     session_dirs.insert(sid, d);
                 }
@@ -476,36 +490,43 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
     }
 
     let mut forks: HashMap<String, (String, i64, i64)> = HashMap::new();
-    if tables.contains("session_v2")
-        && tables.contains("session_message")
-        && table_columns(&tx, "session_message")?.contains("seq")
-        && table_columns(&tx, "session_v2")?.contains("fork_boundary")
-    {
-        let q = "SELECT fork.id, fork.fork_session_id, fork.time_created,
-                 (SELECT MAX(copied.seq) FROM session_message AS copied
-                  WHERE copied.session_id = fork.fork_session_id
-                    AND CASE json_extract(fork.fork_boundary, '$.type')
-                      WHEN 'through' THEN copied.seq <= boundary.seq
-                      WHEN 'before' THEN copied.seq < boundary.seq
-                    END) AS last_copied_seq
-                 FROM session_v2 AS fork
-                 JOIN session_message AS boundary
-                   ON boundary.session_id = fork.fork_session_id
-                  AND boundary.id = json_extract(fork.fork_boundary, '$.messageID')
-                 WHERE fork.fork_session_id IS NOT NULL AND json_valid(fork.fork_boundary)";
-        let mut stmt = tx.prepare(q)?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, parent, created, last_seq) = row?;
-            if let (Some(seq), Some(created_ms)) = (last_seq, normalize_opencode_ts_ms(created)) {
-                forks.insert(id, (parent, seq, created_ms));
+    if tables.contains("session_v2") && tables.contains("session_message") {
+        let sm_cols = table_columns(&tx, "session_message")?;
+        let sv2_cols = table_columns(&tx, "session_v2")?;
+        if sm_cols.contains("seq")
+            && sm_cols.contains("id")
+            && sm_cols.contains("session_id")
+            && sv2_cols.contains("id")
+            && sv2_cols.contains("fork_session_id")
+            && sv2_cols.contains("time_created")
+            && sv2_cols.contains("fork_boundary")
+        {
+            let q = "SELECT fork.id, fork.fork_session_id, fork.time_created,
+                     (SELECT MAX(copied.seq) FROM session_message AS copied
+                      WHERE copied.session_id = fork.fork_session_id
+                        AND CASE json_extract(fork.fork_boundary, '$.type')
+                          WHEN 'through' THEN copied.seq <= boundary.seq
+                          WHEN 'before' THEN copied.seq < boundary.seq
+                        END) AS last_copied_seq
+                     FROM session_v2 AS fork
+                     JOIN session_message AS boundary
+                       ON boundary.session_id = fork.fork_session_id
+                      AND boundary.id = json_extract(fork.fork_boundary, '$.messageID')
+                     WHERE fork.fork_session_id IS NOT NULL AND json_valid(fork.fork_boundary)";
+            let mut stmt = tx.prepare(q)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let Ok(id) = row.get::<_, String>(0) else {
+                    continue;
+                };
+                let Ok(parent) = row.get::<_, String>(1) else {
+                    continue;
+                };
+                let created_ms = row.get_ref(2).ok().and_then(sqlite_value_to_ts_ms);
+                let last_seq = row.get::<_, Option<i64>>(3).ok().flatten();
+                if let (Some(seq), Some(created_ms)) = (last_seq, created_ms) {
+                    forks.insert(id, (parent, seq, created_ms));
+                }
             }
         }
     }
@@ -563,40 +584,25 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             preds.join(" AND ")
         );
 
-        struct OpenCodeDbRow {
-            id: Option<String>,
-            session_id: Option<String>,
-            created: Option<i64>,
-            seq: Option<i64>,
-            data: Option<String>,
-        }
-
         let mut stmt = tx.prepare(&query)?;
-        let map_row = |row: &rusqlite::Row<'_>| {
-            Ok(OpenCodeDbRow {
-                id: row.get(0)?,
-                session_id: row.get(1)?,
-                created: row.get(2)?,
-                seq: row.get(3)?,
-                data: row.get(4)?,
-            })
-        };
-
-        let mut handle_row = |row: OpenCodeDbRow| {
-            let Some(data) = row.data else { return };
-            let sid_str = row.session_id.as_deref().unwrap_or("");
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(data) = row.get::<_, Option<String>>(4).ok().flatten() else {
+                continue;
+            };
+            let id = row.get::<_, Option<String>>(0).ok().flatten();
+            let session_id = row.get::<_, Option<String>>(1).ok().flatten();
+            let created = row.get_ref(2).ok().and_then(sqlite_value_to_ts_ms);
+            let seq = row.get::<_, Option<i64>>(3).ok().flatten();
+            let sid_str = session_id.as_deref().unwrap_or("");
             let proj = session_dirs.get(sid_str).map(String::as_str);
-            let Some(mut rec) = parse_opencode_message(
-                &data,
-                row.id.as_deref(),
-                row.session_id.as_deref(),
-                row.created,
-                proj,
-            ) else {
-                return;
+            let Some(mut rec) =
+                parse_opencode_message(&data, id.as_deref(), session_id.as_deref(), created, proj)
+            else {
+                continue;
             };
             if since_ms > 0 && rec.timestamp_ms < since_ms {
-                return;
+                continue;
             }
             if rec.project.is_none()
                 && !rec.session_id.is_empty()
@@ -604,18 +610,13 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             {
                 rec.project = Some(dir.as_str().into());
             }
-            if let Some(seq_num) = row.seq {
+            if let Some(seq_num) = seq {
                 let copy_of = resolve_original(&rec.session_id, seq_num, rec.timestamp_ms);
                 if !originals.insert(copy_of) {
-                    return;
+                    continue;
                 }
             }
             out.push(rec);
-        };
-
-        let mut rows = stmt.query_map([], map_row)?;
-        for row in rows.by_ref() {
-            handle_row(row?);
         }
     }
 
@@ -853,14 +854,30 @@ mod tests {
             rusqlite::params![base_ms - 100_000, newer_json_ts],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 VALUES ('s3', '/Users/alice/dev/p', 's1', NULL, '{\"type\":\"through\",\"messageID\":\"m1\"}')",
+            [],
+        )
+        .unwrap();
+        let after_bad_ts = format!(
+            "{{\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{}}},\"tokens\":{{\"input\":400,\"output\":40}}}}",
+            since_ms + 20_000
+        );
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m3', 's3', 3, 'not-an-integer', 'assistant', ?1)",
+            [&after_bad_ts],
+        )
+        .unwrap();
         drop(conn);
 
         let recs = read_opencode_db_records(&db_path, since_ms).unwrap();
-        assert_eq!(recs.len(), 2);
+        assert_eq!(recs.len(), 3);
         assert_eq!(recs[0].timestamp_ms, (base_sec + 60) * 1_000);
         assert_eq!(recs[0].totals.total_tokens(), 120);
         assert_eq!(recs[1].timestamp_ms, since_ms + 10_000);
         assert_eq!(recs[1].totals.total_tokens(), 230);
+        assert_eq!(recs[2].timestamp_ms, since_ms + 20_000);
+        assert_eq!(recs[2].totals.total_tokens(), 440);
 
         let _ = fs::remove_dir_all(&dir);
     }
