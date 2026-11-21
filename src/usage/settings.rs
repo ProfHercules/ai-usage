@@ -445,6 +445,26 @@ impl AppSettings {
         PathBuf::from(os)
     }
 
+    fn parse_corrupt_backup_order(name: &str, prefix: &str, path: &std::path::Path) -> (u64, u64) {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            let mut parts = rest.split('-');
+            if let Some(ts) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
+                let seq = parts
+                    .next_back()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                return (ts, seq);
+            }
+        }
+        let mtime = fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        (mtime, 0)
+    }
+
     fn write_corrupt_backup(path: &std::path::Path, bytes: &[u8]) -> bool {
         static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let ts = chrono::Utc::now().timestamp_millis();
@@ -469,19 +489,34 @@ impl AppSettings {
             && let Ok(rd) = fs::read_dir(parent)
         {
             let prefix = format!("{base_name}.corrupt-");
-            let mut backups: Vec<PathBuf> = rd
+            let keep_name = backup
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string);
+            let mut backups: Vec<(u64, u64, String, PathBuf)> = rd
                 .flatten()
                 .filter_map(|e| {
                     let name = e.file_name();
-                    name.to_str()
-                        .is_some_and(|s| s.starts_with(&prefix))
-                        .then(|| e.path())
+                    let name_str = name.to_str()?;
+                    if !name_str.starts_with(&prefix) {
+                        return None;
+                    }
+                    let p = e.path();
+                    let (bts, bseq) = Self::parse_corrupt_backup_order(name_str, &prefix, &p);
+                    Some((bts, bseq, name_str.to_string(), p))
                 })
                 .collect();
-            backups.sort();
-            let drop_count = backups.len().saturating_sub(3);
-            for old in backups.into_iter().take(drop_count) {
+            backups.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+            let mut to_drop = backups.len().saturating_sub(3);
+            for (_, _, name, old) in backups {
+                if to_drop == 0 {
+                    break;
+                }
+                if keep_name.as_deref() == Some(name.as_str()) {
+                    continue;
+                }
                 let _ = fs::remove_file(old);
+                to_drop -= 1;
             }
         }
         true
@@ -1214,6 +1249,29 @@ mod tests {
             blocked_loaded.save_to(&blocked_path);
             assert_eq!(backup_count(&blocked_dir), 1);
         }
+
+        let mix_dir = dir.join("mixed_old_backups");
+        fs::create_dir_all(&mix_dir).unwrap();
+        let mix_path = mix_dir.join("settings.json");
+        let old_a = mix_dir.join("settings.json.corrupt-1700000000000");
+        let old_b = mix_dir.join("settings.json.corrupt-1700000001000");
+        let old_c = mix_dir.join("settings.json.corrupt-1700000002000");
+        fs::write(&old_a, b"old-a").unwrap();
+        fs::write(&old_b, b"old-b").unwrap();
+        fs::write(&old_c, b"old-c").unwrap();
+        let newest_bad = br#"{"window":"BadNewest","sentinel":"must_survive"}"#;
+        fs::write(&mix_path, newest_bad).unwrap();
+        let _ = AppSettings::load_from(&mix_path);
+        assert!(!old_a.exists());
+        assert!(old_b.exists());
+        assert!(old_c.exists());
+        assert_eq!(backup_count(&mix_dir), 3);
+        let newest_preserved = fs::read_dir(&mix_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt-"))
+            .any(|e| fs::read(e.path()).ok().as_deref() == Some(newest_bad.as_slice()));
+        assert!(newest_preserved);
 
         let _ = fs::remove_dir_all(&dir);
     }

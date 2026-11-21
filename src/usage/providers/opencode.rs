@@ -533,7 +533,7 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
         let mut visited = HashSet::new();
         let mut session = session_id.to_string();
         while let Some((parent, last_copied, fork_created)) = forks.get(&session) {
-            if seq <= *last_copied && created < *fork_created && visited.insert(session.clone()) {
+            if seq <= *last_copied && created <= *fork_created && visited.insert(session.clone()) {
                 session = parent.clone();
             } else {
                 break;
@@ -828,12 +828,13 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO session_v2 VALUES ('s2', '/Users/alice/dev/p', 's1', ?1, '{\"type\":\"through\",\"messageID\":\"m1\"}')",
+            "INSERT INTO session_v2 VALUES ('s2', '/Users/alice/dev/p', 's1', ?1, '{\"type\":\"through\",\"messageID\":\"m1-eq\"}')",
             [base_sec + 100],
         )
         .unwrap();
 
         let no_json_ts = r#"{"role":"assistant","model":{"id":"claude-sonnet-4-6"},"tokens":{"input":100,"output":20}}"#;
+        let eq_sec_msg = r#"{"role":"assistant","model":{"id":"claude-sonnet-4-6"},"tokens":{"input":150,"output":25}}"#;
         let newer_json_ts = format!(
             "{{\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{}}},\"tokens\":{{\"input\":200,\"output\":30}}}}",
             since_ms + 10_000
@@ -850,7 +851,17 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO session_message VALUES ('m2', 's2', 2, ?1, 'assistant', ?2)",
+            "INSERT INTO session_message VALUES ('m1-eq', 's1', 2, ?1, 'assistant', ?2)",
+            rusqlite::params![base_sec + 100, eq_sec_msg],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1-eq-copy', 's2', 2, ?1, 'assistant', ?2)",
+            rusqlite::params![base_sec + 100, eq_sec_msg],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m2', 's2', 3, ?1, 'assistant', ?2)",
             rusqlite::params![base_ms - 100_000, newer_json_ts],
         )
         .unwrap();
@@ -889,15 +900,17 @@ mod tests {
         drop(conn);
 
         let recs = read_opencode_db_records(&db_path, since_ms).unwrap();
-        assert_eq!(recs.len(), 5);
+        assert_eq!(recs.len(), 6);
         assert_eq!(recs[0].timestamp_ms, (base_sec + 60) * 1_000);
         assert_eq!(recs[0].totals.total_tokens(), 120);
-        assert_eq!(recs[1].timestamp_ms, since_ms + 10_000);
-        assert_eq!(recs[1].totals.total_tokens(), 230);
-        assert_eq!(recs[2].timestamp_ms, since_ms + 20_000);
-        assert_eq!(recs[2].totals.total_tokens(), 440);
-        assert_eq!(recs[3].totals.total_tokens(), 55);
-        assert_eq!(recs[4].totals.total_tokens(), 66);
+        assert_eq!(recs[1].timestamp_ms, (base_sec + 100) * 1_000);
+        assert_eq!(recs[1].totals.total_tokens(), 175);
+        assert_eq!(recs[2].timestamp_ms, since_ms + 10_000);
+        assert_eq!(recs[2].totals.total_tokens(), 230);
+        assert_eq!(recs[3].timestamp_ms, since_ms + 20_000);
+        assert_eq!(recs[3].totals.total_tokens(), 440);
+        assert_eq!(recs[4].totals.total_tokens(), 55);
+        assert_eq!(recs[5].totals.total_tokens(), 66);
 
         let _ = fs::remove_dir_all(&dir);
     }

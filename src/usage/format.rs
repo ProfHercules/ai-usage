@@ -642,6 +642,11 @@ pub fn normalize_project_path(raw: &str) -> Option<String> {
     let no_trail = clean.trim_end_matches(['/', '\\']);
     if no_trail.is_empty() {
         Some("/".to_string())
+    } else if std::path::Path::new(no_trail)
+        .components()
+        .all(|c| matches!(c, std::path::Component::CurDir))
+    {
+        None
     } else {
         Some(no_trail.to_string())
     }

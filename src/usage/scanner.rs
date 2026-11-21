@@ -550,12 +550,14 @@ pub struct PersistentScannerState {
     cache_loaded: bool,
     pending_cache_reset: bool,
     initial_prune_done: bool,
+    pending_ag_prune: bool,
     has_completed_once: bool,
     last_pruned_day: String,
     last_pruned_retention_days: Option<u32>,
     last_emitted_day: String,
     last_emitted_minute_bucket: i64,
     next_ag_expiry_ms: Option<i64>,
+    next_non_ag_expiry_ms: Option<i64>,
     rates_disk_loaded: bool,
     rates_fetch_in_flight: Arc<std::sync::atomic::AtomicBool>,
     last_rates_attempt_at: Option<Instant>,
@@ -972,8 +974,13 @@ fn run_scan_core(
     if state.pending_cache_reset {
         state.recover_corrupt_cache(cache_path);
     } else if state.sql_cache.is_none()
-        && let Ok(cache) = UsageSqlCache::open_with_recovery(cache_path)
+        && let Ok((cache, unsaved_salvaged)) =
+            UsageSqlCache::open_with_recovery_salvaged(cache_path)
     {
+        for entry in unsaved_salvaged {
+            state.pending_dirty_keys.insert(entry.key.clone());
+            state.entries.insert(entry.key.clone(), entry);
+        }
         state.sql_cache = Some(cache);
     }
 
@@ -1215,19 +1222,28 @@ fn run_scan_core(
     let non_ag_expired = entries_have_expired_non_ag(&state.entries, scan_since_ms);
     let ag_aged_out =
         scan_since_ms > 0 && state.next_ag_expiry_ms.is_some_and(|ts| ts < scan_since_ms);
-    let needs_prune = retention_days.is_some()
+    let non_ag_aged_out = scan_since_ms > 0
+        && state
+            .next_non_ag_expiry_ms
+            .is_some_and(|ts| ts < scan_since_ms);
+    if ag_aged_out && retention_days.is_some() {
+        state.pending_ag_prune = true;
+    }
+    let needs_disk_prune = retention_days.is_some()
+        && state.sql_cache.is_some()
         && (!state.initial_prune_done
             || state.last_pruned_day != today_day
             || state.last_pruned_retention_days != retention_days
-            || non_ag_expired
-            || ag_aged_out);
+            || state.pending_ag_prune
+            || non_ag_expired);
 
     if let Some(ref ctx) = live
         && ctx.silent
         && state.has_completed_once
         && work_items.is_empty()
-        && !needs_prune
+        && !needs_disk_prune
         && !ag_aged_out
+        && !non_ag_aged_out
         && build_statuses(&tracks) == state.last_statuses
     {
         let done_ms = chrono::Utc::now().timestamp_millis();
@@ -1359,16 +1375,18 @@ fn run_scan_core(
 
     if retention_days.is_none() {
         state.last_pruned_retention_days = None;
+        state.pending_ag_prune = false;
     } else if (!state.initial_prune_done
         || state.last_pruned_day != today_day
         || state.last_pruned_retention_days != retention_days
-        || entries_have_expired_non_ag(&state.entries, scan_since_ms)
-        || ag_aged_out)
+        || state.pending_ag_prune
+        || entries_have_expired_non_ag(&state.entries, scan_since_ms))
         && let Some(ref mut cache) = state.sql_cache
     {
         match cache.prune_expired(&mut state.entries, retention_days, now_ms) {
             Ok(_) => {
                 state.initial_prune_done = true;
+                state.pending_ag_prune = false;
                 state.last_pruned_day = today_day.clone();
                 state.last_pruned_retention_days = retention_days;
             }
@@ -1376,18 +1394,27 @@ fn run_scan_core(
                 state.recover_corrupt_cache(cache_path);
                 let _ = state.flush_pending_dirty(cache_path);
             }
-            Err(_) => {}
+            Err(_) => {
+                state.pending_ag_prune = true;
+            }
         }
     }
 
     let statuses = build_statuses(&tracks);
     state.last_statuses = statuses.clone();
     let all_records = assemble_all_records(&state.entries, scan_since_ms);
-    state.next_ag_expiry_ms = all_records
-        .iter()
-        .filter(|r| r.provider == UsageProviderKind::Antigravity)
-        .map(|r| r.timestamp_ms)
-        .min();
+    let mut next_ag: Option<i64> = None;
+    let mut next_non_ag: Option<i64> = None;
+    for r in &all_records {
+        let slot = if r.provider == UsageProviderKind::Antigravity {
+            &mut next_ag
+        } else {
+            &mut next_non_ag
+        };
+        *slot = Some(slot.map_or(r.timestamp_ms, |m| m.min(r.timestamp_ms)));
+    }
+    state.next_ag_expiry_ms = next_ag;
+    state.next_non_ag_expiry_ms = next_non_ag;
     let done_ms = if live.is_some() {
         chrono::Utc::now().timestamp_millis()
     } else {
@@ -3468,6 +3495,107 @@ mod tests {
             Some("/Users/demo/rescued-proj")
         );
         assert!(st.entries.contains_key(&cached_deleted_key));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn busy_ag_prune_stays_pending_and_retries_same_day_after_unlock() {
+        let root = std::env::temp_dir().join(format!(
+            "ai_usage_busy_ag_prune_retry_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let now_ms = 1_795_200_000_000i64;
+        let expiring_ts = now_ms - 5 * DAY_MS + 10_000;
+        let cache_path = root.join("usage-cache.db");
+        let deleted_ag_key = "/nonexistent/busy-ag.db".to_string();
+        {
+            let mut cache = UsageSqlCache::open_at(&cache_path).unwrap();
+            cache
+                .upsert_batch(&[CachedFileEntry {
+                    key: deleted_ag_key.clone(),
+                    provider: UsageProviderKind::Antigravity,
+                    file_size: 100,
+                    mtime_ms: expiring_ts,
+                    next_offset: 100,
+                    scanned_since_ms: 0,
+                    oversized_lines: 0,
+                    guard_hash: None,
+                    fingerprint: Some("fp-busy".into()),
+                    codex_state: None,
+                    pi_state: None,
+                    ag_unit: Some(
+                        crate::usage::providers::antigravity::AntigravityDbCacheUnit {
+                            candidates: vec![
+                                crate::usage::providers::antigravity::AntigravityCandidate {
+                                    record: UsageRecord {
+                                        provider: UsageProviderKind::Antigravity,
+                                        timestamp_ms: expiring_ts,
+                                        model: "gemini-4-neon".into(),
+                                        rate_model: None,
+                                        session_id: "s-busy".into(),
+                                        project: None,
+                                        totals: UsageTokenTotals {
+                                            uncached_input_tokens: 100,
+                                            cached_input_tokens: 0,
+                                            cache_creation_tokens: 0,
+                                            output_tokens: 10,
+                                            reasoning_tokens: 0,
+                                        },
+                                        cache_creation_1h_tokens: 0,
+                                        reported_cost_usd: None,
+                                        speed: UsageSpeed::Standard,
+                                        dedupe_key: None,
+                                    },
+                                    model_id: 1417,
+                                    model_quality: 4,
+                                    keys: vec!["antigravity:11:busy-1".into()],
+                                    timestamp_quality: 2,
+                                },
+                            ],
+                            models: HashMap::new(),
+                            project: None,
+                        },
+                    ),
+                    records: Vec::new(),
+                    updated_at_ms: expiring_ts,
+                }])
+                .unwrap();
+        }
+
+        let dirs = ProviderDirs::default();
+        let mut st = PersistentScannerState::new();
+        let first = st.scan_isolated(&cache_path, &dirs, Some(5), now_ms);
+        assert_eq!(first.records.len(), 1);
+        assert!(!st.pending_ag_prune);
+
+        let locker = rusqlite::Connection::open(&cache_path).unwrap();
+        locker
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 DELETE FROM cached_files WHERE key = '__none__';",
+            )
+            .unwrap();
+        let expired_scan = st.scan_isolated(&cache_path, &dirs, Some(5), now_ms + 20_000);
+        assert!(expired_scan.records.is_empty());
+        assert!(st.pending_ag_prune);
+        assert!(st.entries.contains_key(&deleted_ag_key));
+
+        locker.execute_batch("ROLLBACK;").unwrap();
+        drop(locker);
+
+        let retried = st.scan_isolated(&cache_path, &dirs, Some(5), now_ms + 30_000);
+        assert!(retried.records.is_empty());
+        assert!(!st.pending_ag_prune);
+        assert!(!st.entries.contains_key(&deleted_ag_key));
+        let on_disk = UsageSqlCache::open_at(&cache_path)
+            .unwrap()
+            .load_all_entries()
+            .unwrap();
+        assert!(!on_disk.contains_key(&deleted_ag_key));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -400,7 +400,11 @@ pub fn aggregate_records(
                         id
                     } else {
                         let resolved = project_resolver.resolve(trimmed);
-                        let id = proj_pool.intern(&resolved);
+                        let id = if resolved.is_empty() {
+                            NONE_IDX
+                        } else {
+                            proj_pool.intern(&resolved)
+                        };
                         raw_proj_map.insert(trimmed, id);
                         id
                     };
@@ -1369,5 +1373,24 @@ mod tests {
         assert_eq!(merged.models[1].provider, UsageProviderKind::Codex);
         assert_eq!(merged.projects[0].project_key, "/a/shared/app");
         assert_eq!(merged.projects[1].project_key, "/b/shared/app");
+
+        assert_eq!(crate::usage::format::normalize_project_path("."), None);
+        assert_eq!(crate::usage::format::normalize_project_path("./"), None);
+        let dot_rec = mk(UsageProviderKind::Claude, ".");
+        let dot_buckets = aggregate_records(
+            &[dot_rec],
+            &window,
+            &rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
+        assert_eq!(dot_buckets.len(), 1);
+        assert_eq!(dot_buckets[0].project, None);
+        let unassigned_filter: BTreeSet<String> = [UNASSIGNED_PROJECT_KEY.to_string()].into();
+        let filtered = merge_buckets(&dot_buckets, &BTreeSet::new(), |b| {
+            unassigned_filter.contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
+        });
+        assert_eq!(filtered.total_tokens, 1_000);
     }
 }

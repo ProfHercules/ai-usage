@@ -2786,6 +2786,22 @@ fn render_time_table(
     active_providers: &[UsageProviderKind],
 ) -> El {
     let col_label = state.view.window.resolution.period_noun();
+    let provider_col_w = match active_providers.len() {
+        0..=3 => 112.0,
+        4 => 98.0,
+        5 => 86.0,
+        _ => 76.0,
+    };
+    let total_col_w = if active_providers.len() >= 6 {
+        86.0
+    } else {
+        104.0
+    };
+    let tokens_col_w = if active_providers.len() >= 6 {
+        72.0
+    } else {
+        88.0
+    };
     let mut header_row = row()
         .w_full()
         .py(8.0)
@@ -2793,7 +2809,7 @@ fn render_time_table(
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .center_y()
         .child(
-            el().grow(1.0).shrink().child(
+            el().grow(1.0).shrink().min_w(104.0).child(
                 text(col_label)
                     .font(tnum(11.5, 400.0, 15.0))
                     .color(theme.text_muted),
@@ -2802,7 +2818,7 @@ fn render_time_table(
 
     for &provider in active_providers {
         header_row = header_row.child(
-            row().w(112.0).justify_end().child(
+            row().w(provider_col_w).shrink().justify_end().child(
                 text(provider.label())
                     .font(tnum(11.5, 400.0, 15.0))
                     .color(theme.text_muted),
@@ -2811,14 +2827,14 @@ fn render_time_table(
     }
     header_row = header_row
         .child(
-            row().w(104.0).justify_end().child(
+            row().w(total_col_w).shrink().justify_end().child(
                 text("Total")
                     .font(tnum(11.5, 400.0, 15.0))
                     .color(theme.text_muted),
             ),
         )
         .child(
-            row().w(88.0).justify_end().child(
+            row().w(tokens_col_w).shrink().justify_end().child(
                 text("Tokens")
                     .font(tnum(11.5, 400.0, 15.0))
                     .color(theme.text_muted),
@@ -2898,11 +2914,12 @@ fn render_time_table(
             .child(
                 el().grow(1.0)
                     .shrink()
+                    .min_w(104.0)
                     .child(text(label).font(tnum(13.0, 400.0, 18.0)).color(theme.text)),
             );
         for cost in per_provider {
             r = r.child(
-                row().w(112.0).justify_end().child(
+                row().w(provider_col_w).shrink().justify_end().child(
                     text(format_usd(cost))
                         .font(tnum(13.0, 400.0, 18.0))
                         .color(theme.text_muted),
@@ -2911,14 +2928,14 @@ fn render_time_table(
         }
         r = r
             .child(
-                row().w(104.0).justify_end().child(
+                row().w(total_col_w).shrink().justify_end().child(
                     text(format_usd(total_cost))
                         .font(tnum(13.0, 500.0, 18.0))
                         .color(theme.text),
                 ),
             )
             .child(
-                row().w(88.0).justify_end().child(
+                row().w(tokens_col_w).shrink().justify_end().child(
                     text(format_tokens(total_toks))
                         .font(tnum(13.0, 400.0, 18.0))
                         .color(theme.text_muted),
