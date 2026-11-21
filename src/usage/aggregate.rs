@@ -1,11 +1,11 @@
 use chrono::{Duration, TimeZone, Utc};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::Path;
 
 use super::format::{HOUR_MS, LocalDayCache, month_key, parse_ymd, shorten_home_path};
 use super::pricing::{
-    CostSource, RateTable, cache_savings_usd_with_raw_model, price_usage_with_raw_model,
+    CostSource, ModelRate, RateTable, price_and_savings_with_rate, resolve_effective_rate,
 };
 use super::project::ProjectRootResolver;
 use super::providers::antigravity::antigravity_rate_model;
@@ -15,6 +15,57 @@ use super::types::{
     UNASSIGNED_PROJECT_KEY, UsageBucket, UsageProviderKind, UsageRecord, UsageSpeed,
     UsageTokenTotals, UsageWindow,
 };
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for c in chunks {
+            let word = u64::from_ne_bytes(*c);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+type FxHashSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
 
 pub fn resolve_model_aliases(aliases: &BTreeMap<String, String>) -> HashMap<String, String> {
     let trimmed: HashMap<&str, &str> = aliases
@@ -93,56 +144,54 @@ pub fn merge_usage_copies(held: &UsageRecord, copy: &UsageRecord) -> UsageRecord
     merged
 }
 
-fn smallest_grok_copy(held: &UsageRecord, copy: &UsageRecord) -> UsageRecord {
-    let a = held.totals;
-    let b = copy.totals;
-    let reported_cost_usd = match (
-        valid_reported_cost(held.reported_cost_usd),
-        valid_reported_cost(copy.reported_cost_usd),
-    ) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (a, b) => a.or(b),
-    };
-    let mut merged = held.clone();
-    if merged.session_id.is_empty() && !copy.session_id.is_empty() {
-        merged.session_id = copy.session_id.clone();
-    }
-    if merged.project.is_none() && copy.project.is_some() {
-        merged.project = copy.project.clone();
-    }
-    merged.totals = UsageTokenTotals {
-        uncached_input_tokens: a.uncached_input_tokens.min(b.uncached_input_tokens),
-        cached_input_tokens: a.cached_input_tokens.min(b.cached_input_tokens),
-        cache_creation_tokens: a.cache_creation_tokens.min(b.cache_creation_tokens),
-        output_tokens: a.output_tokens.min(b.output_tokens),
-        reasoning_tokens: a.reasoning_tokens.min(b.reasoning_tokens),
-    };
-    merged.reported_cost_usd = reported_cost_usd;
-    merged
+const NONE_IDX: u32 = u32::MAX;
+
+#[derive(Default)]
+struct StringPool {
+    values: Vec<String>,
+    index: FxHashMap<String, u32>,
 }
 
-fn map_record_model(mut record: UsageRecord, aliases: &HashMap<String, String>) -> UsageRecord {
-    let trimmed = record.model.trim();
-    if let Some(target) = aliases.get(trimmed) {
-        record.model = target.clone();
-        record.rate_model = match record.provider {
-            UsageProviderKind::Antigravity => {
-                let rm = antigravity_rate_model(target);
-                (rm != *target).then_some(rm)
-            }
-            UsageProviderKind::Pi => target.find('/').map(|idx| target[idx + 1..].to_string()),
-            _ => None,
-        };
+impl StringPool {
+    #[inline]
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.index.get(s) {
+            return id;
+        }
+        let id = self.values.len() as u32;
+        self.values.push(s.to_string());
+        self.index.insert(s.to_string(), id);
+        id
     }
-    record
+
+    #[inline]
+    fn get(&self, id: u32) -> &str {
+        &self.values[id as usize]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CompactRecord {
+    model_idx: u32,
+    rate_model_idx: u32,
+    raw_model_idx: u32,
+    session_idx: u32,
+    totals: UsageTokenTotals,
+    cache_creation_1h_tokens: u64,
+    reported_cost_usd: Option<f64>,
+    speed: UsageSpeed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BucketKey {
+    day_idx: u32,
+    hour_start_ms: Option<i64>,
+    provider: UsageProviderKind,
+    model_idx: u32,
+    project_idx: u32,
 }
 
 struct MutableBucket {
-    day: String,
-    hour_start_ms: Option<i64>,
-    provider: UsageProviderKind,
-    model: String,
-    project: Option<String>,
     totals: UsageTokenTotals,
     cost_usd: f64,
     cache_savings_usd: f64,
@@ -152,16 +201,14 @@ struct MutableBucket {
     unpriced_records: u64,
     unpriced_tokens: u64,
     provider_reported_records: u64,
-    sessions: HashSet<String>,
+    sessions: FxHashSet<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BucketKey {
-    day: String,
-    hour_start_ms: Option<i64>,
-    provider: UsageProviderKind,
-    model: String,
-    project: Option<String>,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RateCacheKey {
+    model_idx: u32,
+    rate_model_idx: u32,
+    raw_model_idx: u32,
 }
 
 pub fn aggregate_records(
@@ -172,17 +219,45 @@ pub fn aggregate_records(
     aliases: &HashMap<String, String>,
     project_resolver: &mut ProjectRootResolver,
 ) -> Vec<UsageBucket> {
-    let mut buckets: HashMap<BucketKey, MutableBucket> = HashMap::new();
-    let mut seen: HashMap<(UsageProviderKind, &str), (BucketKey, Option<&str>, UsageRecord)> =
-        HashMap::new();
+    let mut buckets: FxHashMap<BucketKey, MutableBucket> = FxHashMap::default();
+    let mut seen: FxHashMap<(UsageProviderKind, &str), (BucketKey, CompactRecord)> =
+        FxHashMap::default();
     let mut day_cache = LocalDayCache::default();
+
+    let mut day_pool = StringPool::default();
+    let mut model_pool = StringPool::default();
+    let mut proj_pool = StringPool::default();
+    let mut sess_pool = StringPool::default();
+    let mut raw_proj_map: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut rate_memo: FxHashMap<RateCacheKey, (Option<&ModelRate>, bool)> = FxHashMap::default();
+
+    // Pre-compute alias targets once per distinct alias (tiny map) so inner loop avoids String allocs.
+    let mut alias_targets: FxHashMap<&str, (u32, u32, u32)> = FxHashMap::default();
+    let has_aliases = !aliases.is_empty();
+    if has_aliases {
+        for (src, dst) in aliases {
+            let dst_idx = model_pool.intern(dst);
+            let ag_rm = {
+                let rm = antigravity_rate_model(dst);
+                if rm != *dst {
+                    model_pool.intern(&rm)
+                } else {
+                    NONE_IDX
+                }
+            };
+            let pi_rm = dst
+                .find('/')
+                .map(|idx| model_pool.intern(&dst[idx + 1..]))
+                .unwrap_or(NONE_IDX);
+            alias_targets.insert(src.as_str(), (dst_idx, ag_rm, pi_rm));
+        }
+    }
 
     let hourly_bounds = match (window.since_time_ms, window.until_time_ms) {
         (Some(s), Some(u)) if window.resolution == ChartResolution::Hour => Some((s, u)),
         _ => None,
     };
 
-    // Coarse UTC bounds cull out-of-window records with a single integer compare before timezone lookups
     let (coarse_min_ms, coarse_max_ms) = if let Some((s, u)) = hourly_bounds {
         (s, u)
     } else {
@@ -197,104 +272,182 @@ pub fn aggregate_records(
         (cmin, cmax)
     };
 
-    let has_aliases = !aliases.is_empty();
-
     for raw in records {
         if raw.timestamp_ms < coarse_min_ms || raw.timestamp_ms >= coarse_max_ms {
             continue;
         }
 
-        let (day, hour_start_ms) = if let Some((since_ms, until_ms)) = hourly_bounds {
+        let (day_idx, hour_start_ms) = if let Some((since_ms, until_ms)) = hourly_bounds {
             if raw.timestamp_ms < since_ms || raw.timestamp_ms >= until_ms {
                 continue;
             }
             let hour_idx = (raw.timestamp_ms - since_ms).div_euclid(HOUR_MS);
             let h_start = since_ms + hour_idx * HOUR_MS;
-            let day = day_cache.day_for_ms(h_start).to_string();
-            (day, Some(h_start))
+            let day_str = day_cache.day_for_ms(h_start);
+            (day_pool.intern(day_str), Some(h_start))
         } else {
             let actual_day = day_cache.day_for_ms(raw.timestamp_ms);
             if actual_day < window.since_day.as_str() || actual_day > window.until_day.as_str() {
                 continue;
             }
-            let period_day = match window.resolution {
-                ChartResolution::Hour | ChartResolution::Day => actual_day.to_string(),
-                ChartResolution::Week => day_cache.week_for_ms(raw.timestamp_ms),
-                ChartResolution::Month => month_key(actual_day),
+            let d_idx = match window.resolution {
+                ChartResolution::Hour | ChartResolution::Day => day_pool.intern(actual_day),
+                ChartResolution::Week => {
+                    let w = day_cache.week_for_ms(raw.timestamp_ms);
+                    day_pool.intern(&w)
+                }
+                ChartResolution::Month => {
+                    let m = month_key(actual_day);
+                    day_pool.intern(&m)
+                }
             };
-            (period_day, None)
+            (d_idx, None)
         };
 
-        let project = raw
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|p| project_resolver.resolve(p));
+        let project_idx = match raw.project.as_deref() {
+            Some(raw_p) => {
+                let trimmed = raw_p.trim();
+                if trimmed.is_empty() {
+                    NONE_IDX
+                } else if let Some(&id) = raw_proj_map.get(trimmed) {
+                    id
+                } else {
+                    let resolved = project_resolver.resolve(trimmed);
+                    let id = proj_pool.intern(&resolved);
+                    raw_proj_map.insert(trimmed, id);
+                    id
+                }
+            }
+            None => NONE_IDX,
+        };
 
-        let (raw_model, rec): (Option<&str>, Cow<'_, UsageRecord>) =
-            if has_aliases && aliases.contains_key(raw.model.trim()) {
-                (
-                    Some(raw.model.as_str()),
-                    Cow::Owned(map_record_model(raw.clone(), aliases)),
-                )
-            } else {
-                (None, Cow::Borrowed(raw))
+        let (model_idx, rate_model_idx, raw_model_idx) = if has_aliases
+            && let Some(&(dst_idx, ag_rm, pi_rm)) = alias_targets.get(raw.model.trim())
+        {
+            let rm_idx = match raw.provider {
+                UsageProviderKind::Antigravity => ag_rm,
+                UsageProviderKind::Pi => pi_rm,
+                _ => NONE_IDX,
             };
+            (dst_idx, rm_idx, model_pool.intern(&raw.model))
+        } else {
+            let m_idx = model_pool.intern(&raw.model);
+            let rm_idx = raw
+                .rate_model
+                .as_deref()
+                .map(|rm| model_pool.intern(rm))
+                .unwrap_or(NONE_IDX);
+            (m_idx, rm_idx, NONE_IDX)
+        };
+
+        let session_idx = if raw.session_id.is_empty() {
+            NONE_IDX
+        } else {
+            sess_pool.intern(&raw.session_id)
+        };
+
+        let compact = CompactRecord {
+            model_idx,
+            rate_model_idx,
+            raw_model_idx,
+            session_idx,
+            totals: raw.totals,
+            cache_creation_1h_tokens: raw.cache_creation_1h_tokens,
+            reported_cost_usd: raw.reported_cost_usd,
+            speed: raw.speed,
+        };
 
         let bkey = BucketKey {
-            day,
+            day_idx,
             hour_start_ms,
-            provider: rec.provider,
-            model: rec.model.clone(),
-            project,
+            provider: raw.provider,
+            model_idx,
+            project_idx,
         };
 
         if let Some(ref key) = raw.dedupe_key {
-            if let Some((held_bkey, held_raw_model, held)) =
-                seen.get_mut(&(rec.provider, key.as_str()))
-            {
-                if held_bkey.project.is_none() && bkey.project.is_some() {
-                    held_bkey.project = bkey.project;
+            if let Some((held_bkey, held)) = seen.get_mut(&(raw.provider, key.as_str())) {
+                if held_bkey.project_idx == NONE_IDX && bkey.project_idx != NONE_IDX {
+                    held_bkey.project_idx = bkey.project_idx;
                 }
-                if held_raw_model.is_none() && raw_model.is_some() {
-                    *held_raw_model = raw_model;
+                if held.raw_model_idx == NONE_IDX && compact.raw_model_idx != NONE_IDX {
+                    held.raw_model_idx = compact.raw_model_idx;
                 }
-                *held = if rec.provider == UsageProviderKind::Grok {
-                    smallest_grok_copy(held, rec.as_ref())
+                if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
+                    held.session_idx = compact.session_idx;
+                }
+                let a = held.totals;
+                let b = compact.totals;
+                if raw.provider == UsageProviderKind::Grok {
+                    held.reported_cost_usd = match (
+                        valid_reported_cost(held.reported_cost_usd),
+                        valid_reported_cost(compact.reported_cost_usd),
+                    ) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (x, y) => x.or(y),
+                    };
+                    held.totals = UsageTokenTotals {
+                        uncached_input_tokens: a.uncached_input_tokens.min(b.uncached_input_tokens),
+                        cached_input_tokens: a.cached_input_tokens.min(b.cached_input_tokens),
+                        cache_creation_tokens: a.cache_creation_tokens.min(b.cache_creation_tokens),
+                        output_tokens: a.output_tokens.min(b.output_tokens),
+                        reasoning_tokens: a.reasoning_tokens.min(b.reasoning_tokens),
+                    };
                 } else {
-                    merge_usage_copies(held, rec.as_ref())
-                };
+                    held.reported_cost_usd = match (
+                        valid_reported_cost(held.reported_cost_usd),
+                        valid_reported_cost(compact.reported_cost_usd),
+                    ) {
+                        (Some(x), Some(y)) => Some(x.max(y)),
+                        (x, y) => x.or(y),
+                    };
+                    held.cache_creation_1h_tokens = held
+                        .cache_creation_1h_tokens
+                        .max(compact.cache_creation_1h_tokens);
+                    held.totals = UsageTokenTotals {
+                        uncached_input_tokens: a.uncached_input_tokens.max(b.uncached_input_tokens),
+                        cached_input_tokens: a.cached_input_tokens.max(b.cached_input_tokens),
+                        cache_creation_tokens: a.cache_creation_tokens.max(b.cache_creation_tokens),
+                        output_tokens: a.output_tokens.max(b.output_tokens),
+                        reasoning_tokens: a.reasoning_tokens.max(b.reasoning_tokens),
+                    };
+                }
             } else {
-                seen.insert(
-                    (rec.provider, key.as_str()),
-                    (bkey, raw_model, rec.into_owned()),
-                );
+                seen.insert((raw.provider, key.as_str()), (bkey, compact));
             }
         } else {
             accumulate_into_buckets(
                 &mut buckets,
                 bkey,
-                rec.as_ref(),
-                raw_model,
+                compact,
+                &model_pool,
                 rates,
                 overrides,
+                &mut rate_memo,
             );
         }
     }
 
-    for (bkey, raw_model, rec) in seen.into_values() {
-        accumulate_into_buckets(&mut buckets, bkey, &rec, raw_model, rates, overrides);
+    for (bkey, rec) in seen.into_values() {
+        accumulate_into_buckets(
+            &mut buckets,
+            bkey,
+            rec,
+            &model_pool,
+            rates,
+            overrides,
+            &mut rate_memo,
+        );
     }
 
     buckets
-        .into_values()
-        .map(|b| UsageBucket {
-            day: b.day,
-            hour_start_ms: b.hour_start_ms,
-            provider: b.provider,
-            model: b.model,
-            project: b.project,
+        .into_iter()
+        .map(|(k, b)| UsageBucket {
+            day: day_pool.get(k.day_idx).to_string(),
+            hour_start_ms: k.hour_start_ms,
+            provider: k.provider,
+            model: model_pool.get(k.model_idx).to_string(),
+            project: (k.project_idx != NONE_IDX).then(|| proj_pool.get(k.project_idx).to_string()),
             totals: b.totals,
             cost_usd: b.cost_usd,
             cache_savings_usd: b.cache_savings_usd,
@@ -304,41 +457,58 @@ pub fn aggregate_records(
             unpriced_records: b.unpriced_records,
             unpriced_tokens: b.unpriced_tokens,
             provider_reported_records: b.provider_reported_records,
-            sessions: b.sessions.into_iter().collect(),
+            sessions: b
+                .sessions
+                .into_iter()
+                .map(|id| sess_pool.get(id).to_string())
+                .collect(),
         })
         .collect()
 }
 
-fn accumulate_into_buckets(
-    buckets: &mut HashMap<BucketKey, MutableBucket>,
+fn accumulate_into_buckets<'a>(
+    buckets: &mut FxHashMap<BucketKey, MutableBucket>,
     bkey: BucketKey,
-    rec: &UsageRecord,
-    raw_model: Option<&str>,
-    rates: &RateTable,
-    overrides: Option<&RateTable>,
+    rec: CompactRecord,
+    model_pool: &StringPool,
+    rates: &'a RateTable,
+    overrides: Option<&'a RateTable>,
+    rate_memo: &mut FxHashMap<RateCacheKey, (Option<&'a ModelRate>, bool)>,
 ) {
-    let priced = price_usage_with_raw_model(rates, rec, raw_model, overrides);
-    let savings = cache_savings_usd_with_raw_model(rates, rec, raw_model, overrides);
+    let rkey = RateCacheKey {
+        model_idx: rec.model_idx,
+        rate_model_idx: rec.rate_model_idx,
+        raw_model_idx: rec.raw_model_idx,
+    };
+    let (rate, is_override) = *rate_memo.entry(rkey).or_insert_with(|| {
+        let model = model_pool.get(rec.model_idx);
+        let rate_model =
+            (rec.rate_model_idx != NONE_IDX).then(|| model_pool.get(rec.rate_model_idx));
+        let raw_model = (rec.raw_model_idx != NONE_IDX).then(|| model_pool.get(rec.raw_model_idx));
+        resolve_effective_rate(rates, model, rate_model, raw_model, overrides)
+    });
 
-    let bucket = buckets
-        .entry(bkey.clone())
-        .or_insert_with(|| MutableBucket {
-            day: bkey.day,
-            hour_start_ms: bkey.hour_start_ms,
-            provider: bkey.provider,
-            model: bkey.model,
-            project: bkey.project,
-            totals: UsageTokenTotals::default(),
-            cost_usd: 0.0,
-            cache_savings_usd: 0.0,
-            category_cost: CategoryCost::default(),
-            speed_cost: SpeedCost::default(),
-            records: 0,
-            unpriced_records: 0,
-            unpriced_tokens: 0,
-            provider_reported_records: 0,
-            sessions: HashSet::new(),
-        });
+    let (priced, savings) = price_and_savings_with_rate(
+        rate,
+        is_override,
+        rec.totals,
+        rec.cache_creation_1h_tokens,
+        rec.reported_cost_usd,
+        rec.speed,
+    );
+
+    let bucket = buckets.entry(bkey).or_insert_with(|| MutableBucket {
+        totals: UsageTokenTotals::default(),
+        cost_usd: 0.0,
+        cache_savings_usd: 0.0,
+        category_cost: CategoryCost::default(),
+        speed_cost: SpeedCost::default(),
+        records: 0,
+        unpriced_records: 0,
+        unpriced_tokens: 0,
+        provider_reported_records: 0,
+        sessions: FxHashSet::default(),
+    });
 
     bucket.totals.add_assign(rec.totals);
     bucket.cost_usd += priced.cost_usd;
@@ -367,8 +537,8 @@ fn accumulate_into_buckets(
         }
         CostSource::ModelPriced => {}
     }
-    if !rec.session_id.is_empty() {
-        bucket.sessions.insert(rec.session_id.clone());
+    if rec.session_idx != NONE_IDX {
+        bucket.sessions.insert(rec.session_idx);
     }
 }
 
@@ -391,32 +561,32 @@ where
         cost_usd: f64,
         total_tokens: u64,
         records: u64,
-        sessions: HashSet<&'a str>,
+        sessions: FxHashSet<&'a str>,
     }
     let mut by_provider: BTreeMap<UsageProviderKind, ProvAcc<'_>> = BTreeMap::new();
 
-    struct ModelAcc {
+    struct ModelAcc<'a> {
         provider: UsageProviderKind,
-        model: String,
+        model: &'a str,
         cost_usd: f64,
         tokens: UsageTokenTotals,
         records: u64,
         unpriced_records: u64,
         unpriced_tokens: u64,
     }
-    let mut by_model: HashMap<(UsageProviderKind, String), ModelAcc> = HashMap::new();
+    let mut by_model: FxHashMap<(UsageProviderKind, &str), ModelAcc<'_>> = FxHashMap::default();
 
     struct ProjAcc<'a> {
-        project_key: String,
+        project_key: &'a str,
         cost_usd: f64,
         tokens: UsageTokenTotals,
         records: u64,
-        sessions: HashSet<(UsageProviderKind, &'a str)>,
-        provider_tokens: HashMap<UsageProviderKind, u64>,
+        sessions: FxHashSet<(UsageProviderKind, &'a str)>,
+        provider_tokens: FxHashMap<UsageProviderKind, u64>,
     }
-    let mut by_project: HashMap<String, ProjAcc<'_>> = HashMap::new();
+    let mut by_project: FxHashMap<&str, ProjAcc<'_>> = FxHashMap::default();
 
-    let mut by_day: BTreeMap<String, (f64, u64, BTreeMap<UsageProviderKind, PeriodProviderValue>)> =
+    let mut by_day: BTreeMap<&str, (f64, u64, BTreeMap<UsageProviderKind, PeriodProviderValue>)> =
         BTreeMap::new();
     let mut by_hour: BTreeMap<i64, (f64, u64, BTreeMap<UsageProviderKind, PeriodProviderValue>)> =
         BTreeMap::new();
@@ -447,7 +617,7 @@ where
                 cost_usd: 0.0,
                 total_tokens: 0,
                 records: 0,
-                sessions: HashSet::new(),
+                sessions: FxHashSet::default(),
             });
         prov.cost_usd += bucket.cost_usd;
         prov.total_tokens = prov.total_tokens.saturating_add(b_tokens);
@@ -457,10 +627,10 @@ where
         }
 
         let m_acc = by_model
-            .entry((bucket.provider, bucket.model.clone()))
+            .entry((bucket.provider, bucket.model.as_str()))
             .or_insert_with(|| ModelAcc {
                 provider: bucket.provider,
-                model: bucket.model.clone(),
+                model: bucket.model.as_str(),
                 cost_usd: 0.0,
                 tokens: UsageTokenTotals::default(),
                 records: 0,
@@ -479,16 +649,14 @@ where
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(UNASSIGNED_PROJECT_KEY);
-        let p_acc = by_project
-            .entry(proj_key.to_string())
-            .or_insert_with(|| ProjAcc {
-                project_key: proj_key.to_string(),
-                cost_usd: 0.0,
-                tokens: UsageTokenTotals::default(),
-                records: 0,
-                sessions: HashSet::new(),
-                provider_tokens: HashMap::new(),
-            });
+        let p_acc = by_project.entry(proj_key).or_insert_with(|| ProjAcc {
+            project_key: proj_key,
+            cost_usd: 0.0,
+            tokens: UsageTokenTotals::default(),
+            records: 0,
+            sessions: FxHashSet::default(),
+            provider_tokens: FxHashMap::default(),
+        });
         p_acc.cost_usd += bucket.cost_usd;
         p_acc.tokens.add_assign(bucket.totals);
         p_acc.records += bucket.records;
@@ -499,7 +667,7 @@ where
         *prov_tok = prov_tok.saturating_add(b_tokens);
 
         let d_entry = by_day
-            .entry(bucket.day.clone())
+            .entry(bucket.day.as_str())
             .or_insert_with(|| (0.0, 0, BTreeMap::new()));
         d_entry.0 += bucket.cost_usd;
         d_entry.1 = d_entry.1.saturating_add(b_tokens);
@@ -548,7 +716,7 @@ where
         .map(|acc| {
             let m_tokens = acc.tokens.total_tokens();
             ModelTotals {
-                model: acc.model,
+                model: acc.model.to_string(),
                 provider: acc.provider,
                 cost_usd: acc.cost_usd,
                 total_tokens: m_tokens,
@@ -580,8 +748,8 @@ where
     let home_dir = dirs::home_dir();
     let home_str = home_dir.as_deref().and_then(|p| p.to_str());
 
-    let mut basename_counts: HashMap<String, usize> = HashMap::new();
-    for pk in by_project.keys() {
+    let mut basename_counts: FxHashMap<&str, usize> = FxHashMap::default();
+    for &pk in by_project.keys() {
         if pk == UNASSIGNED_PROJECT_KEY {
             continue;
         }
@@ -589,8 +757,7 @@ where
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or(pk.as_str())
-            .to_string();
+            .unwrap_or(pk);
         *basename_counts.entry(base).or_insert(0) += 1;
     }
 
@@ -601,12 +768,12 @@ where
             let (display_name, display_path) = if acc.project_key == UNASSIGNED_PROJECT_KEY {
                 ("Unassigned".to_string(), None)
             } else {
-                let path = Path::new(&acc.project_key);
+                let path = Path::new(acc.project_key);
                 let base = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&acc.project_key);
+                    .unwrap_or(acc.project_key);
                 let parent = path
                     .parent()
                     .and_then(|p| p.file_name())
@@ -617,7 +784,7 @@ where
                     (true, Some(p)) => format!("{p}/{base}"),
                     _ => base.to_string(),
                 };
-                (name, Some(shorten_home_path(&acc.project_key, home_str)))
+                (name, Some(shorten_home_path(acc.project_key, home_str)))
             };
 
             let mut providers_vec: Vec<(UsageProviderKind, u64)> =
@@ -625,7 +792,7 @@ where
             providers_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
             ProjectTotals {
-                project_key: acc.project_key,
+                project_key: acc.project_key.to_string(),
                 display_name,
                 display_path,
                 providers: providers_vec.into_iter().map(|(p, _)| p).collect(),
@@ -658,7 +825,7 @@ where
     let daily: Vec<DailyTotals> = by_day
         .into_iter()
         .map(|(day, (c, t, bp))| DailyTotals {
-            day,
+            day: day.to_string(),
             cost_usd: c,
             total_tokens: t,
             by_provider: bp,

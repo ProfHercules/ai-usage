@@ -575,18 +575,114 @@ fn rates_at(rate: &ModelRate, speed: UsageSpeed, totals: UsageTokenTotals) -> To
     }
 }
 
-fn record_rate<'a>(table: &'a RateTable, record: &UsageRecord) -> Option<&'a ModelRate> {
-    if let Some(ref rm) = record.rate_model
-        && let Some(rate) = table.lookup(rm)
-    {
-        return Some(rate);
-    }
-    table.lookup(&record.model)
+fn sum_categories(cost: CategoryCost) -> f64 {
+    cost.input + cost.cache_read + cost.cache_write + cost.output
 }
 
-fn cost_by_category(record: &UsageRecord, rates: TokenRates) -> CategoryCost {
-    let t = record.totals;
-    let one_hour = record.cache_creation_1h_tokens.min(t.cache_creation_tokens);
+pub(crate) fn resolve_effective_rate<'a>(
+    table: &'a RateTable,
+    model: &str,
+    rate_model: Option<&str>,
+    raw_model: Option<&str>,
+    overrides: Option<&'a RateTable>,
+) -> (Option<&'a ModelRate>, bool) {
+    if let Some(o) = overrides
+        && let Some(rate) = raw_model
+            .and_then(|m| o.get_exact(m))
+            .or_else(|| o.get_exact(model))
+    {
+        return (Some(rate), true);
+    }
+    let rate = rate_model
+        .and_then(|rm| table.lookup(rm))
+        .or_else(|| table.lookup(model));
+    (rate, false)
+}
+
+pub(crate) fn price_and_savings_with_rate(
+    rate: Option<&ModelRate>,
+    is_override: bool,
+    totals: UsageTokenTotals,
+    cache_creation_1h_tokens: u64,
+    reported_cost_usd: Option<f64>,
+    speed: UsageSpeed,
+) -> (PricedUsage, f64) {
+    let reported = if !is_override {
+        reported_cost_usd.filter(|v| v.is_finite() && *v >= 0.0)
+    } else {
+        None
+    };
+
+    let unsplit = |cost_usd: f64, cost_source: CostSource| PricedUsage {
+        cost_usd,
+        cost_source,
+        category_cost_usd: None,
+        speed_premium_usd: 0.0,
+    };
+
+    let Some(rate) = rate else {
+        let priced = match reported {
+            Some(c) => unsplit(c, CostSource::ProviderReported),
+            None => unsplit(0.0, CostSource::Unpriced),
+        };
+        return (priced, 0.0);
+    };
+
+    let active_rates = rates_at(rate, speed, totals);
+    let savings = totals.cached_input_tokens as f64
+        * (active_rates.input_cost_per_token - active_rates.cache_read_cost_per_token).max(0.0);
+
+    let list_cost = cost_by_category_parts(totals, cache_creation_1h_tokens, active_rates);
+    let list_cost_usd = sum_categories(list_cost);
+    if let Some(rep) = reported
+        && list_cost_usd <= 0.0
+    {
+        return (unsplit(rep, CostSource::ProviderReported), savings);
+    }
+
+    let premium_usd = if speed == UsageSpeed::Standard {
+        0.0
+    } else {
+        let std_cost = sum_categories(cost_by_category_parts(
+            totals,
+            cache_creation_1h_tokens,
+            rates_at(rate, UsageSpeed::Standard, totals),
+        ));
+        (list_cost_usd - std_cost).max(0.0)
+    };
+
+    let scale = match reported {
+        Some(rep) => rep / list_cost_usd,
+        None => 1.0,
+    };
+
+    (
+        PricedUsage {
+            cost_usd: reported.unwrap_or(list_cost_usd),
+            cost_source: if reported.is_some() {
+                CostSource::ProviderReported
+            } else {
+                CostSource::ModelPriced
+            },
+            category_cost_usd: Some(CategoryCost {
+                input: list_cost.input * scale,
+                cache_read: list_cost.cache_read * scale,
+                cache_write: list_cost.cache_write * scale,
+                output: list_cost.output * scale,
+                unsplit: 0.0,
+            }),
+            speed_premium_usd: premium_usd * scale,
+        },
+        savings,
+    )
+}
+
+fn cost_by_category_parts(
+    t: UsageTokenTotals,
+    cache_creation_1h_tokens: u64,
+    rates: TokenRates,
+) -> CategoryCost {
+    let one_hour = cache_creation_1h_tokens.min(t.cache_creation_tokens);
     CategoryCost {
         input: t.uncached_input_tokens as f64 * rates.input_cost_per_token,
         cache_read: t.cached_input_tokens as f64 * rates.cache_read_cost_per_token,
@@ -596,21 +692,6 @@ fn cost_by_category(record: &UsageRecord, rates: TokenRates) -> CategoryCost {
         output: t.output_tokens as f64 * rates.output_cost_per_token,
         unsplit: 0.0,
     }
-}
-
-fn sum_categories(cost: CategoryCost) -> f64 {
-    cost.input + cost.cache_read + cost.cache_write + cost.output
-}
-
-fn override_rate_for<'a>(
-    overrides: Option<&'a RateTable>,
-    record: &UsageRecord,
-    raw_model: Option<&str>,
-) -> Option<&'a ModelRate> {
-    let o = overrides?;
-    raw_model
-        .and_then(|m| o.get_exact(m))
-        .or_else(|| o.get_exact(&record.model))
 }
 
 pub fn price_usage(
@@ -627,68 +708,22 @@ pub fn price_usage_with_raw_model(
     raw_model: Option<&str>,
     overrides: Option<&RateTable>,
 ) -> PricedUsage {
-    let override_rate = override_rate_for(overrides, record, raw_model);
-    let reported = if override_rate.is_none() {
-        record
-            .reported_cost_usd
-            .filter(|v| v.is_finite() && *v >= 0.0)
-    } else {
-        None
-    };
-
-    let unsplit = |cost_usd: f64, cost_source: CostSource| PricedUsage {
-        cost_usd,
-        cost_source,
-        category_cost_usd: None,
-        speed_premium_usd: 0.0,
-    };
-
-    let Some(rate) = override_rate.or_else(|| record_rate(table, record)) else {
-        return match reported {
-            Some(c) => unsplit(c, CostSource::ProviderReported),
-            None => unsplit(0.0, CostSource::Unpriced),
-        };
-    };
-
-    let list_cost = cost_by_category(record, rates_at(rate, record.speed, record.totals));
-    let list_cost_usd = sum_categories(list_cost);
-    if let Some(rep) = reported
-        && list_cost_usd <= 0.0
-    {
-        return unsplit(rep, CostSource::ProviderReported);
-    }
-
-    let premium_usd = if record.speed == UsageSpeed::Standard {
-        0.0
-    } else {
-        let std_cost = sum_categories(cost_by_category(
-            record,
-            rates_at(rate, UsageSpeed::Standard, record.totals),
-        ));
-        (list_cost_usd - std_cost).max(0.0)
-    };
-
-    let scale = match reported {
-        Some(rep) => rep / list_cost_usd,
-        None => 1.0,
-    };
-
-    PricedUsage {
-        cost_usd: reported.unwrap_or(list_cost_usd),
-        cost_source: if reported.is_some() {
-            CostSource::ProviderReported
-        } else {
-            CostSource::ModelPriced
-        },
-        category_cost_usd: Some(CategoryCost {
-            input: list_cost.input * scale,
-            cache_read: list_cost.cache_read * scale,
-            cache_write: list_cost.cache_write * scale,
-            output: list_cost.output * scale,
-            unsplit: 0.0,
-        }),
-        speed_premium_usd: premium_usd * scale,
-    }
+    let (rate, is_override) = resolve_effective_rate(
+        table,
+        &record.model,
+        record.rate_model.as_deref(),
+        raw_model,
+        overrides,
+    );
+    price_and_savings_with_rate(
+        rate,
+        is_override,
+        record.totals,
+        record.cache_creation_1h_tokens,
+        record.reported_cost_usd,
+        record.speed,
+    )
+    .0
 }
 
 pub fn cache_savings_usd(
@@ -705,8 +740,13 @@ pub fn cache_savings_usd_with_raw_model(
     raw_model: Option<&str>,
     overrides: Option<&RateTable>,
 ) -> f64 {
-    let rate =
-        override_rate_for(overrides, record, raw_model).or_else(|| record_rate(table, record));
+    let (rate, _) = resolve_effective_rate(
+        table,
+        &record.model,
+        record.rate_model.as_deref(),
+        raw_model,
+        overrides,
+    );
     let Some(rate) = rate else {
         return 0.0;
     };
