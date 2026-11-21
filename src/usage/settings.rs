@@ -202,6 +202,16 @@ pub struct ModelPriceOverride {
     pub cache_write_per_million: Option<f64>,
 }
 
+impl ModelPriceOverride {
+    pub fn is_valid(&self) -> bool {
+        let valid_non_neg = |v: f64| v.is_finite() && v >= 0.0;
+        valid_non_neg(self.input_per_million)
+            && valid_non_neg(self.output_per_million)
+            && self.cache_read_per_million.is_none_or(valid_non_neg)
+            && self.cache_write_per_million.is_none_or(valid_non_neg)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -360,6 +370,27 @@ impl AppSettings {
                 self.window_placement = Some(placement);
             }
         }
+
+        let clean_overrides: BTreeMap<String, ModelPriceOverride> =
+            std::mem::take(&mut self.price_overrides)
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let key = k.trim();
+                    (!key.is_empty() && v.is_valid()).then(|| (key.to_string(), v))
+                })
+                .collect();
+        self.price_overrides = clean_overrides;
+
+        let clean_aliases: BTreeMap<String, String> = std::mem::take(&mut self.model_aliases)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim();
+                let val = v.trim();
+                (!key.is_empty() && !val.is_empty() && key != val)
+                    .then(|| (key.to_string(), val.to_string()))
+            })
+            .collect();
+        self.model_aliases = clean_aliases;
     }
 
     pub fn load() -> Self {
@@ -737,5 +768,52 @@ mod tests {
         settings.sanitize();
         assert_eq!(settings.ui_scale, 1.60);
         assert_eq!(settings.window_placement, None);
+    }
+
+    #[test]
+    fn sanitize_strips_invalid_price_overrides_and_self_aliases() {
+        let mut settings = AppSettings::default();
+        settings.price_overrides.insert(
+            "  good-model ".into(),
+            ModelPriceOverride {
+                input_per_million: 1.0,
+                output_per_million: 2.0,
+                cache_read_per_million: Some(0.1),
+                cache_write_per_million: None,
+            },
+        );
+        settings.price_overrides.insert(
+            "bad-neg".into(),
+            ModelPriceOverride {
+                input_per_million: -1.0,
+                output_per_million: 2.0,
+                cache_read_per_million: None,
+                cache_write_per_million: None,
+            },
+        );
+        settings.price_overrides.insert(
+            "bad-nan".into(),
+            ModelPriceOverride {
+                input_per_million: 1.0,
+                output_per_million: f64::NAN,
+                cache_read_per_million: None,
+                cache_write_per_million: None,
+            },
+        );
+        settings
+            .model_aliases
+            .insert(" self-map ".into(), "self-map".into());
+        settings
+            .model_aliases
+            .insert(" src ".into(), " dst ".into());
+
+        settings.sanitize();
+        assert_eq!(settings.price_overrides.len(), 1);
+        assert!(settings.price_overrides.contains_key("good-model"));
+        assert_eq!(
+            settings.model_aliases.get("src").map(String::as_str),
+            Some("dst")
+        );
+        assert!(!settings.model_aliases.contains_key("self-map"));
     }
 }

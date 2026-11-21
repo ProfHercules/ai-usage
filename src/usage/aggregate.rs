@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::format::{HOUR_MS, LocalDayCache, month_key, parse_ymd, shorten_home_path};
-use super::pricing::{CostSource, RateTable, cache_savings_usd, price_usage};
+use super::pricing::{
+    CostSource, RateTable, cache_savings_usd_with_raw_model, price_usage_with_raw_model,
+};
 use super::project::ProjectRootResolver;
 use super::providers::antigravity::antigravity_rate_model;
 use super::types::{
@@ -15,21 +17,30 @@ use super::types::{
 };
 
 pub fn resolve_model_aliases(aliases: &BTreeMap<String, String>) -> HashMap<String, String> {
+    let trimmed: HashMap<&str, &str> = aliases
+        .iter()
+        .filter_map(|(k, v)| {
+            let k = k.trim();
+            let v = v.trim();
+            (!k.is_empty() && !v.is_empty()).then_some((k, v))
+        })
+        .collect();
+
     let mut memo: HashMap<&str, Option<String>> = HashMap::new();
-    for model in aliases.keys() {
-        if memo.contains_key(model.as_str()) {
+    for &model in trimmed.keys() {
+        if memo.contains_key(model) {
             continue;
         }
         let mut path: Vec<&str> = Vec::new();
-        let mut target = model.as_str();
-        while let Some(next) = aliases.get(target)
+        let mut target = model;
+        while let Some(&next) = trimmed.get(target)
             && !memo.contains_key(target)
         {
             path.push(target);
             memo.insert(target, None);
-            target = next.as_str();
+            target = next;
         }
-        let terminal = if aliases.contains_key(target) {
+        let terminal = if trimmed.contains_key(target) {
             memo.get(target).cloned().flatten()
         } else {
             Some(target.to_string())
@@ -47,14 +58,27 @@ pub fn resolve_model_aliases(aliases: &BTreeMap<String, String>) -> HashMap<Stri
     resolved
 }
 
+fn valid_reported_cost(cost: Option<f64>) -> Option<f64> {
+    cost.filter(|v| v.is_finite() && *v >= 0.0)
+}
+
 pub fn merge_usage_copies(held: &UsageRecord, copy: &UsageRecord) -> UsageRecord {
     let a = held.totals;
     let b = copy.totals;
-    let reported_cost_usd = match (held.reported_cost_usd, copy.reported_cost_usd) {
+    let reported_cost_usd = match (
+        valid_reported_cost(held.reported_cost_usd),
+        valid_reported_cost(copy.reported_cost_usd),
+    ) {
         (Some(x), Some(y)) => Some(x.max(y)),
         (a, b) => a.or(b),
     };
     let mut merged = held.clone();
+    if merged.session_id.is_empty() && !copy.session_id.is_empty() {
+        merged.session_id = copy.session_id.clone();
+    }
+    if merged.project.is_none() && copy.project.is_some() {
+        merged.project = copy.project.clone();
+    }
     merged.cache_creation_1h_tokens = held
         .cache_creation_1h_tokens
         .max(copy.cache_creation_1h_tokens);
@@ -72,11 +96,20 @@ pub fn merge_usage_copies(held: &UsageRecord, copy: &UsageRecord) -> UsageRecord
 fn smallest_grok_copy(held: &UsageRecord, copy: &UsageRecord) -> UsageRecord {
     let a = held.totals;
     let b = copy.totals;
-    let reported_cost_usd = match (held.reported_cost_usd, copy.reported_cost_usd) {
+    let reported_cost_usd = match (
+        valid_reported_cost(held.reported_cost_usd),
+        valid_reported_cost(copy.reported_cost_usd),
+    ) {
         (Some(x), Some(y)) => Some(x.min(y)),
         (a, b) => a.or(b),
     };
     let mut merged = held.clone();
+    if merged.session_id.is_empty() && !copy.session_id.is_empty() {
+        merged.session_id = copy.session_id.clone();
+    }
+    if merged.project.is_none() && copy.project.is_some() {
+        merged.project = copy.project.clone();
+    }
     merged.totals = UsageTokenTotals {
         uncached_input_tokens: a.uncached_input_tokens.min(b.uncached_input_tokens),
         cached_input_tokens: a.cached_input_tokens.min(b.cached_input_tokens),
@@ -140,7 +173,8 @@ pub fn aggregate_records(
     project_resolver: &mut ProjectRootResolver,
 ) -> Vec<UsageBucket> {
     let mut buckets: HashMap<BucketKey, MutableBucket> = HashMap::new();
-    let mut seen: HashMap<&str, (BucketKey, UsageRecord)> = HashMap::new();
+    let mut seen: HashMap<(UsageProviderKind, &str), (BucketKey, Option<&str>, UsageRecord)> =
+        HashMap::new();
     let mut day_cache = LocalDayCache::default();
 
     let hourly_bounds = match (window.since_time_ms, window.until_time_ms) {
@@ -198,11 +232,15 @@ pub fn aggregate_records(
             .filter(|s| !s.is_empty())
             .map(|p| project_resolver.resolve(p));
 
-        let rec: Cow<'_, UsageRecord> = if has_aliases && aliases.contains_key(raw.model.trim()) {
-            Cow::Owned(map_record_model(raw.clone(), aliases))
-        } else {
-            Cow::Borrowed(raw)
-        };
+        let (raw_model, rec): (Option<&str>, Cow<'_, UsageRecord>) =
+            if has_aliases && aliases.contains_key(raw.model.trim()) {
+                (
+                    Some(raw.model.as_str()),
+                    Cow::Owned(map_record_model(raw.clone(), aliases)),
+                )
+            } else {
+                (None, Cow::Borrowed(raw))
+            };
 
         let bkey = BucketKey {
             day,
@@ -213,22 +251,40 @@ pub fn aggregate_records(
         };
 
         if let Some(ref key) = raw.dedupe_key {
-            if let Some((_, held)) = seen.get_mut(key.as_str()) {
+            if let Some((held_bkey, held_raw_model, held)) =
+                seen.get_mut(&(rec.provider, key.as_str()))
+            {
+                if held_bkey.project.is_none() && bkey.project.is_some() {
+                    held_bkey.project = bkey.project;
+                }
+                if held_raw_model.is_none() && raw_model.is_some() {
+                    *held_raw_model = raw_model;
+                }
                 *held = if rec.provider == UsageProviderKind::Grok {
                     smallest_grok_copy(held, rec.as_ref())
                 } else {
                     merge_usage_copies(held, rec.as_ref())
                 };
             } else {
-                seen.insert(key.as_str(), (bkey, rec.into_owned()));
+                seen.insert(
+                    (rec.provider, key.as_str()),
+                    (bkey, raw_model, rec.into_owned()),
+                );
             }
         } else {
-            accumulate_into_buckets(&mut buckets, bkey, rec.as_ref(), rates, overrides);
+            accumulate_into_buckets(
+                &mut buckets,
+                bkey,
+                rec.as_ref(),
+                raw_model,
+                rates,
+                overrides,
+            );
         }
     }
 
-    for (bkey, rec) in seen.into_values() {
-        accumulate_into_buckets(&mut buckets, bkey, &rec, rates, overrides);
+    for (bkey, raw_model, rec) in seen.into_values() {
+        accumulate_into_buckets(&mut buckets, bkey, &rec, raw_model, rates, overrides);
     }
 
     buckets
@@ -257,11 +313,12 @@ fn accumulate_into_buckets(
     buckets: &mut HashMap<BucketKey, MutableBucket>,
     bkey: BucketKey,
     rec: &UsageRecord,
+    raw_model: Option<&str>,
     rates: &RateTable,
     overrides: Option<&RateTable>,
 ) {
-    let priced = price_usage(rates, rec, overrides);
-    let savings = cache_savings_usd(rates, rec, overrides);
+    let priced = price_usage_with_raw_model(rates, rec, raw_model, overrides);
+    let savings = cache_savings_usd_with_raw_model(rates, rec, raw_model, overrides);
 
     let bucket = buckets
         .entry(bkey.clone())
@@ -330,13 +387,13 @@ where
     let mut speed_cost = SpeedCost::default();
     let mut cost_quality = CostQuality::default();
 
-    struct ProvAcc {
+    struct ProvAcc<'a> {
         cost_usd: f64,
         total_tokens: u64,
         records: u64,
-        sessions: HashSet<String>,
+        sessions: HashSet<&'a str>,
     }
-    let mut by_provider: BTreeMap<UsageProviderKind, ProvAcc> = BTreeMap::new();
+    let mut by_provider: BTreeMap<UsageProviderKind, ProvAcc<'_>> = BTreeMap::new();
 
     struct ModelAcc {
         provider: UsageProviderKind,
@@ -349,15 +406,15 @@ where
     }
     let mut by_model: HashMap<(UsageProviderKind, String), ModelAcc> = HashMap::new();
 
-    struct ProjAcc {
+    struct ProjAcc<'a> {
         project_key: String,
         cost_usd: f64,
         tokens: UsageTokenTotals,
         records: u64,
-        sessions: HashSet<String>,
+        sessions: HashSet<(UsageProviderKind, &'a str)>,
         provider_tokens: HashMap<UsageProviderKind, u64>,
     }
-    let mut by_project: HashMap<String, ProjAcc> = HashMap::new();
+    let mut by_project: HashMap<String, ProjAcc<'_>> = HashMap::new();
 
     let mut by_day: BTreeMap<String, (f64, u64, BTreeMap<UsageProviderKind, PeriodProviderValue>)> =
         BTreeMap::new();
@@ -396,7 +453,7 @@ where
         prov.total_tokens = prov.total_tokens.saturating_add(b_tokens);
         prov.records += bucket.records;
         for s in &bucket.sessions {
-            prov.sessions.insert(s.clone());
+            prov.sessions.insert(s.as_str());
         }
 
         let m_acc = by_model
@@ -436,9 +493,10 @@ where
         p_acc.tokens.add_assign(bucket.totals);
         p_acc.records += bucket.records;
         for s in &bucket.sessions {
-            p_acc.sessions.insert(s.clone());
+            p_acc.sessions.insert((bucket.provider, s.as_str()));
         }
-        *p_acc.provider_tokens.entry(bucket.provider).or_insert(0) += b_tokens;
+        let prov_tok = p_acc.provider_tokens.entry(bucket.provider).or_insert(0);
+        *prov_tok = prov_tok.saturating_add(b_tokens);
 
         let d_entry = by_day
             .entry(bucket.day.clone())
@@ -516,6 +574,7 @@ where
             .total_cmp(&a.cost_usd)
             .then_with(|| b.total_tokens.cmp(&a.total_tokens))
             .then_with(|| a.model.cmp(&b.model))
+            .then_with(|| a.provider.cmp(&b.provider))
     });
 
     let home_dir = dirs::home_dir();
@@ -593,6 +652,7 @@ where
             .total_cmp(&a.cost_usd)
             .then_with(|| b.total_tokens.cmp(&a.total_tokens))
             .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.project_key.cmp(&b.project_key))
     });
 
     let daily: Vec<DailyTotals> = by_day
@@ -889,5 +949,171 @@ mod tests {
         assert_eq!(resolved.get("b").map(String::as_str), Some("c"));
         assert!(!resolved.contains_key("x"));
         assert!(!resolved.contains_key("y"));
+    }
+
+    #[test]
+    fn dedupe_is_scoped_per_provider_backfills_metadata_and_keeps_alias_override() {
+        let now_ms = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 20, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let window = make_window(WindowPreset::Days7, now_ms, None, None, None);
+        let rates = RateTable::built_in_fallback();
+
+        let mut aliases_raw = BTreeMap::new();
+        aliases_raw.insert("custom-src".into(), "claude-opus-4-6".into());
+        let aliases = resolve_model_aliases(&aliases_raw);
+
+        let mut overrides_raw = BTreeMap::new();
+        overrides_raw.insert(
+            "custom-src".into(),
+            crate::usage::settings::ModelPriceOverride {
+                input_per_million: 100.0,
+                output_per_million: 200.0,
+                cache_read_per_million: None,
+                cache_write_per_million: None,
+            },
+        );
+        let overrides = RateTable::from_overrides(&overrides_raw);
+
+        let records = vec![
+            // First copy missing project and session_id, second copy supplies them
+            UsageRecord {
+                provider: UsageProviderKind::Claude,
+                timestamp_ms: now_ms - 5_000,
+                model: "custom-src".into(),
+                rate_model: None,
+                session_id: String::new(),
+                project: None,
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 500_000,
+                    cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    output_tokens: 0,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: None,
+                speed: UsageSpeed::Standard,
+                dedupe_key: Some("shared-id".into()),
+            },
+            UsageRecord {
+                provider: UsageProviderKind::Claude,
+                timestamp_ms: now_ms - 4_000,
+                model: "custom-src".into(),
+                rate_model: None,
+                session_id: "s-shared".into(),
+                project: Some("/Users/dev/app".into()),
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 1_000_000,
+                    cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    output_tokens: 0,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: None,
+                speed: UsageSpeed::Standard,
+                dedupe_key: Some("shared-id".into()),
+            },
+            // Different provider with the exact same dedupe_key and same session_id in the same project
+            UsageRecord {
+                provider: UsageProviderKind::Codex,
+                timestamp_ms: now_ms - 3_000,
+                model: "claude-opus-4-6".into(),
+                rate_model: None,
+                session_id: "s-shared".into(),
+                project: Some("/Users/dev/app".into()),
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 1_000_000,
+                    cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    output_tokens: 0,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: None,
+                speed: UsageSpeed::Standard,
+                dedupe_key: Some("shared-id".into()),
+            },
+        ];
+
+        let mut resolver = ProjectRootResolver::pure();
+        let buckets = aggregate_records(
+            &records,
+            &window,
+            &rates,
+            Some(&overrides),
+            &aliases,
+            &mut resolver,
+        );
+        let merged = merge_buckets(&buckets, &BTreeSet::new(), |_| true);
+
+        // Both providers survived despite identical dedupe_key
+        assert_eq!(merged.records, 2);
+        // Project session count matches global session count (1 per provider = 2)
+        assert_eq!(merged.sessions, 2);
+        assert_eq!(merged.projects.len(), 1);
+        assert_eq!(merged.projects[0].display_name, "app");
+        assert_eq!(merged.projects[0].sessions, 2);
+        // Claude aliased record used custom-src override ($100), Codex direct record used fallback ($5)
+        let claude_cost = merged
+            .provider_totals(UsageProviderKind::Claude)
+            .unwrap()
+            .cost_usd;
+        let codex_cost = merged
+            .provider_totals(UsageProviderKind::Codex)
+            .unwrap()
+            .cost_usd;
+        assert!((claude_cost - 100.0).abs() < 1e-9);
+        assert!((codex_cost - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn model_and_project_sorts_break_ties_deterministically() {
+        let now_ms = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 20, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let window = make_window(WindowPreset::Days7, now_ms, None, None, None);
+        let rates = RateTable::built_in_fallback();
+        let mk = |provider: UsageProviderKind, proj: &str| UsageRecord {
+            provider,
+            timestamp_ms: now_ms - 1_000,
+            model: "same-model".into(),
+            rate_model: None,
+            session_id: "s1".into(),
+            project: Some(proj.into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 1_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: Some(1.0),
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+        let records = vec![
+            mk(UsageProviderKind::Codex, "/a/shared/app"),
+            mk(UsageProviderKind::Claude, "/b/shared/app"),
+        ];
+        let mut resolver = ProjectRootResolver::pure();
+        let buckets = aggregate_records(
+            &records,
+            &window,
+            &rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
+        let merged = merge_buckets(&buckets, &BTreeSet::new(), |_| true);
+        assert_eq!(merged.models[0].provider, UsageProviderKind::Claude);
+        assert_eq!(merged.models[1].provider, UsageProviderKind::Codex);
+        // Both projects have display_name "shared/app"; project_key breaks the tie
+        assert_eq!(merged.projects[0].project_key, "/a/shared/app");
+        assert_eq!(merged.projects[1].project_key, "/b/shared/app");
     }
 }

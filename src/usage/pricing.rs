@@ -84,6 +84,10 @@ impl RateTable {
     pub fn from_overrides(overrides: &BTreeMap<String, ModelPriceOverride>) -> Self {
         let mut entries = HashMap::new();
         for (model, prices) in overrides {
+            let key = normalize_rate_key(model);
+            if key.is_empty() || !prices.is_valid() {
+                continue;
+            }
             let cache_write = prices
                 .cache_write_per_million
                 .unwrap_or(prices.input_per_million)
@@ -99,7 +103,7 @@ impl RateTable {
                 cache_creation_1h_cost_per_token: cache_write,
             };
             entries.insert(
-                model.trim().to_string(),
+                key,
                 ModelRate {
                     speeds: SpeedRates {
                         standard,
@@ -122,7 +126,13 @@ impl RateTable {
     }
 
     pub fn get_exact(&self, key: &str) -> Option<&ModelRate> {
-        self.entries.get(key)
+        let normalized = normalize_rate_key(key);
+        if normalized.is_empty() {
+            return None;
+        }
+        self.entries
+            .get(&normalized)
+            .or_else(|| self.entries.get(strip_variant_suffix(&normalized)))
     }
 
     pub fn lookup(&self, model: &str) -> Option<&ModelRate> {
@@ -319,10 +329,7 @@ impl RateTable {
         let mut alias_candidates = HashMap::<String, (Option<ModelRate>, bool)>::new();
         for (key, rate) in &table {
             let slash = key.find('/');
-            let alias = match slash {
-                None => bedrock_base_model_name(key),
-                Some(_) => bare_model_name(key),
-            };
+            let alias = bedrock_base_model_name(bare_model_name(key));
             if alias.is_empty() || alias == key.as_str() || table.contains_key(alias) {
                 continue;
             }
@@ -358,7 +365,7 @@ impl RateTable {
 fn finite_num(map: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
     map.get(key)
         .and_then(|v| v.as_f64())
-        .filter(|n| n.is_finite())
+        .filter(|n| n.is_finite() && *n >= 0.0)
 }
 
 fn read_token_rates(
@@ -595,14 +602,36 @@ fn sum_categories(cost: CategoryCost) -> f64 {
     cost.input + cost.cache_read + cost.cache_write + cost.output
 }
 
+fn override_rate_for<'a>(
+    overrides: Option<&'a RateTable>,
+    record: &UsageRecord,
+    raw_model: Option<&str>,
+) -> Option<&'a ModelRate> {
+    let o = overrides?;
+    raw_model
+        .and_then(|m| o.get_exact(m))
+        .or_else(|| o.get_exact(&record.model))
+}
+
 pub fn price_usage(
     table: &RateTable,
     record: &UsageRecord,
     overrides: Option<&RateTable>,
 ) -> PricedUsage {
-    let override_rate = overrides.and_then(|o| o.get_exact(record.model.trim()));
+    price_usage_with_raw_model(table, record, None, overrides)
+}
+
+pub fn price_usage_with_raw_model(
+    table: &RateTable,
+    record: &UsageRecord,
+    raw_model: Option<&str>,
+    overrides: Option<&RateTable>,
+) -> PricedUsage {
+    let override_rate = override_rate_for(overrides, record, raw_model);
     let reported = if override_rate.is_none() {
-        record.reported_cost_usd.filter(|v| v.is_finite())
+        record
+            .reported_cost_usd
+            .filter(|v| v.is_finite() && *v >= 0.0)
     } else {
         None
     };
@@ -667,15 +696,23 @@ pub fn cache_savings_usd(
     record: &UsageRecord,
     overrides: Option<&RateTable>,
 ) -> f64 {
-    let rate = overrides
-        .and_then(|o| o.get_exact(record.model.trim()))
-        .or_else(|| record_rate(table, record));
+    cache_savings_usd_with_raw_model(table, record, None, overrides)
+}
+
+pub fn cache_savings_usd_with_raw_model(
+    table: &RateTable,
+    record: &UsageRecord,
+    raw_model: Option<&str>,
+    overrides: Option<&RateTable>,
+) -> f64 {
+    let rate =
+        override_rate_for(overrides, record, raw_model).or_else(|| record_rate(table, record));
     let Some(rate) = rate else {
         return 0.0;
     };
     let rates = rates_at(rate, record.speed, record.totals);
     record.totals.cached_input_tokens as f64
-        * (rates.input_cost_per_token - rates.cache_read_cost_per_token)
+        * (rates.input_cost_per_token - rates.cache_read_cost_per_token).max(0.0)
 }
 
 pub fn rates_cache_path() -> PathBuf {
@@ -813,5 +850,78 @@ mod tests {
         let priced = price_usage(&table, &rec, Some(&overrides));
         assert_eq!(priced.cost_source, CostSource::ModelPriced);
         assert!((priced.cost_usd - 31.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn overrides_normalize_case_variants_reject_negatives_and_clamp_savings() {
+        let doc = json!({
+            "bedrock/anthropic.claude-test-1": {
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000016,
+                "cache_read_input_token_cost": 0.0000004
+            },
+            "bad-negative": {
+                "input_cost_per_token": -0.000001,
+                "output_cost_per_token": 0.000005
+            }
+        });
+        let table = RateTable::parse_litellm_json(&doc);
+        assert!(table.lookup("claude-test-1").is_some());
+        assert!(table.lookup("bad-negative").is_none());
+
+        let mut overrides_map = BTreeMap::new();
+        overrides_map.insert(
+            "  My-Model ".into(),
+            ModelPriceOverride {
+                input_per_million: 2.0,
+                output_per_million: 10.0,
+                cache_read_per_million: Some(5.0),
+                cache_write_per_million: None,
+            },
+        );
+        overrides_map.insert(
+            "neg-model".into(),
+            ModelPriceOverride {
+                input_per_million: -1.0,
+                output_per_million: 10.0,
+                cache_read_per_million: None,
+                cache_write_per_million: None,
+            },
+        );
+        let overrides = RateTable::from_overrides(&overrides_map);
+        assert!(overrides.get_exact("neg-model").is_none());
+
+        let rec = UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: 1_700_000_000_000,
+            model: "my-model[1m]".into(),
+            rate_model: None,
+            session_id: "s1".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 1_000_000,
+                cached_input_tokens: 1_000_000,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: Some(-5.0),
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+        let priced = price_usage(&table, &rec, Some(&overrides));
+        assert_eq!(priced.cost_source, CostSource::ModelPriced);
+        assert!((priced.cost_usd - 7.0).abs() < 1e-9);
+        assert_eq!(cache_savings_usd(&table, &rec, Some(&overrides)), 0.0);
+
+        let neg_reported = UsageRecord {
+            model: "unknown-model".into(),
+            reported_cost_usd: Some(-3.0),
+            ..rec
+        };
+        let unpriced = price_usage(&table, &neg_reported, None);
+        assert_eq!(unpriced.cost_source, CostSource::Unpriced);
+        assert_eq!(unpriced.cost_usd, 0.0);
     }
 }

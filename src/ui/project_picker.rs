@@ -195,12 +195,14 @@ pub fn build_project_picker<S: 'static>(
             .total_tokens
             .cmp(&a.total_tokens)
             .then_with(|| b.cost_usd.total_cmp(&a.cost_usd))
-            .then_with(|| a.display_name.cmp(&b.display_name)),
+            .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.project_key.cmp(&b.project_key)),
         UsageMetric::Cost => b
             .cost_usd
             .total_cmp(&a.cost_usd)
             .then_with(|| b.total_tokens.cmp(&a.total_tokens))
-            .then_with(|| a.display_name.cmp(&b.display_name)),
+            .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.project_key.cmp(&b.project_key)),
     });
 
     let max_metric_val = sorted

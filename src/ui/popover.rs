@@ -1223,12 +1223,20 @@ fn render_glass_segmented_opt<S: 'static>(
 
 fn top_model_name(data: &PopoverSnapshot) -> Option<String> {
     let best = match data.metric {
-        UsageMetric::Cost => data
-            .merged
-            .models
-            .iter()
-            .max_by(|a, b| a.cost_usd.total_cmp(&b.cost_usd)),
-        UsageMetric::Tokens => data.merged.models.iter().max_by_key(|m| m.total_tokens),
+        UsageMetric::Cost => data.merged.models.iter().min_by(|a, b| {
+            b.cost_usd
+                .total_cmp(&a.cost_usd)
+                .then_with(|| b.total_tokens.cmp(&a.total_tokens))
+                .then_with(|| a.model.cmp(&b.model))
+                .then_with(|| a.provider.cmp(&b.provider))
+        }),
+        UsageMetric::Tokens => data.merged.models.iter().min_by(|a, b| {
+            b.total_tokens
+                .cmp(&a.total_tokens)
+                .then_with(|| b.cost_usd.total_cmp(&a.cost_usd))
+                .then_with(|| a.model.cmp(&b.model))
+                .then_with(|| a.provider.cmp(&b.provider))
+        }),
     };
     best.map(|m| m.model.clone())
 }
@@ -1474,5 +1482,40 @@ mod tests {
                 "HidePopover".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn top_model_name_breaks_cost_ties_by_tokens_and_name() {
+        let mut snap = PopoverSnapshot {
+            metric: UsageMetric::Cost,
+            ..Default::default()
+        };
+        snap.merged.models = vec![
+            crate::usage::types::ModelTotals {
+                model: "alpha".into(),
+                provider: UsageProviderKind::Claude,
+                cost_usd: 0.0,
+                total_tokens: 5_000,
+                tokens: Default::default(),
+                records: 1,
+                unpriced_records: 1,
+                unpriced_tokens: 5_000,
+                cost_share: 0.0,
+                token_share: 0.8,
+            },
+            crate::usage::types::ModelTotals {
+                model: "zeta".into(),
+                provider: UsageProviderKind::Codex,
+                cost_usd: 0.0,
+                total_tokens: 1_000,
+                tokens: Default::default(),
+                records: 1,
+                unpriced_records: 1,
+                unpriced_tokens: 1_000,
+                cost_share: 0.0,
+                token_share: 0.2,
+            },
+        ];
+        assert_eq!(top_model_name(&snap).as_deref(), Some("alpha"));
     }
 }

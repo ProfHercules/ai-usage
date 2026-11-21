@@ -2287,6 +2287,8 @@ fn render_model_table(state: &UsageApp, theme: &UsageTheme) -> El {
             b.total_tokens
                 .cmp(&a.total_tokens)
                 .then_with(|| b.cost_usd.total_cmp(&a.cost_usd))
+                .then_with(|| a.model.cmp(&b.model))
+                .then_with(|| a.provider.cmp(&b.provider))
         });
     }
     let peak = models
@@ -2460,6 +2462,7 @@ fn render_project_table(state: &UsageApp, theme: &UsageTheme) -> El {
                 .cmp(&a.total_tokens)
                 .then_with(|| b.cost_usd.total_cmp(&a.cost_usd))
                 .then_with(|| a.display_name.cmp(&b.display_name))
+                .then_with(|| a.project_key.cmp(&b.project_key))
         });
     }
     let peak = projects
