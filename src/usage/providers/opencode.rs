@@ -529,21 +529,23 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
         }
     }
 
-    let resolve_original = |session_id: &str, seq: i64, created: i64| -> String {
+    let resolve_original = |session_id: &str, seq: i64, created: i64| -> (String, usize) {
         let mut visited = HashSet::new();
         let mut session = session_id.to_string();
+        let mut hops = 0usize;
         while let Some((parent, last_copied, fork_created)) = forks.get(&session) {
             if seq <= *last_copied && created <= *fork_created && visited.insert(session.clone()) {
                 session = parent.clone();
+                hops += 1;
             } else {
                 break;
             }
         }
-        format!("{session}:{seq}")
+        (format!("{session}:{seq}"), hops)
     };
 
-    let mut originals = HashSet::new();
-    let mut out = Vec::new();
+    let mut originals: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut out: Vec<UsageRecord> = Vec::new();
 
     for table in ["message", "session_message"] {
         if !tables.contains(table) {
@@ -611,10 +613,21 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             if let Some(seq_num) = seq
                 && !rec.session_id.is_empty()
             {
-                let copy_of = resolve_original(&rec.session_id, seq_num, rec.timestamp_ms);
-                if !originals.insert(copy_of) {
+                let (copy_of, hops) = resolve_original(&rec.session_id, seq_num, rec.timestamp_ms);
+                if let Some((existing_idx, existing_hops)) = originals.get_mut(&copy_of) {
+                    if hops < *existing_hops {
+                        let fallback_proj = out[*existing_idx].project.clone();
+                        if rec.project.is_none() {
+                            rec.project = fallback_proj;
+                        }
+                        out[*existing_idx] = rec;
+                        *existing_hops = hops;
+                    } else if out[*existing_idx].project.is_none() && rec.project.is_some() {
+                        out[*existing_idx].project = rec.project;
+                    }
                     continue;
                 }
+                originals.insert(copy_of, (out.len(), hops));
             }
             out.push(rec);
         }
@@ -911,6 +924,48 @@ mod tests {
         assert_eq!(recs[3].totals.total_tokens(), 440);
         assert_eq!(recs[4].totals.total_tokens(), 55);
         assert_eq!(recs[5].totals.total_tokens(), 66);
+
+        let rev_db = dir.join("opencode_rev_fork.db");
+        {
+            let conn = Connection::open(&rev_db).unwrap();
+            conn.execute(
+                "CREATE TABLE session_v2 (id TEXT, directory TEXT, fork_session_id TEXT, time_created INTEGER, fork_boundary TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE session_message (id TEXT, session_id TEXT, seq INTEGER, time_created INTEGER, type TEXT, data TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 VALUES ('parent-s', '/Users/alice/dev/parent-proj', NULL, ?1, NULL)",
+                [base_sec],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 VALUES ('fork-s', '/Users/alice/dev/fork-proj', 'parent-s', ?1, '{\"type\":\"through\",\"messageID\":\"orig-m1\"}')",
+                [base_sec + 100],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message VALUES ('fork-copy-m1', 'fork-s', 1, ?1, 'assistant', ?2)",
+                rusqlite::params![base_sec + 60, no_json_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message VALUES ('orig-m1', 'parent-s', 1, ?1, 'assistant', ?2)",
+                rusqlite::params![base_sec + 60, no_json_ts],
+            )
+            .unwrap();
+        }
+        let rev_recs = read_opencode_db_records(&rev_db, 0).unwrap();
+        assert_eq!(rev_recs.len(), 1);
+        assert_eq!(rev_recs[0].session_id.as_ref(), "parent-s");
+        assert_eq!(
+            rev_recs[0].project.as_deref(),
+            Some("/Users/alice/dev/parent-proj")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

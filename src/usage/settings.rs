@@ -259,8 +259,12 @@ pub struct AppSettings {
     #[serde(default)]
     pub menu_bar_only: bool,
     #[serde(skip)]
-    save_blocked_unbacked_corrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    save_guard_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
+
+const SAVE_GUARD_OPEN: u8 = 0;
+const SAVE_GUARD_UNBACKED_CORRUPT: u8 = 1;
+const SAVE_GUARD_UNREAD_IO_ERROR: u8 = 2;
 
 pub fn default_ui_scale() -> f32 {
     1.15
@@ -327,8 +331,8 @@ impl Default for AppSettings {
             tray_display: TrayDisplayMode::default(),
             auto_refresh: AutoRefreshInterval::default(),
             menu_bar_only: false,
-            save_blocked_unbacked_corrupt: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
+            save_guard_state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+                SAVE_GUARD_OPEN,
             )),
         }
     }
@@ -528,8 +532,10 @@ impl AppSettings {
             Err(err) => {
                 let s = Self::default();
                 if err.kind() != std::io::ErrorKind::NotFound {
-                    s.save_blocked_unbacked_corrupt
-                        .store(true, std::sync::atomic::Ordering::Release);
+                    s.save_guard_state.store(
+                        SAVE_GUARD_UNREAD_IO_ERROR,
+                        std::sync::atomic::Ordering::Release,
+                    );
                 }
                 return s;
             }
@@ -540,8 +546,10 @@ impl AppSettings {
             if backed_up {
                 s.save_to(path);
             } else {
-                s.save_blocked_unbacked_corrupt
-                    .store(true, std::sync::atomic::Ordering::Release);
+                s.save_guard_state.store(
+                    SAVE_GUARD_UNBACKED_CORRUPT,
+                    std::sync::atomic::Ordering::Release,
+                );
             }
             return s;
         };
@@ -560,8 +568,10 @@ impl AppSettings {
             if backed_up {
                 s.save_to(path);
             } else {
-                s.save_blocked_unbacked_corrupt
-                    .store(true, std::sync::atomic::Ordering::Release);
+                s.save_guard_state.store(
+                    SAVE_GUARD_UNBACKED_CORRUPT,
+                    std::sync::atomic::Ordering::Release,
+                );
             }
         }
         s
@@ -688,21 +698,31 @@ impl AppSettings {
     }
 
     pub fn save_to(&self, path: &std::path::Path) {
-        if self
-            .save_blocked_unbacked_corrupt
+        match self
+            .save_guard_state
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            match fs::read(path) {
-                Ok(existing) => {
-                    if !Self::write_corrupt_backup(path, &existing) {
-                        return;
+            SAVE_GUARD_OPEN => {}
+            SAVE_GUARD_UNBACKED_CORRUPT => {
+                match fs::read(path) {
+                    Ok(existing) => {
+                        if !Self::write_corrupt_backup(path, &existing) {
+                            return;
+                        }
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return,
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return,
+                self.save_guard_state
+                    .store(SAVE_GUARD_OPEN, std::sync::atomic::Ordering::Release);
             }
-            self.save_blocked_unbacked_corrupt
-                .store(false, std::sync::atomic::Ordering::Release);
+            _ => match fs::symlink_metadata(path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.save_guard_state
+                        .store(SAVE_GUARD_OPEN, std::sync::atomic::Ordering::Release);
+                }
+                _ => return,
+            },
         }
         let mut sanitized = self.clone();
         sanitized.sanitize();
@@ -1248,6 +1268,19 @@ mod tests {
             assert_eq!(backup_count(&blocked_dir), 1);
             blocked_loaded.save_to(&blocked_path);
             assert_eq!(backup_count(&blocked_dir), 1);
+
+            let unread_dir = dir.join("unread_io");
+            fs::create_dir_all(&unread_dir).unwrap();
+            let unread_path = unread_dir.join("settings.json");
+            let valid_settings = br#"{"settings_version":2,"ui_scale":1.4}"#;
+            fs::write(&unread_path, valid_settings).unwrap();
+            fs::set_permissions(&unread_path, fs::Permissions::from_mode(0o000)).unwrap();
+            let unread_loaded = AppSettings::load_from(&unread_path);
+            assert_eq!(unread_loaded.ui_scale, default_ui_scale());
+            fs::set_permissions(&unread_path, fs::Permissions::from_mode(0o644)).unwrap();
+            unread_loaded.save_to(&unread_path);
+            assert_eq!(fs::read(&unread_path).unwrap(), valid_settings);
+            assert_eq!(backup_count(&unread_dir), 0);
         }
 
         let mix_dir = dir.join("mixed_old_backups");

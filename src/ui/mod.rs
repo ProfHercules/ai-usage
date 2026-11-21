@@ -2821,7 +2821,8 @@ fn render_time_table(
             row().w(provider_col_w).shrink().justify_end().child(
                 text(provider.label())
                     .font(tnum(11.5, 400.0, 15.0))
-                    .color(theme.text_muted),
+                    .color(theme.text_muted)
+                    .truncate(),
             ),
         );
     }

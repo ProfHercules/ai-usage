@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
 use std::collections::BTreeSet;
 
 use super::FxHashMap;
@@ -195,7 +195,32 @@ pub fn format_month_axis(ym: &str) -> String {
 
 pub fn format_hour_short(hour_start_ms: i64) -> String {
     match Local.timestamp_millis_opt(hour_start_ms).single() {
-        Some(dt) => dt.format("%-I %p").to_string(),
+        Some(dt) => {
+            let base = if dt.minute() == 0 {
+                dt.format("%-I %p").to_string()
+            } else {
+                dt.format("%-I:%M %p").to_string()
+            };
+            let cur_off = dt.offset().local_minus_utc();
+            let prev_off = Local
+                .timestamp_millis_opt(hour_start_ms.saturating_sub(HOUR_MS))
+                .single()
+                .map(|d| d.offset().local_minus_utc());
+            let next_off = Local
+                .timestamp_millis_opt(hour_start_ms.saturating_add(HOUR_MS))
+                .single()
+                .map(|d| d.offset().local_minus_utc());
+            if prev_off.is_some_and(|o| o != cur_off) || next_off.is_some_and(|o| o != cur_off) {
+                let tz = dt.format("%Z").to_string();
+                if !tz.is_empty() {
+                    format!("{base} {tz}")
+                } else {
+                    format!("{base} {}", dt.format("%:z"))
+                }
+            } else {
+                base
+            }
+        }
         None => format!("{hour_start_ms}"),
     }
 }

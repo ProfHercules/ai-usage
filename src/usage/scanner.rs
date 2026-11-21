@@ -979,7 +979,7 @@ fn run_scan_core(
     {
         for entry in unsaved_salvaged {
             state.pending_dirty_keys.insert(entry.key.clone());
-            state.entries.insert(entry.key.clone(), entry);
+            state.entries.entry(entry.key.clone()).or_insert(entry);
         }
         state.sql_cache = Some(cache);
     }
@@ -990,6 +990,9 @@ fn run_scan_core(
                 Ok(result) => {
                     for (k, v) in result.entries {
                         state.entries.entry(k).or_insert(v);
+                    }
+                    for k in result.repaired_keys {
+                        state.pending_dirty_keys.insert(k);
                     }
                     state.cache_loaded = true;
                     if result.corrupt_needs_recovery {
@@ -1376,26 +1379,29 @@ fn run_scan_core(
     if retention_days.is_none() {
         state.last_pruned_retention_days = None;
         state.pending_ag_prune = false;
-    } else if (!state.initial_prune_done
+    } else if !state.initial_prune_done
         || state.last_pruned_day != today_day
         || state.last_pruned_retention_days != retention_days
         || state.pending_ag_prune
-        || entries_have_expired_non_ag(&state.entries, scan_since_ms))
-        && let Some(ref mut cache) = state.sql_cache
+        || entries_have_expired_non_ag(&state.entries, scan_since_ms)
     {
-        match cache.prune_expired(&mut state.entries, retention_days, now_ms) {
-            Ok(_) => {
-                state.initial_prune_done = true;
-                state.pending_ag_prune = false;
-                state.last_pruned_day = today_day.clone();
-                state.last_pruned_retention_days = retention_days;
-            }
-            Err(err) if is_corrupt_sqlite_error(&err) => {
-                state.recover_corrupt_cache(cache_path);
-                let _ = state.flush_pending_dirty(cache_path);
-            }
-            Err(_) => {
-                state.pending_ag_prune = true;
+        if !state.pending_dirty_keys.is_empty() {
+            state.pending_ag_prune = true;
+        } else if let Some(ref mut cache) = state.sql_cache {
+            match cache.prune_expired(&mut state.entries, retention_days, now_ms) {
+                Ok(_) => {
+                    state.initial_prune_done = true;
+                    state.pending_ag_prune = false;
+                    state.last_pruned_day = today_day.clone();
+                    state.last_pruned_retention_days = retention_days;
+                }
+                Err(err) if is_corrupt_sqlite_error(&err) => {
+                    state.recover_corrupt_cache(cache_path);
+                    let _ = state.flush_pending_dirty(cache_path);
+                }
+                Err(_) => {
+                    state.pending_ag_prune = true;
+                }
             }
         }
     }
@@ -1778,21 +1784,28 @@ fn apply_outcome(
     scanned_since_ms: i64,
     updated_at_ms: i64,
 ) -> (String, u64) {
+    let raw_delta_len = outcome.delta_records.len();
     if scanned_since_ms > 0 {
         outcome
             .delta_records
             .retain(|r| r.timestamp_ms >= scanned_since_ms);
     }
+    let dropped_delta = outcome.delta_records.len() < raw_delta_len;
+    let file_size = outcome.file_size.max(outcome.next_offset);
     let provider = outcome.kind.provider();
     let key = outcome.key;
     if !outcome.reset_occurred
         && let Some(existing) = entries.get_mut(&key)
     {
         existing.provider = provider;
-        existing.file_size = outcome.file_size;
+        existing.file_size = file_size;
         existing.mtime_ms = outcome.mtime_ms;
         existing.next_offset = outcome.next_offset;
-        existing.scanned_since_ms = existing.scanned_since_ms.min(scanned_since_ms);
+        existing.scanned_since_ms = if dropped_delta {
+            existing.scanned_since_ms.max(scanned_since_ms)
+        } else {
+            existing.scanned_since_ms.min(scanned_since_ms)
+        };
         existing.oversized_lines = existing
             .oversized_lines
             .saturating_add(outcome.oversized_lines);
@@ -1811,7 +1824,7 @@ fn apply_outcome(
     let entry = CachedFileEntry {
         key: key.clone(),
         provider,
-        file_size: outcome.file_size,
+        file_size,
         mtime_ms: outcome.mtime_ms,
         next_offset: outcome.next_offset,
         scanned_since_ms,
@@ -1886,6 +1899,20 @@ fn assemble_all_records(
                             .unwrap_or(0)
                             > 1;
                     if multi_file {
+                        let sig = CodexExactSig {
+                            session_id: rec.session_id.as_ref(),
+                            timestamp_ms: rec.timestamp_ms,
+                            model: rec.model.as_ref(),
+                            speed: rec.speed as u8,
+                            uncached_input: rec.totals.uncached_input_tokens,
+                            cached_input: rec.totals.cached_input_tokens,
+                            cache_creation: rec.totals.cache_creation_tokens,
+                            output: rec.totals.output_tokens,
+                            reasoning: rec.totals.reasoning_tokens,
+                        };
+                        let occ_slot = per_file_occ.entry(sig).or_insert(0);
+                        let occ = *occ_slot;
+                        *occ_slot += 1;
                         if let Some(dk) = rec.dedupe_key.as_deref().filter(|s| !s.is_empty()) {
                             let toks = rec.totals.total_tokens();
                             if let Some((idx, prev_toks)) = codex_dedup_by_key.get_mut(dk) {
@@ -1904,33 +1931,28 @@ fn assemble_all_records(
                                 }
                                 continue;
                             }
-                            let idx = all_records.len();
-                            codex_dedup_by_key.insert(dk, (idx, toks));
-                            all_records.push(rec.clone());
-                        } else {
-                            let sig = CodexExactSig {
-                                session_id: rec.session_id.as_ref(),
-                                timestamp_ms: rec.timestamp_ms,
-                                model: rec.model.as_ref(),
-                                speed: rec.speed as u8,
-                                uncached_input: rec.totals.uncached_input_tokens,
-                                cached_input: rec.totals.cached_input_tokens,
-                                cache_creation: rec.totals.cache_creation_tokens,
-                                output: rec.totals.output_tokens,
-                                reasoning: rec.totals.reasoning_tokens,
-                            };
-                            let occ_slot = per_file_occ.entry(sig).or_insert(0);
-                            let occ = *occ_slot;
-                            *occ_slot += 1;
-                            if let Some(&idx) = codex_exact_slots.get(&(sig, occ)) {
+                            if let Some(&idx) = codex_exact_slots.get(&(sig, occ))
+                                && all_records[idx].dedupe_key.is_none()
+                            {
+                                all_records[idx].dedupe_key = Some(dk.into());
                                 if all_records[idx].project.is_none() && rec.project.is_some() {
                                     all_records[idx].project = rec.project.clone();
                                 }
-                            } else {
-                                let idx = all_records.len();
-                                codex_exact_slots.insert((sig, occ), idx);
-                                all_records.push(rec.clone());
+                                codex_dedup_by_key.insert(dk, (idx, toks));
+                                continue;
                             }
+                            let idx = all_records.len();
+                            codex_dedup_by_key.insert(dk, (idx, toks));
+                            codex_exact_slots.entry((sig, occ)).or_insert(idx);
+                            all_records.push(rec.clone());
+                        } else if let Some(&idx) = codex_exact_slots.get(&(sig, occ)) {
+                            if all_records[idx].project.is_none() && rec.project.is_some() {
+                                all_records[idx].project = rec.project.clone();
+                            }
+                        } else {
+                            let idx = all_records.len();
+                            codex_exact_slots.insert((sig, occ), idx);
+                            all_records.push(rec.clone());
                         }
                     } else {
                         all_records.push(rec.clone());
@@ -2646,10 +2668,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         let done = loop {
             if let Ok(mut mb) = mailbox.lock()
-                && let Some(c) = mb.completed.take()
-                && c.scanned_at_ms >= now_ms + 50
+                && mb
+                    .completed
+                    .as_ref()
+                    .is_some_and(|c| c.scanned_at_ms >= now_ms + 50)
             {
-                break c;
+                break mb.completed.take().unwrap();
             }
             assert!(Instant::now() < deadline, "worker timed out");
             std::thread::sleep(Duration::from_millis(5));
@@ -3596,6 +3620,158 @@ mod tests {
             .load_all_entries()
             .unwrap();
         assert!(!on_disk.contains_key(&deleted_ag_key));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn narrow_resume_dropped_delta_recovers_on_widen_and_codex_keyed_unkeyed_dedupe_matches() {
+        let root = std::env::temp_dir().join(format!(
+            "ai_usage_resume_and_codex_dedupe_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let claude_dir = root.join("claude").join("proj-z");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let now_ms = 1_795_200_000_000i64;
+        let recent_ms = now_ms - DAY_MS;
+        let older_ms = now_ms - 10 * DAY_MS;
+        let file_path = claude_dir.join("session.jsonl");
+        let line1 = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":{recent_ms},\"sessionId\":\"s1\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":500,\"output_tokens\":50}}}}}}\n"
+        );
+        fs::write(&file_path, &line1).unwrap();
+
+        let dirs = ProviderDirs {
+            claude: vec![root.join("claude")],
+            ..Default::default()
+        };
+        let cache_path = root.join("usage-cache.db");
+        let mut st = PersistentScannerState::new();
+        let all1 = st.scan_isolated(&cache_path, &dirs, None, now_ms);
+        assert_eq!(all1.records.len(), 1);
+        let key = canonical_key(&file_path);
+        assert_eq!(st.entries[&key].scanned_since_ms, 0);
+
+        let line2 = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":{older_ms},\"sessionId\":\"s1\",\"message\":{{\"id\":\"m2\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":300,\"output_tokens\":30}}}}}}\n"
+        );
+        fs::write(&file_path, format!("{line1}{line2}")).unwrap();
+        let narrow = st.scan_isolated(&cache_path, &dirs, Some(5), now_ms);
+        assert_eq!(narrow.records.len(), 1);
+        assert!(st.entries[&key].scanned_since_ms > 0);
+
+        let widened = st.scan_isolated(&cache_path, &dirs, None, now_ms + 1_000);
+        assert_eq!(widened.records.len(), 2);
+
+        let line3 = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":{},\"sessionId\":\"s1\",\"message\":{{\"id\":\"m3\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":700,\"output_tokens\":70}}}}}}\n",
+            now_ms - 5_000
+        );
+        fs::write(&file_path, format!("{line1}{line2}{line3}")).unwrap();
+        let locker = rusqlite::Connection::open(&cache_path).unwrap();
+        locker
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 DELETE FROM cached_files WHERE key = '__none__';",
+            )
+            .unwrap();
+        let backed_off = st.scan_isolated(&cache_path, &dirs, Some(5), now_ms + 2_000);
+        assert_eq!(backed_off.records.len(), 2);
+        assert!(st.pending_dirty_keys.contains(&key));
+        assert!(st.pending_ag_prune);
+        assert_eq!(st.entries[&key].records.len(), 3);
+        locker.execute_batch("ROLLBACK;").unwrap();
+        drop(locker);
+
+        let flushed_and_pruned = st.scan_isolated(&cache_path, &dirs, Some(5), now_ms + 3_000);
+        assert_eq!(flushed_and_pruned.records.len(), 2);
+        assert!(st.pending_dirty_keys.is_empty());
+        assert!(!st.pending_ag_prune);
+        let on_disk = UsageSqlCache::open_at(&cache_path)
+            .unwrap()
+            .load_all_entries()
+            .unwrap();
+        assert_eq!(on_disk[&key].records.len(), 2);
+
+        let mk_cx = |dk: Option<&str>, proj: Option<&str>| UsageRecord {
+            provider: UsageProviderKind::Codex,
+            timestamp_ms: recent_ms,
+            model: "gpt-5.3-codex".into(),
+            rate_model: None,
+            session_id: "sess-mix".into(),
+            project: proj.map(Into::into),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 400,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 40,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: dk.map(Into::into),
+        };
+        let mk_entry = |k: &str, recs: Vec<UsageRecord>| CachedFileEntry {
+            key: k.to_string(),
+            provider: UsageProviderKind::Codex,
+            file_size: 100,
+            mtime_ms: recent_ms,
+            next_offset: 100,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: recs,
+            updated_at_ms: recent_ms,
+        };
+        let mut entries_a = HashMap::new();
+        entries_a.insert(
+            "/a/f1.jsonl".into(),
+            mk_entry("/a/f1.jsonl", vec![mk_cx(Some("codex:sess-mix:r1"), None)]),
+        );
+        entries_a.insert(
+            "/b/f2.jsonl".into(),
+            mk_entry(
+                "/b/f2.jsonl",
+                vec![mk_cx(None, Some("/Users/demo/dev/proj-k"))],
+            ),
+        );
+        let dedup_a = assemble_all_records(&entries_a, 0);
+        assert_eq!(dedup_a.len(), 1);
+        assert_eq!(dedup_a[0].dedupe_key.as_deref(), Some("codex:sess-mix:r1"));
+        assert_eq!(
+            dedup_a[0].project.as_deref(),
+            Some("/Users/demo/dev/proj-k")
+        );
+
+        let mut entries_b = HashMap::new();
+        entries_b.insert(
+            "/a/f1.jsonl".into(),
+            mk_entry("/a/f1.jsonl", vec![mk_cx(None, None)]),
+        );
+        entries_b.insert(
+            "/b/f2.jsonl".into(),
+            mk_entry(
+                "/b/f2.jsonl",
+                vec![mk_cx(
+                    Some("codex:sess-mix:r1"),
+                    Some("/Users/demo/dev/proj-u"),
+                )],
+            ),
+        );
+        let dedup_b = assemble_all_records(&entries_b, 0);
+        assert_eq!(dedup_b.len(), 1);
+        assert_eq!(dedup_b[0].dedupe_key.as_deref(), Some("codex:sess-mix:r1"));
+        assert_eq!(
+            dedup_b[0].project.as_deref(),
+            Some("/Users/demo/dev/proj-u")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -321,9 +321,14 @@ where
 
     let mut file = reader.into_inner();
     let guard_hash = compute_guard_hash_from_file(&mut file, next_offset);
+    let final_size = file
+        .metadata()
+        .map(|m| m.len())
+        .unwrap_or(file_len)
+        .max(next_offset);
     Ok(TranscriptReadResult {
         records,
-        file_size: file_len,
+        file_size: final_size,
         mtime_ms,
         next_offset,
         guard_hash,
