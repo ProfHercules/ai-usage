@@ -51,7 +51,17 @@ impl PriceDialogForm {
             self.cache_read_per_m = TextEdit::new("");
             self.cache_write_per_m = TextEdit::new("");
         }
-        self.alias_target = TextEdit::new(aliases.get(name).map(String::as_str).unwrap_or(""));
+        let alias_val = aliases
+            .get(name)
+            .or_else(|| {
+                aliases
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            })
+            .map(String::as_str)
+            .unwrap_or("");
+        self.alias_target = TextEdit::new(alias_val);
     }
 
     pub fn parse_submission(
@@ -269,13 +279,11 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                 .on_press(|s: &mut UsageApp| {
                     match s.price_form.parse_submission(&s.settings.model_aliases) {
                         Ok((model, alias, price)) => {
-                            match alias {
-                                Some(target) => {
-                                    s.settings.model_aliases.insert(model.clone(), target);
-                                }
-                                None => {
-                                    s.settings.model_aliases.remove(&model);
-                                }
+                            s.settings
+                                .model_aliases
+                                .retain(|k, _| !k.eq_ignore_ascii_case(&model));
+                            if let Some(target) = alias {
+                                s.settings.model_aliases.insert(model.clone(), target);
                             }
                             let override_key = model.to_ascii_lowercase();
                             s.settings
@@ -303,10 +311,18 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
         ),
     );
 
-    // Existing saved rules
-    let mut keys: Vec<String> = overrides.keys().chain(aliases.keys()).cloned().collect();
-    keys.sort();
-    keys.dedup();
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen_lower: HashSet<String> = HashSet::new();
+    for k in aliases.keys().chain(overrides.keys()) {
+        if seen_lower.insert(k.to_ascii_lowercase()) {
+            keys.push(k.clone());
+        }
+    }
+    keys.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
 
     let mut list_col = col().w_full().gap(6.0);
     if keys.is_empty() {
@@ -322,18 +338,24 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                 .color(theme.text_muted),
         );
         for name in keys {
+            let norm = name.to_ascii_lowercase();
             let mut desc_parts = Vec::new();
-            if let Some(target) = aliases.get(&name) {
+            if let Some(target) = aliases.get(&name).or_else(|| {
+                aliases
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&norm))
+                    .map(|(_, v)| v)
+            }) {
                 desc_parts.push(format!("→ {target}"));
             }
-            if let Some(ov) = overrides.get(&name) {
+            if let Some(ov) = overrides.get(&norm).or_else(|| overrides.get(&name)) {
                 desc_parts.push(format!(
                     "in ${:.2} · out ${:.2} / 1M",
                     ov.input_per_million, ov.output_per_million
                 ));
             }
             let n1 = name.clone();
-            let n2 = name.clone();
+            let n2 = norm;
             list_col = list_col.child(
                 row()
                     .key(format!("override-row-{name}"))
@@ -383,8 +405,12 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                                     .variant(ButtonVariant::Danger)
                                     .control_size(ControlSize::Small)
                                     .on_press(move |s: &mut UsageApp| {
-                                        s.settings.price_overrides.remove(&n2);
-                                        s.settings.model_aliases.remove(&n2);
+                                        s.settings
+                                            .price_overrides
+                                            .retain(|k, _| !k.eq_ignore_ascii_case(&n2));
+                                        s.settings
+                                            .model_aliases
+                                            .retain(|k, _| !k.eq_ignore_ascii_case(&n2));
                                         s.save_settings_if_live();
                                         s.recompute();
                                         s.sync_tray();

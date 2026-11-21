@@ -581,8 +581,9 @@ pub fn parse_timestamp_str_ms(raw: &str) -> Option<i64> {
 }
 
 pub fn token_count_f64(value: Option<f64>) -> u64 {
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
     match value {
-        Some(f) if f.is_finite() && f > 0.0 => f.trunc() as u64,
+        Some(f) if f.is_finite() && f > 0.0 && f < MAX_EXACT_F64_INT => f.trunc() as u64,
         _ => 0,
     }
 }
@@ -797,5 +798,9 @@ mod tests {
             parse_timestamp_f64_ms(1_795_000_000.0),
             Some(1_795_000_000_000)
         );
+        assert_eq!(token_count_f64(Some(123.9)), 123);
+        assert_eq!(token_count_f64(Some(-5.0)), 0);
+        assert_eq!(token_count_f64(Some(9_007_199_254_740_992.0)), 0);
+        assert_eq!(token_count_f64(Some(1e25)), 0);
     }
 }

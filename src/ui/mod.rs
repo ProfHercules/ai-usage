@@ -661,20 +661,38 @@ impl UsageApp {
     }
 
     pub fn poll(state: &mut Self, t: f64, tx: &mut Tx) -> bool {
-        let (progress, snapshot, completed) = {
+        let (progress, snapshot, failed_query_gen, completed) = {
             let Ok(mut mb) = state.mailbox.lock() else {
                 return false;
             };
             if mb.dirty {
                 mb.dirty = false;
-                (mb.progress.take(), mb.snapshot.take(), mb.completed.take())
+                (
+                    mb.progress.take(),
+                    mb.snapshot.take(),
+                    mb.failed_query_gen.take(),
+                    mb.completed.take(),
+                )
             } else {
-                (None, None, None)
+                (None, None, None, None)
             }
         };
 
         let mut changed = false;
         let mut tray_dirty = false;
+
+        if let Some(ref scanner) = state.scanner
+            && let Some(ts) = scanner.last_refreshed_at_ms()
+            && state.last_refreshed_at_ms.is_none_or(|prev| ts > prev)
+        {
+            state.last_refreshed_at_ms = Some(ts);
+            tray_dirty = true;
+        }
+
+        if let Some(failed_gen) = failed_query_gen {
+            state.applied_query_gen = state.applied_query_gen.max(failed_gen);
+            changed = true;
+        }
 
         if let Some(p) = progress
             && p.scan_id == state.active_scan_id
@@ -766,7 +784,9 @@ impl UsageApp {
         if !self.demo_mode {
             if let Some(ref worker) = self.worker {
                 self.pending_query_gen = self.pending_query_gen.wrapping_add(1).max(1);
-                worker.send_query(self.current_query());
+                if !worker.send_query(self.current_query()) {
+                    self.applied_query_gen = self.pending_query_gen;
+                }
             }
             return;
         }
@@ -3116,5 +3136,29 @@ mod tests {
         app.remerge_current_buckets();
         app.reconcile_selected_model();
         assert_eq!(app.selected_model, None);
+    }
+
+    #[test]
+    fn poll_clears_computing_on_failed_query_gen() {
+        let mut app = UsageApp::with_runtime(
+            AppSettings::default(),
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            true,
+        );
+        app.pending_query_gen = 5;
+        app.applied_query_gen = 2;
+        assert!(app.is_computing());
+        {
+            let mut mb = app.mailbox.lock().unwrap();
+            mb.failed_query_gen = Some(5);
+            mb.dirty = true;
+        }
+        let mut tx = Tx::default();
+        let changed = UsageApp::poll(&mut app, 0.0, &mut tx);
+        assert!(changed);
+        assert!(!app.is_computing());
+        assert_eq!(app.applied_query_gen, 5);
     }
 }

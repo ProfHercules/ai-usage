@@ -331,7 +331,6 @@ fn is_fork_copy(state: &mut CodexScanState, timestamp_ms: i64) -> bool {
         return false;
     }
     if timestamp_ms.saturating_sub(state.fork_copy_anchor_ms) < FORK_COPY_MAX_GAP_MS {
-        state.fork_copy_anchor_ms = timestamp_ms;
         return true;
     }
     state.suppressing_fork_copies = false;

@@ -564,16 +564,19 @@ fn read_database(
     session_id: &str,
     fallback_ts: Option<i64>,
 ) -> Result<AntigravityDbCacheUnit, String> {
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| e.to_string())?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(100));
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(|e| e.to_string())?;
 
     let mut tables = HashSet::new();
     {
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -590,10 +593,10 @@ fn read_database(
 
     let mut generations: Vec<(i64, MetadataEntry)> = Vec::new();
     if tables.contains("gen_metadata") {
-        let cols = table_columns(&conn, "gen_metadata")?;
+        let cols = table_columns(&tx, "gen_metadata")?;
         if cols.contains("idx") && cols.contains("data") {
-            let mut stmt = conn
-                .prepare("SELECT idx, data FROM gen_metadata ORDER BY rowid")
+            let mut stmt = tx
+                .prepare("SELECT idx, data FROM gen_metadata WHERE data IS NOT NULL ORDER BY rowid")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |row| {
@@ -613,10 +616,10 @@ fn read_database(
     let mut trajectory_ts: Option<i64> = None;
     let mut trajectory_project: Option<String> = None;
     if tables.contains("trajectory_metadata_blob") {
-        let cols = table_columns(&conn, "trajectory_metadata_blob")?;
+        let cols = table_columns(&tx, "trajectory_metadata_blob")?;
         if cols.contains("data") {
-            let mut stmt = conn
-                .prepare("SELECT data FROM trajectory_metadata_blob LIMIT 4")
+            let mut stmt = tx
+                .prepare("SELECT data FROM trajectory_metadata_blob WHERE data IS NOT NULL LIMIT 4")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, Vec<u8>>(0))
@@ -636,9 +639,9 @@ fn read_database(
 
     let mut steps: Vec<(i64, MetadataEntry)> = Vec::new();
     if tables.contains("steps") {
-        let cols = table_columns(&conn, "steps")?;
+        let cols = table_columns(&tx, "steps")?;
         if cols.contains("idx") && cols.contains("metadata") {
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare(
                     "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY rowid",
                 )

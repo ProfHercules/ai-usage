@@ -14,7 +14,7 @@ use super::settings::app_data_dir;
 use super::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
 use super::{FxHashMap, FxHashSet};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 6;
+pub const CACHE_SCHEMA_VERSION: u32 = 7;
 const RECORDS_BIN_VERSION: u8 = 1;
 const AG_UNIT_BIN_VERSION: u8 = 1;
 const MAX_DECODE_ITEMS: usize = 5_000_000;
@@ -625,7 +625,10 @@ const CREATE_V6_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS cached_files (
     updated_at_ms INTEGER NOT NULL
 );";
 
-fn migrate_legacy_table_to_v6(conn: &mut Connection) -> rusqlite::Result<bool> {
+fn migrate_legacy_table_to_latest(
+    conn: &mut Connection,
+    from_version: u32,
+) -> rusqlite::Result<bool> {
     let cols: HashSet<String> = {
         let mut stmt = conn.prepare("PRAGMA table_info(cached_files)")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -650,7 +653,7 @@ fn migrate_legacy_table_to_v6(conn: &mut Connection) -> rusqlite::Result<bool> {
     let scanned_expr = if has_scanned_since {
         "scanned_since_ms"
     } else {
-        "0"
+        "9223372036854775807"
     };
     let ag_expr = if has_ag_blob {
         "ag_unit_blob"
@@ -667,8 +670,8 @@ fn migrate_legacy_table_to_v6(conn: &mut Connection) -> rusqlite::Result<bool> {
 
     let tx = conn.transaction()?;
     tx.execute_batch(
-        "DROP TABLE IF EXISTS cached_files_v6;
-         CREATE TABLE cached_files_v6 (
+        "DROP TABLE IF EXISTS cached_files_migrated;
+         CREATE TABLE cached_files_migrated (
             key TEXT PRIMARY KEY,
             provider TEXT NOT NULL,
             file_size INTEGER NOT NULL,
@@ -693,7 +696,7 @@ fn migrate_legacy_table_to_v6(conn: &mut Connection) -> rusqlite::Result<bool> {
     {
         let mut sel = tx.prepare(&select_sql)?;
         let mut ins = tx.prepare(
-            "INSERT INTO cached_files_v6 (
+            "INSERT INTO cached_files_migrated (
                 key, provider, file_size, mtime_ms, next_offset, scanned_since_ms, guard_hash,
                 fingerprint, codex_state_json, pi_state_json, ag_unit_blob,
                 records_blob, updated_at_ms
@@ -702,23 +705,59 @@ fn migrate_legacy_table_to_v6(conn: &mut Connection) -> rusqlite::Result<bool> {
         let mut pool = FxHashSet::default();
         let mut rows = sel.query([])?;
         while let Some(row) = rows.next()? {
-            let key: String = row.get(0)?;
-            let provider_raw: String = row.get(1)?;
-            if UsageProviderKind::from_id(&provider_raw).is_none() {
+            let Ok(key) = row.get::<_, String>(0) else {
                 continue;
-            }
-            let file_size: i64 = row.get(2)?;
-            let mtime_ms: i64 = row.get(3)?;
-            let next_offset: i64 = row.get(4)?;
-            let scanned_since_ms: i64 = row.get(5)?;
-            let guard_hash: Option<i64> = row.get(6)?;
-            let fingerprint: Option<String> = row.get(7)?;
-            let codex_state_json: Option<String> = row.get(8)?;
-            let pi_state_json: Option<String> = row.get(9)?;
-            let updated_at_ms: i64 = row.get(12)?;
+            };
+            let Ok(provider_raw) = row.get::<_, String>(1) else {
+                continue;
+            };
+            let Some(provider) = UsageProviderKind::from_id(&provider_raw) else {
+                continue;
+            };
+            let Ok(file_size) = row.get::<_, i64>(2) else {
+                continue;
+            };
+            let Ok(mtime_ms) = row.get::<_, i64>(3) else {
+                continue;
+            };
+            let Ok(next_offset) = row.get::<_, i64>(4) else {
+                continue;
+            };
+            let Ok(raw_scanned_since_ms) = row.get::<_, i64>(5) else {
+                continue;
+            };
+            let Ok(guard_hash) = row.get::<_, Option<i64>>(6) else {
+                continue;
+            };
+            let Ok(fingerprint) = row.get::<_, Option<String>>(7) else {
+                continue;
+            };
+            let Ok(codex_state_json) = row.get::<_, Option<String>>(8) else {
+                continue;
+            };
+            let Ok(pi_state_json) = row.get::<_, Option<String>>(9) else {
+                continue;
+            };
+            let Ok(updated_at_ms) = row.get::<_, i64>(12) else {
+                continue;
+            };
+
+            let force_live_rescan = !has_scanned_since
+                || (from_version < CACHE_SCHEMA_VERSION
+                    && matches!(
+                        provider,
+                        UsageProviderKind::OpenCode
+                            | UsageProviderKind::Antigravity
+                            | UsageProviderKind::Muse
+                    ));
+            let scanned_since_ms = if force_live_rescan {
+                i64::MAX
+            } else {
+                raw_scanned_since_ms
+            };
 
             let ag_blob: Option<Vec<u8>> = if has_ag_blob {
-                match row.get_ref(10)?.as_bytes_or_null() {
+                match row.get_ref(10).and_then(|v| Ok(v.as_bytes_or_null()?)) {
                     Ok(Some(b)) => {
                         if decode_ag_unit_bin(b, &mut pool).is_none() {
                             continue;
@@ -729,19 +768,20 @@ fn migrate_legacy_table_to_v6(conn: &mut Connection) -> rusqlite::Result<bool> {
                     Err(_) => continue,
                 }
             } else if has_ag_json {
-                match row.get::<_, Option<String>>(10)? {
-                    Some(s) => match serde_json::from_str::<LegacyAgUnit>(&s) {
+                match row.get::<_, Option<String>>(10) {
+                    Ok(Some(s)) => match serde_json::from_str::<LegacyAgUnit>(&s) {
                         Ok(legacy) => Some(encode_ag_unit_bin(&legacy.into())),
                         Err(_) => continue,
                     },
-                    None => None,
+                    Ok(None) => None,
+                    Err(_) => continue,
                 }
             } else {
                 None
             };
 
             let rec_blob: Vec<u8> = if has_records_blob {
-                match row.get_ref(11)?.as_bytes() {
+                match row.get_ref(11).and_then(|v| Ok(v.as_bytes()?)) {
                     Ok(b) => {
                         if decode_records_bin(b, &mut pool).is_none() {
                             continue;
@@ -751,7 +791,9 @@ fn migrate_legacy_table_to_v6(conn: &mut Connection) -> rusqlite::Result<bool> {
                     Err(_) => continue,
                 }
             } else {
-                let raw_json: String = row.get(11)?;
+                let Ok(raw_json) = row.get::<_, String>(11) else {
+                    continue;
+                };
                 match serde_json::from_str::<Vec<LegacyUsageRecord>>(&raw_json) {
                     Ok(legacy) => {
                         let converted: Vec<UsageRecord> =
@@ -782,7 +824,7 @@ fn migrate_legacy_table_to_v6(conn: &mut Connection) -> rusqlite::Result<bool> {
 
     tx.execute_batch(&format!(
         "DROP TABLE cached_files;
-         ALTER TABLE cached_files_v6 RENAME TO cached_files;
+         ALTER TABLE cached_files_migrated RENAME TO cached_files;
          PRAGMA user_version = {CACHE_SCHEMA_VERSION};"
     ))?;
     tx.commit()?;
@@ -804,14 +846,16 @@ impl UsageSqlCache {
     pub fn open_with_recovery(path: &Path) -> rusqlite::Result<Self> {
         match Self::open_at(path) {
             Ok(cache) => Ok(cache),
-            Err(err) if is_corrupt_sqlite_error(&err) => {
-                let _ = fs::remove_file(path);
-                let _ = fs::remove_file(sqlite_sidecar_path(path, "-wal"));
-                let _ = fs::remove_file(sqlite_sidecar_path(path, "-shm"));
-                Self::open_at(path)
-            }
+            Err(err) if is_corrupt_sqlite_error(&err) => Self::reset_and_open(path),
             Err(err) => Err(err),
         }
+    }
+
+    pub fn reset_and_open(path: &Path) -> rusqlite::Result<Self> {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(sqlite_sidecar_path(path, "-wal"));
+        let _ = fs::remove_file(sqlite_sidecar_path(path, "-shm"));
+        Self::open_at(path)
     }
 
     pub fn open_at(path: &Path) -> rusqlite::Result<Self> {
@@ -834,7 +878,7 @@ impl UsageSqlCache {
 
         if version != CACHE_SCHEMA_VERSION {
             let migrated = if (3..CACHE_SCHEMA_VERSION).contains(&version) {
-                migrate_legacy_table_to_v6(&mut conn)?
+                migrate_legacy_table_to_latest(&mut conn, version)?
             } else {
                 false
             };
@@ -859,64 +903,115 @@ impl UsageSqlCache {
     pub fn load_all_entries_and_purge_corrupt(
         &mut self,
     ) -> rusqlite::Result<HashMap<String, CachedFileEntry>> {
-        let (map, bad_keys) = self.load_all_entries_inner()?;
-        if !bad_keys.is_empty() {
-            let _ = self.delete_keys(&bad_keys);
+        let (map, bad_rowids) = self.load_all_entries_inner()?;
+        if !bad_rowids.is_empty() {
+            let _ = self.delete_rowids(&bad_rowids);
         }
         Ok(map)
     }
 
+    fn delete_rowids(&mut self, rowids: &[i64]) -> rusqlite::Result<()> {
+        if rowids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM cached_files WHERE rowid = ?1")?;
+            for &id in rowids {
+                stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn load_all_entries_inner(
         &self,
-    ) -> rusqlite::Result<(HashMap<String, CachedFileEntry>, Vec<String>)> {
+    ) -> rusqlite::Result<(HashMap<String, CachedFileEntry>, Vec<i64>)> {
         let mut stmt = self.conn.prepare(
-            "SELECT key, provider, file_size, mtime_ms, next_offset, scanned_since_ms, guard_hash,
-                    fingerprint, codex_state_json, pi_state_json, ag_unit_blob,
+            "SELECT rowid, key, provider, file_size, mtime_ms, next_offset, scanned_since_ms,
+                    guard_hash, fingerprint, codex_state_json, pi_state_json, ag_unit_blob,
                     records_blob, updated_at_ms
              FROM cached_files",
         )?;
         let mut map = HashMap::new();
-        let mut bad_keys = Vec::new();
+        let mut bad_rowids = Vec::new();
         let mut str_pool: FxHashSet<Arc<str>> = FxHashSet::default();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let key: String = row.get(0)?;
-            let provider_raw: String = row.get(1)?;
-            let Some(provider) = UsageProviderKind::from_id(&provider_raw) else {
-                bad_keys.push(key);
+            let Ok(rowid) = row.get::<_, i64>(0) else {
                 continue;
             };
-            let file_size_raw: i64 = row.get(2)?;
-            let mtime_ms: i64 = row.get(3)?;
-            let next_offset_raw: i64 = row.get(4)?;
-            let scanned_since_ms: i64 = row.get(5)?;
-            let guard_hash_raw: Option<i64> = row.get(6)?;
-            let fingerprint: Option<String> = row.get(7)?;
-            let codex_state_json: Option<String> = row.get(8)?;
-            let pi_state_json: Option<String> = row.get(9)?;
-            let ag_unit = match row.get_ref(10)?.as_bytes_or_null() {
+            let Ok(key) = row.get::<_, String>(1) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
+            let Ok(provider_raw) = row.get::<_, String>(2) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
+            let Some(provider) = UsageProviderKind::from_id(&provider_raw) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
+            let Ok(file_size_raw) = row.get::<_, i64>(3) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
+            let Ok(mtime_ms) = row.get::<_, i64>(4) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
+            let Ok(next_offset_raw) = row.get::<_, i64>(5) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
+            let Ok(scanned_since_ms) = row.get::<_, i64>(6) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
+            let Ok(guard_hash_raw) = row.get::<_, Option<i64>>(7) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
+            let Ok(fingerprint) = row.get::<_, Option<String>>(8) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
+            let Ok(codex_state_json) = row.get::<_, Option<String>>(9) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
+            let Ok(pi_state_json) = row.get::<_, Option<String>>(10) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
+            let ag_unit = match row.get_ref(11).and_then(|v| Ok(v.as_bytes_or_null()?)) {
                 Ok(Some(blob)) => match decode_ag_unit_bin(blob, &mut str_pool) {
                     Some(unit) => Some(unit),
                     None => {
-                        bad_keys.push(key);
+                        bad_rowids.push(rowid);
                         continue;
                     }
                 },
                 Ok(None) => None,
                 Err(_) => {
-                    bad_keys.push(key);
+                    bad_rowids.push(rowid);
                     continue;
                 }
             };
-            let Ok(records_blob) = row.get_ref(11)?.as_bytes() else {
-                bad_keys.push(key);
+            let Ok(records_blob) = row.get_ref(12).and_then(|v| Ok(v.as_bytes()?)) else {
+                bad_rowids.push(rowid);
                 continue;
             };
             let Some(records) = decode_records_bin(records_blob, &mut str_pool) else {
-                bad_keys.push(key);
+                bad_rowids.push(rowid);
                 continue;
             };
-            let updated_at_ms: i64 = row.get(12)?;
+            let Ok(updated_at_ms) = row.get::<_, i64>(13) else {
+                bad_rowids.push(rowid);
+                continue;
+            };
             let codex_state = codex_state_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<CodexScanState>(s).ok());
@@ -943,7 +1038,7 @@ impl UsageSqlCache {
                 },
             );
         }
-        Ok((map, bad_keys))
+        Ok((map, bad_rowids))
     }
 
     pub fn upsert_batch(&mut self, entries: &[CachedFileEntry]) -> rusqlite::Result<()> {
@@ -1043,47 +1138,117 @@ impl UsageSqlCache {
             return Ok(false);
         };
         let mut deleted_keys = Vec::new();
-        let mut dirty_keys = Vec::new();
+        let mut updated_entries: Vec<(String, CachedFileEntry)> = Vec::new();
 
-        for (key, entry) in entries.iter_mut() {
-            let before_rec = entry.records.len();
-            entry.records.retain(|r| r.timestamp_ms >= cutoff);
-            let mut changed = entry.records.len() != before_rec;
+        for (key, entry) in entries.iter() {
+            let has_expired_rec = entry.records.iter().any(|r| r.timestamp_ms < cutoff);
+            let has_expired_ag = entry
+                .ag_unit
+                .as_ref()
+                .is_some_and(|u| u.candidates.iter().any(|c| c.record.timestamp_ms < cutoff));
+            if !has_expired_rec && !has_expired_ag {
+                let empty_records = entry.records.is_empty()
+                    && entry
+                        .ag_unit
+                        .as_ref()
+                        .is_none_or(|u| u.candidates.is_empty());
+                if empty_records && !Path::new(key).exists() {
+                    deleted_keys.push(key.clone());
+                }
+                continue;
+            }
 
-            if let Some(ref mut ag_unit) = entry.ag_unit {
-                let before_cand = ag_unit.candidates.len();
+            let mut next = entry.clone();
+            next.records.retain(|r| r.timestamp_ms >= cutoff);
+            if let Some(ref mut ag_unit) = next.ag_unit {
                 ag_unit
                     .candidates
                     .retain(|c| c.record.timestamp_ms >= cutoff);
-                if ag_unit.candidates.len() != before_cand {
-                    changed = true;
-                }
             }
-
-            let empty_records = entry.records.is_empty()
-                && entry
+            let empty_records = next.records.is_empty()
+                && next
                     .ag_unit
                     .as_ref()
                     .is_none_or(|u| u.candidates.is_empty());
-
             if empty_records && !Path::new(key).exists() {
                 deleted_keys.push(key.clone());
-            } else if changed {
-                entry.scanned_since_ms = entry.scanned_since_ms.max(cutoff);
-                dirty_keys.push(key.clone());
+            } else {
+                next.scanned_since_ms = next.scanned_since_ms.max(cutoff);
+                updated_entries.push((key.clone(), next));
             }
         }
+
+        if deleted_keys.is_empty() && updated_entries.is_empty() {
+            return Ok(false);
+        }
+
+        let tx = self.conn.transaction()?;
+        {
+            if !deleted_keys.is_empty() {
+                let mut del_stmt = tx.prepare("DELETE FROM cached_files WHERE key = ?1")?;
+                for k in &deleted_keys {
+                    del_stmt.execute(params![k])?;
+                }
+            }
+            if !updated_entries.is_empty() {
+                let mut ins_stmt = tx.prepare(
+                    "INSERT INTO cached_files (
+                        key, provider, file_size, mtime_ms, next_offset, scanned_since_ms, guard_hash,
+                        fingerprint, codex_state_json, pi_state_json, ag_unit_blob,
+                        records_blob, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     ON CONFLICT(key) DO UPDATE SET
+                        provider = excluded.provider,
+                        file_size = excluded.file_size,
+                        mtime_ms = excluded.mtime_ms,
+                        next_offset = excluded.next_offset,
+                        scanned_since_ms = excluded.scanned_since_ms,
+                        guard_hash = excluded.guard_hash,
+                        fingerprint = excluded.fingerprint,
+                        codex_state_json = excluded.codex_state_json,
+                        pi_state_json = excluded.pi_state_json,
+                        ag_unit_blob = excluded.ag_unit_blob,
+                        records_blob = excluded.records_blob,
+                        updated_at_ms = excluded.updated_at_ms",
+                )?;
+                for (_, entry) in &updated_entries {
+                    let records_blob = encode_records_bin(&entry.records);
+                    let codex_state_json = entry
+                        .codex_state
+                        .as_ref()
+                        .and_then(|s| serde_json::to_string(s).ok());
+                    let pi_state_json = entry
+                        .pi_state
+                        .as_ref()
+                        .and_then(|s| serde_json::to_string(s).ok());
+                    let ag_unit_blob = entry.ag_unit.as_ref().map(encode_ag_unit_bin);
+                    ins_stmt.execute(params![
+                        entry.key,
+                        entry.provider.id(),
+                        entry.file_size.min(i64::MAX as u64) as i64,
+                        entry.mtime_ms,
+                        entry.next_offset.min(i64::MAX as u64) as i64,
+                        entry.scanned_since_ms,
+                        entry.guard_hash.map(|v| v as i64),
+                        entry.fingerprint,
+                        codex_state_json,
+                        pi_state_json,
+                        ag_unit_blob,
+                        records_blob,
+                        entry.updated_at_ms,
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
 
         for k in &deleted_keys {
             entries.remove(k);
         }
-        if !deleted_keys.is_empty() {
-            self.delete_keys(&deleted_keys)?;
+        for (k, next) in updated_entries {
+            entries.insert(k, next);
         }
-        if !dirty_keys.is_empty() {
-            self.upsert_keys(&dirty_keys, entries)?;
-        }
-        Ok(!deleted_keys.is_empty() || !dirty_keys.is_empty())
+        Ok(true)
     }
 }
 
@@ -1546,6 +1711,7 @@ mod tests {
         let claude = loaded
             .get("/nonexistent/deleted-transcript.jsonl")
             .expect("retained deleted transcript");
+        assert_eq!(claude.scanned_since_ms, i64::MAX);
         assert_eq!(claude.records.len(), 1);
         assert_eq!(claude.records[0].model.as_ref(), "claude-opus-4-6");
         assert_eq!(claude.records[0].totals.uncached_input_tokens, 500);
@@ -1555,9 +1721,169 @@ mod tests {
         let ag = loaded
             .get("/nonexistent/state.vscdb")
             .expect("retained ag unit");
+        assert_eq!(ag.scanned_since_ms, i64::MAX);
         let unit = ag.ag_unit.as_ref().expect("migrated ag_unit_blob");
         assert_eq!(unit.candidates.len(), 1);
         assert_eq!(unit.candidates[0].model_id, 7);
         assert_eq!(unit.project.as_deref(), Some("/Users/dev/ag"));
+    }
+
+    #[test]
+    fn sqlite_cache_migrates_v5_and_v6_isolates_bad_rows_and_forces_parser_rescan() {
+        let dir = TestTempDir::new("migrate_v5_v6");
+
+        let v5_path = dir.path().join("v5.db");
+        {
+            let conn = Connection::open(&v5_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 5;
+                 CREATE TABLE cached_files (
+                    key TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    file_size INTEGER NOT NULL,
+                    mtime_ms INTEGER NOT NULL,
+                    next_offset INTEGER NOT NULL,
+                    scanned_since_ms INTEGER NOT NULL DEFAULT 0,
+                    guard_hash INTEGER,
+                    fingerprint TEXT,
+                    codex_state_json TEXT,
+                    pi_state_json TEXT,
+                    ag_unit_json TEXT,
+                    records_blob BLOB NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            let rec_blob = encode_records_bin(&[sample_record(1_795_000_000_000)]);
+            let ag_json = r#"{"candidates":[{"record":{"provider":"antigravity","timestamp_ms":1795000000000,"model":"gemini-4-neon","session_id":"ag1","project":"/Users/dev/ag","totals":{"uncached_input_tokens":300,"cached_input_tokens":0,"cache_creation_tokens":0,"output_tokens":50,"reasoning_tokens":0}},"model_id":7,"model_quality":3,"keys":["k1"],"timestamp_quality":2}],"models":{"7":"gemini-4-neon"},"project":"/Users/dev/ag"}"#;
+            conn.execute(
+                "INSERT INTO cached_files VALUES (?1,'claude',100,1795000000000,100,5000,NULL,NULL,NULL,NULL,NULL,?2,1795000001000)",
+                params!["/nonexistent/v5-claude.jsonl", rec_blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cached_files VALUES (?1,'antigravity',200,1795000000000,200,5000,NULL,'fp1',NULL,NULL,?2,?3,1795000001000)",
+                params!["/nonexistent/v5-state.vscdb", ag_json, encode_records_bin(&[])],
+            )
+            .unwrap();
+        }
+        let v5_migrated = UsageSqlCache::open_at(&v5_path)
+            .unwrap()
+            .load_all_entries()
+            .unwrap();
+        assert_eq!(v5_migrated.len(), 2);
+        assert_eq!(
+            v5_migrated["/nonexistent/v5-claude.jsonl"].scanned_since_ms,
+            5000
+        );
+        assert_eq!(
+            v5_migrated["/nonexistent/v5-state.vscdb"].scanned_since_ms,
+            i64::MAX
+        );
+        assert_eq!(
+            v5_migrated["/nonexistent/v5-state.vscdb"]
+                .ag_unit
+                .as_ref()
+                .unwrap()
+                .candidates
+                .len(),
+            1
+        );
+
+        let v6_path = dir.path().join("v6.db");
+        {
+            let conn = Connection::open(&v6_path).unwrap();
+            conn.execute_batch(CREATE_V6_TABLE_SQL).unwrap();
+            conn.execute_batch("PRAGMA user_version = 6;").unwrap();
+            let rec_blob = encode_records_bin(&[sample_record(1_795_000_000_000)]);
+            conn.execute(
+                "INSERT INTO cached_files VALUES (?1,'claude',100,1795000000000,100,7777,NULL,NULL,NULL,NULL,NULL,?2,1795000001000)",
+                params!["/nonexistent/v6-claude.jsonl", &rec_blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cached_files VALUES (?1,'opencode',200,1795000000000,200,7777,NULL,'fp-oc',NULL,NULL,NULL,?2,1795000001000)",
+                params!["/nonexistent/v6-opencode.db", &rec_blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cached_files VALUES (?1,'claude',100,'not-an-int',100,0,NULL,NULL,NULL,NULL,NULL,?2,1795000001000)",
+                params!["/nonexistent/v6-bad-row.jsonl", &rec_blob],
+            )
+            .unwrap();
+        }
+        let v6_migrated = UsageSqlCache::open_at(&v6_path)
+            .unwrap()
+            .load_all_entries()
+            .unwrap();
+        assert_eq!(v6_migrated.len(), 2);
+        assert_eq!(
+            v6_migrated["/nonexistent/v6-claude.jsonl"].scanned_since_ms,
+            7777
+        );
+        assert_eq!(
+            v6_migrated["/nonexistent/v6-opencode.db"].scanned_since_ms,
+            i64::MAX
+        );
+    }
+
+    #[test]
+    fn sqlite_cache_isolates_malformed_scalar_row_and_keeps_prune_atomic_on_busy_lock() {
+        let dir = TestTempDir::new("scalar_and_atomic_prune");
+        let db_path = dir.path().join("usage-cache.db");
+        let now_ms = 1_795_200_000_000i64;
+        let old_ts = now_ms - 10 * DAY_MS;
+
+        let mut cache = UsageSqlCache::open_at(&db_path).unwrap();
+        let good = CachedFileEntry {
+            key: "/nonexistent/good.jsonl".into(),
+            provider: UsageProviderKind::Claude,
+            file_size: 100,
+            mtime_ms: old_ts,
+            next_offset: 100,
+            scanned_since_ms: 0,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: vec![sample_record(old_ts)],
+            updated_at_ms: old_ts,
+        };
+        cache.upsert_batch(std::slice::from_ref(&good)).unwrap();
+        cache
+            .conn
+            .execute(
+                "INSERT INTO cached_files VALUES (?1,'claude',100,'bad-mtime',100,0,NULL,NULL,NULL,NULL,NULL,?2,1795000001000)",
+                params!["/nonexistent/bad-scalar.jsonl", encode_records_bin(&[sample_record(now_ms)])],
+            )
+            .unwrap();
+
+        let mut loaded = cache.load_all_entries_and_purge_corrupt().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.contains_key("/nonexistent/good.jsonl"));
+        let row_count: i64 = cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM cached_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row_count, 1);
+
+        let locker = Connection::open(&db_path).unwrap();
+        locker
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 DELETE FROM cached_files WHERE key = '__none__';",
+            )
+            .unwrap();
+        assert!(cache.prune_expired(&mut loaded, Some(5), now_ms).is_err());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded["/nonexistent/good.jsonl"].records.len(), 1);
+
+        locker.execute_batch("ROLLBACK;").unwrap();
+        drop(locker);
+
+        assert!(cache.prune_expired(&mut loaded, Some(5), now_ms).unwrap());
+        assert!(loaded.is_empty());
+        assert!(cache.load_all_entries().unwrap().is_empty());
     }
 }

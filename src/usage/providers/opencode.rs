@@ -188,6 +188,15 @@ pub fn resolve_opencode_dirs(home: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn normalize_opencode_ts_ms(raw: i64) -> Option<i64> {
+    let ms = if raw > 0 && raw < 1_000_000_000_000 {
+        raw.saturating_mul(1_000)
+    } else {
+        raw
+    };
+    validate_timestamp_ms(ms)
+}
+
 pub fn parse_opencode_message(
     source: &str,
     fallback_id: Option<&str>,
@@ -226,7 +235,7 @@ pub fn parse_opencode_message(
         .and_then(MaybeObj::as_ref)
         .and_then(|t| t.created.as_ref().and_then(MaybeF64::as_f64))
         .and_then(parse_timestamp_f64_ms)
-        .or_else(|| fallback_timestamp_ms.and_then(validate_timestamp_ms))?;
+        .or_else(|| fallback_timestamp_ms.and_then(normalize_opencode_ts_ms))?;
 
     let reasoning_tokens = usage.reasoning.as_ref().map_or(0, MaybeToken::as_u64);
     let totals = UsageTokenTotals {
@@ -495,8 +504,8 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
         })?;
         for row in rows {
             let (id, parent, created, last_seq) = row?;
-            if let Some(seq) = last_seq {
-                forks.insert(id, (parent, seq, created));
+            if let (Some(seq), Some(created_ms)) = (last_seq, normalize_opencode_ts_ms(created)) {
+                forks.insert(id, (parent, seq, created_ms));
             }
         }
     }
@@ -542,11 +551,6 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
         let mut preds = Vec::new();
         if table == "session_message" && cols.contains("type") {
             preds.push("type IN ('assistant', 'compaction')");
-        }
-        if has_ts && since_ms > 0 {
-            preds.push(
-                "(time_created IS NULL OR time_created >= ?1 OR (time_created < 1000000000000 AND time_created * 1000 >= ?1))",
-            );
         }
         preds.push(
             "typeof(data) = 'text' AND (instr(data, '\"tokens\"') > 0 OR instr(data, '\\u') > 0)",
@@ -609,16 +613,9 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             out.push(rec);
         };
 
-        if has_ts && since_ms > 0 {
-            let mut rows = stmt.query_map([since_ms], map_row)?;
-            for row in rows.by_ref() {
-                handle_row(row?);
-            }
-        } else {
-            let mut rows = stmt.query_map([], map_row)?;
-            for row in rows.by_ref() {
-                handle_row(row?);
-            }
+        let mut rows = stmt.query_map([], map_row)?;
+        for row in rows.by_ref() {
+            handle_row(row?);
         }
     }
 
@@ -796,6 +793,74 @@ mod tests {
         conn.execute_batch("ROLLBACK; PRAGMA locking_mode = NORMAL;")
             .unwrap();
         drop(conn);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_db_normalizes_seconds_fallback_and_fork_time_and_handles_divergent_sql_timestamp() {
+        let dir =
+            std::env::temp_dir().join(format!("ai_usage_oc_ts_norm_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let db_path = dir.join("opencode.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, fork_session_id TEXT, time_created INTEGER, fork_boundary TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE session_message (id TEXT, session_id TEXT, seq INTEGER, time_created INTEGER, type TEXT, data TEXT)",
+            [],
+        )
+        .unwrap();
+
+        let base_sec = 1_795_000_000i64;
+        let base_ms = base_sec * 1_000;
+        let since_ms = base_ms + 50_000;
+
+        conn.execute(
+            "INSERT INTO session_v2 VALUES ('s1', '/Users/alice/dev/p', NULL, ?1, NULL)",
+            [base_sec],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 VALUES ('s2', '/Users/alice/dev/p', 's1', ?1, '{\"type\":\"through\",\"messageID\":\"m1\"}')",
+            [base_sec + 100],
+        )
+        .unwrap();
+
+        let no_json_ts = r#"{"role":"assistant","model":{"id":"claude-sonnet-4-6"},"tokens":{"input":100,"output":20}}"#;
+        let newer_json_ts = format!(
+            "{{\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{}}},\"tokens\":{{\"input\":200,\"output\":30}}}}",
+            since_ms + 10_000
+        );
+
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1', 's1', 1, ?1, 'assistant', ?2)",
+            rusqlite::params![base_sec + 60, no_json_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1-copy', 's2', 1, ?1, 'assistant', ?2)",
+            rusqlite::params![base_sec + 60, no_json_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m2', 's2', 2, ?1, 'assistant', ?2)",
+            rusqlite::params![base_ms - 100_000, newer_json_ts],
+        )
+        .unwrap();
+        drop(conn);
+
+        let recs = read_opencode_db_records(&db_path, since_ms).unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].timestamp_ms, (base_sec + 60) * 1_000);
+        assert_eq!(recs[0].totals.total_tokens(), 120);
+        assert_eq!(recs[1].timestamp_ms, since_ms + 10_000);
+        assert_eq!(recs[1].totals.total_tokens(), 230);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -186,6 +186,7 @@ pub struct TranscriptReadResult {
     pub next_offset: u64,
     pub guard_hash: Option<u64>,
     pub reset_occurred: bool,
+    pub oversized_lines: u64,
 }
 
 pub fn read_transcript_file<F>(
@@ -249,6 +250,7 @@ where
     let mut records = Vec::new();
     let mut line_buf = Vec::with_capacity(8192);
     let mut next_offset = start_offset;
+    let mut oversized_lines = 0u64;
 
     if zst {
         let decoder = zstd::stream::read::Decoder::new(file)?;
@@ -259,6 +261,7 @@ where
                 break;
             }
             if truncated {
+                oversized_lines += 1;
                 continue;
             }
             if let Ok(line) = std::str::from_utf8(&line_buf) {
@@ -276,6 +279,7 @@ where
             next_offset,
             guard_hash: None,
             reset_occurred: true,
+            oversized_lines,
         });
     }
 
@@ -287,6 +291,7 @@ where
             break;
         }
         if truncated {
+            oversized_lines += 1;
             if !ended_with_nl {
                 break;
             }
@@ -323,6 +328,7 @@ where
         next_offset,
         guard_hash,
         reset_occurred,
+        oversized_lines,
     })
 }
 
