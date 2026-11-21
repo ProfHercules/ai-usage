@@ -1268,7 +1268,6 @@ mod tests {
         let overrides = RateTable::from_overrides(&overrides_raw);
 
         let records = vec![
-            // First copy missing project and session_id, second copy supplies them
             UsageRecord {
                 provider: UsageProviderKind::Claude,
                 timestamp_ms: now_ms - 5_000,
@@ -1307,7 +1306,6 @@ mod tests {
                 speed: UsageSpeed::Standard,
                 dedupe_key: Some("shared-id".into()),
             },
-            // Different provider with the exact same dedupe_key and same session_id in the same project
             UsageRecord {
                 provider: UsageProviderKind::Codex,
                 timestamp_ms: now_ms - 3_000,
@@ -1340,14 +1338,11 @@ mod tests {
         );
         let merged = merge_buckets(&buckets, &BTreeSet::new(), |_| true);
 
-        // Both providers survived despite identical dedupe_key
         assert_eq!(merged.records, 2);
-        // Project session count matches global session count (1 per provider = 2)
         assert_eq!(merged.sessions, 2);
         assert_eq!(merged.projects.len(), 1);
         assert_eq!(merged.projects[0].display_name, "app");
         assert_eq!(merged.projects[0].sessions, 2);
-        // Claude aliased record used custom-src override ($100), Codex direct record used fallback ($5)
         let claude_cost = merged
             .provider_totals(UsageProviderKind::Claude)
             .unwrap()
@@ -1403,7 +1398,6 @@ mod tests {
         let merged = merge_buckets(&buckets, &BTreeSet::new(), |_| true);
         assert_eq!(merged.models[0].provider, UsageProviderKind::Claude);
         assert_eq!(merged.models[1].provider, UsageProviderKind::Codex);
-        // Both projects have display_name "shared/app"; project_key breaks the tie
         assert_eq!(merged.projects[0].project_key, "/a/shared/app");
         assert_eq!(merged.projects[1].project_key, "/b/shared/app");
     }

@@ -698,25 +698,21 @@ mod tests {
             t0 + 15_000
         );
 
-        // Boundary row in parent session
         conn.execute(
             "INSERT INTO session_message VALUES ('m1', 's1', 1, ?1, 'assistant', ?2)",
             rusqlite::params![t0 + 1_000, m1],
         )
         .unwrap();
-        // Fork copied row -> must be deduplicated!
         conn.execute(
             "INSERT INTO session_message VALUES ('m1-fork', 's2', 1, ?1, 'assistant', ?2)",
             rusqlite::params![t0 + 1_000, m1_copy],
         )
         .unwrap();
-        // Post-fork new message with NULL SQL session_id so JSON sessionID resolves session_dirs -> kept!
         conn.execute(
             "INSERT INTO session_message VALUES ('m2', NULL, 2, ?1, 'assistant', ?2)",
             rusqlite::params![t0 + 15_000, m2_new],
         )
         .unwrap();
-        // Non-token assistant row -> filtered out in SQL.
         conn.execute(
             "INSERT INTO session_message VALUES ('m3', 's2', 3, ?1, 'assistant', '{\"role\":\"assistant\"}')",
             [t0 + 20_000],

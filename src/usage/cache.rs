@@ -1063,7 +1063,7 @@ mod tests {
             },
             UsageRecord {
                 provider: UsageProviderKind::Muse,
-                timestamp_ms: 1_794_999_000_000, // negative delta from previous
+                timestamp_ms: 1_794_999_000_000,
                 model: "gemini-3.5-flash".into(),
                 rate_model: Some("gemini-3.5-flash-base".into()),
                 session_id: "".into(),

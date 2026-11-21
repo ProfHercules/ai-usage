@@ -2291,7 +2291,6 @@ mod tests {
         let old_ms = now_ms - 40 * DAY_MS;
         let recent_ms = now_ms - DAY_MS;
 
-        // Claude file with permanent trailing partial non-JSON fragment
         let claude_path = claude_dir.join("sess.jsonl");
         fs::write(
             &claude_path,
@@ -2301,7 +2300,6 @@ mod tests {
         )
         .unwrap();
 
-        // Codex file
         let codex_path = codex_dir.join("rollout.jsonl");
         fs::write(
             &codex_path,
@@ -2316,7 +2314,6 @@ mod tests {
         )
         .unwrap();
 
-        // OpenCode SQLite DB with one old (40d ago) and one recent (1d ago) message
         let oc_db = oc_dir.join("opencode.db");
         {
             let conn = rusqlite::Connection::open(&oc_db).unwrap();
@@ -2351,25 +2348,19 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Cold scan with 10-day retention -> skips 40d-old OpenCode record.
         let mut st = PersistentScannerState::new();
         let cold = st.scan_isolated(&cache_path, &dirs, Some(10), now_ms);
         assert_eq!(cold.error_files, 0);
-        assert_eq!(cold.records.len(), 3); // claude + codex + recent opencode
+        assert_eq!(cold.records.len(), 3);
 
-        // 2. Warm scan with same retention -> 0 work items even though claude has partial trailing line!
         let warm = st.scan_isolated(&cache_path, &dirs, Some(10), now_ms);
         assert_eq!(warm.work_items_executed, 0);
         assert_eq!(warm.cached_hits, 3);
 
-        // 3. Reopen from fresh PersistentScannerState (simulating app restart) and widen retention to None:
-        // persisted scanned_since_ms must force OpenCode DB rescan and recover the 40d-old record!
         let mut reopened = PersistentScannerState::new();
         let widened = reopened.scan_isolated(&cache_path, &dirs, None, now_ms);
         assert_eq!(widened.records.len(), 4);
 
-        // 4. Corrupt/drop codex_state in cache while keeping resume_offset > 0, append a new turn:
-        // scanner must fall back to full reread from offset 0 instead of dropping the appended turn.
         let codex_key = canonical_key(&codex_path);
         reopened.entries.get_mut(&codex_key).unwrap().codex_state = None;
         let mut f = fs::OpenOptions::new()

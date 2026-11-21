@@ -804,19 +804,15 @@ mod tests {
             &mut st,
         );
 
-        // Overflowing input_tokens + output_tokens must be rejected cleanly without panicking.
         let overflow_line = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:02Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":18446744073709551615,"output_tokens":1,"total_tokens":18446744073709551615}}}}"#;
         assert!(parse_codex_line(overflow_line, &mut st).is_empty());
         assert_eq!(st.malformed_records, 1);
 
-        // Initial valid turn establishes sequence_start_signature and cumulative baseline.
         let t1 = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:05Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":50,"total_tokens":550},"total_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":50,"total_tokens":550}}}}"#;
         assert_eq!(parse_codex_line(t1, &mut st).len(), 1);
         let baseline_after_t1 = st.last_cumulative_usage;
         let baseline_ts = st.latest_cumulative_at_ms;
 
-        // Add an unreported request, then feed a malformed token_count (missing last_token_usage)
-        // with a different total_token_usage -> must NOT clobber baseline or pending requests.
         assert!(
             parse_codex_line(
                 r#"{"type":"token_usage_record","timestamp":"2026-11-18T10:00:06Z","payload":{"usage":{"input_tokens":200,"cached_input_tokens":0,"output_tokens":20,"total_tokens":220}}}"#,
@@ -831,12 +827,7 @@ mod tests {
         assert_eq!(st.latest_cumulative_at_ms, baseline_ts);
         assert_eq!(st.unreported_requests.len(), 1);
 
-        // Next valid turn bridges the unreported request cleanly.
         let t2 = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:10Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":300,"cached_input_tokens":50,"output_tokens":30,"total_tokens":330},"total_token_usage":{"input_tokens":1000,"cached_input_tokens":150,"output_tokens":100,"total_tokens":1100}}}}"#;
-        let bridged_out = parse_codex_line(t2, &mut st);
-        // Bridged gap is (500,50) = req(200,20) + last(300,30)? Wait: req alone doesn't include last!
-        // Here pending has only req(200,20), so verify exact bridge when pending includes final req:
-        let _ = bridged_out;
         let mut st2 = CodexScanState::default();
         parse_codex_line(
             r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-bridge"}}"#,

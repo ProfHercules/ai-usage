@@ -437,7 +437,6 @@ mod tests {
         let err = form.parse_submission(&aliases).unwrap_err();
         assert!(err.contains("cycle"), "unexpected error: {err}");
 
-        // Non-cyclic alias + valid rates succeed
         form.alias_target = TextEdit::new("claude-opus-4-6");
         form.input_per_m = TextEdit::new("5.0");
         form.output_per_m = TextEdit::new("25.0");
@@ -450,11 +449,9 @@ mod tests {
         assert_eq!(ov.output_per_million, 25.0);
         assert_eq!(ov.cache_read_per_million, Some(0.5));
 
-        // Negative rate rejected
         form.input_per_m = TextEdit::new("-1.0");
         assert!(form.parse_submission(&aliases).is_err());
 
-        // open_for hydrates saved override and alias
         let mut overrides = BTreeMap::new();
         overrides.insert("m1".to_string(), ov);
         let mut loaded = PriceDialogForm::default();

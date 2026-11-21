@@ -341,9 +341,8 @@ mod tests {
         let dir = TestTempDir::new("resume");
         let path = dir.path().join("session.jsonl");
 
-        // Write one complete line + trailing incomplete UTF-8 multibyte sequence without newline.
         let mut initial = b"{\"tok\":100}\n{\"tok\":200,\"note\":\"".to_vec();
-        initial.extend_from_slice(&[0xF0, 0x9F]); // first half of a 4-byte emoji
+        initial.extend_from_slice(&[0xF0, 0x9F]);
         fs::write(&path, &initial).unwrap();
 
         let first = read_transcript_file(&path, &["\"tok\""], 0, None, parse_simple_marker_line)
@@ -353,7 +352,6 @@ mod tests {
         assert_eq!(first.next_offset, b"{\"tok\":100}\n".len() as u64);
         assert!(first.guard_hash.is_some());
 
-        // Complete the UTF-8 character and finish the JSON line.
         let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(&[0x98, 0x80]).unwrap();
         f.write_all(b"\"}\n").unwrap();
@@ -375,7 +373,6 @@ mod tests {
         assert_eq!(second.records.len(), 1);
         assert_eq!(second.records[0].totals.uncached_input_tokens, 200);
 
-        // Overwrite file from start -> guard mismatches -> on_reset fires once in single pass.
         fs::write(&path, "{\"tok\":300}\n{\"tok\":400}\n").unwrap();
         let mut counts = (resets, 0usize);
         let third = read_transcript_file_stateful(
