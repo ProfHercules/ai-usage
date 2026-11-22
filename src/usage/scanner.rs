@@ -616,14 +616,12 @@ impl PersistentScannerState {
         self.sql_cache = None;
         self.pending_cache_reset = true;
         self.pending_purge_rowids.clear();
-        for k in self.entries.keys() {
-            self.pending_dirty_keys.insert(k.clone());
-        }
         let snapshot: Vec<CachedFileEntry> = self.entries.values().cloned().collect();
         match UsageSqlCache::reset_and_open_with_entries_checked(
             cache_path,
             &snapshot,
             &self.pending_dirty_keys,
+            &self.known_disk_revs,
             true,
         ) {
             RecoveryOutcome::Published(rebuilt, merged) => {
@@ -650,7 +648,11 @@ impl PersistentScannerState {
                 self.known_disk_revs.clear();
                 self.cache_loaded = false;
             }
-            RecoveryOutcome::Failed => {}
+            RecoveryOutcome::Failed => {
+                for k in self.entries.keys() {
+                    self.pending_dirty_keys.insert(k.clone());
+                }
+            }
         }
     }
 
@@ -681,9 +683,9 @@ impl PersistentScannerState {
         let keys: Vec<String> = self.pending_dirty_keys.iter().cloned().collect();
         if let Some(ref mut cache) = self.sql_cache {
             match cache.upsert_keys_checked(&keys, &mut self.entries, &mut self.known_disk_revs) {
-                Ok(refreshed) => {
-                    self.pending_dirty_keys.clear();
-                    (true, !refreshed.is_empty())
+                Ok(res) => {
+                    self.pending_dirty_keys = res.deferred_keys.into_iter().collect();
+                    (true, !res.refreshed_keys.is_empty())
                 }
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     self.recover_corrupt_cache(cache_path);
@@ -1010,10 +1012,12 @@ fn run_scan_cycle(
 fn entries_have_expired_non_ag(
     entries: &HashMap<String, CachedFileEntry>,
     scan_since_ms: i64,
+    skip_keys: &HashSet<String>,
 ) -> bool {
     scan_since_ms > 0
-        && entries.values().any(|e| {
-            e.provider != UsageProviderKind::Antigravity
+        && entries.iter().any(|(k, e)| {
+            !skip_keys.contains(k)
+                && e.provider != UsageProviderKind::Antigravity
                 && e.records.iter().any(|r| r.timestamp_ms < scan_since_ms)
         })
 }
@@ -1165,7 +1169,7 @@ fn run_scan_core(
         }
     }
 
-    let (_, flush_refreshed) = state.flush_pending_dirty(cache_path);
+    let (mut flush_ok, flush_refreshed) = state.flush_pending_dirty(cache_path);
     entries_refreshed_from_disk |= flush_refreshed;
 
     let (claude_disc, codex_disc, grok_disc, pi_disc, muse_disc, ag_disc, oc_targets) =
@@ -1333,7 +1337,7 @@ fn run_scan_core(
             }
         }
 
-        for (path, size, mtime) in oc_targets.json_files {
+        for (path, size, mtime, fp) in oc_targets.json_files {
             let key = path.to_string_lossy().into_owned();
             if !seen.insert(key.clone()) {
                 continue;
@@ -1345,6 +1349,9 @@ fn run_scan_core(
                     && c.mtime_ms == mtime
                     && c.next_offset == size
                     && c.scanned_since_ms <= scan_since_ms
+                    && c.fingerprint
+                        .as_ref()
+                        .is_none_or(|cf| Some(cf) == fp.as_ref())
             });
             if unchanged {
                 cached_hits += 1;
@@ -1355,7 +1362,7 @@ fn run_scan_core(
                     path,
                     file_size: size,
                     mtime_ms: mtime,
-                    fingerprint: None,
+                    fingerprint: fp,
                     resume_offset: 0,
                     resume_guard: None,
                     codex_state: None,
@@ -1367,7 +1374,8 @@ fn run_scan_core(
 
     let clock_rolled =
         state.last_emitted_day != today_day || state.last_emitted_minute_bucket != minute_bucket;
-    let non_ag_expired = entries_have_expired_non_ag(&state.entries, scan_since_ms);
+    let non_ag_expired =
+        entries_have_expired_non_ag(&state.entries, scan_since_ms, &state.pending_dirty_keys);
     let ag_aged_out =
         scan_since_ms > 0 && state.next_ag_expiry_ms.is_some_and(|ts| ts < scan_since_ms);
     let non_ag_aged_out = scan_since_ms > 0
@@ -1524,8 +1532,8 @@ fn run_scan_core(
             }
         });
 
-        if !flush_backed_off {
-            let _ = state.flush_pending_dirty(cache_path);
+        if flush_backed_off || !state.flush_pending_dirty(cache_path).0 {
+            flush_ok = false;
         }
     }
 
@@ -1536,12 +1544,20 @@ fn run_scan_core(
         || state.last_pruned_day != today_day
         || state.last_pruned_retention_days != retention_days
         || state.pending_ag_prune
-        || entries_have_expired_non_ag(&state.entries, scan_since_ms)
+        || entries_have_expired_non_ag(&state.entries, scan_since_ms, &state.pending_dirty_keys)
     {
-        if !state.pending_dirty_keys.is_empty() || state.check_cache_file_replaced(cache_path) {
+        if !flush_ok
+            || !state.pending_purge_rowids.is_empty()
+            || state.check_cache_file_replaced(cache_path)
+        {
             state.pending_ag_prune = true;
         } else if let Some(ref mut cache) = state.sql_cache {
-            match cache.prune_expired(&mut state.entries, retention_days, now_ms) {
+            match cache.prune_expired_excluding(
+                &mut state.entries,
+                retention_days,
+                now_ms,
+                &state.pending_dirty_keys,
+            ) {
                 Ok(outcome) => {
                     let repaired_set: HashSet<&str> =
                         outcome.repaired_keys.iter().map(String::as_str).collect();
@@ -1549,6 +1565,9 @@ fn run_scan_core(
                         .known_disk_revs
                         .retain(|k, _| state.entries.contains_key(k));
                     for (k, e) in &state.entries {
+                        if state.pending_dirty_keys.contains(k) {
+                            continue;
+                        }
                         if repaired_set.contains(k.as_str()) {
                             state.known_disk_revs.insert(k.clone(), None);
                         } else {
@@ -1597,8 +1616,9 @@ fn run_scan_core(
     } else {
         now_ms
     };
-    let scan_failed_completely = (work_items_executed > 0 && error_files == work_items_executed)
-        || (work_items_executed == 0 && cached_hits == 0 && tracks.values().any(|t| t.had_error));
+    let scan_failed_completely = cached_hits == 0
+        && ((work_items_executed > 0 && error_files == work_items_executed)
+            || (work_items_executed == 0 && tracks.values().any(|t| t.had_error)));
 
     state.has_completed_once = true;
     state.last_emitted_retention_days = Some(retention_days);
@@ -1639,7 +1659,7 @@ fn run_scan_core(
 
 #[derive(Default)]
 struct DiscoveredTranscripts {
-    files: Vec<(PathBuf, String, u64, i64)>,
+    files: Vec<(PathBuf, String, u64, i64, Option<String>)>,
     any_dir_found: bool,
     had_error: bool,
 }
@@ -1659,10 +1679,10 @@ fn discover_transcript_dirs(
                 if had_err {
                     out.had_error = true;
                 }
-                for (path, size, mtime) in files {
+                for (path, size, mtime, fp) in files {
                     let key = path.to_string_lossy().into_owned();
                     if visited.insert(key.clone()) {
-                        out.files.push((path, key, size, mtime));
+                        out.files.push((path, key, size, mtime, fp));
                     }
                 }
             }
@@ -1692,13 +1712,19 @@ fn plan_transcript_provider(
         track.had_error = true;
     }
 
-    for (path, key, size, mtime) in discovered.files {
+    for (path, key, size, mtime, fp) in discovered.files {
         track.files_scanned += 1;
 
         let existing = entries.get(&key).filter(|c| c.provider == provider);
         let can_reuse_checkpoint = existing.is_some_and(|c| c.scanned_since_ms <= scan_since_ms);
         let unchanged = can_reuse_checkpoint
-            && existing.is_some_and(|c| c.file_size == size && c.mtime_ms == mtime);
+            && existing.is_some_and(|c| {
+                c.file_size == size
+                    && c.mtime_ms == mtime
+                    && c.fingerprint
+                        .as_ref()
+                        .is_none_or(|cf| Some(cf) == fp.as_ref())
+            });
 
         if unchanged {
             if let Some(c) = existing {
@@ -1728,7 +1754,7 @@ fn plan_transcript_provider(
             path,
             file_size: size,
             mtime_ms: mtime,
-            fingerprint: None,
+            fingerprint: fp,
             resume_offset,
             resume_guard,
             codex_state,
@@ -1810,21 +1836,35 @@ fn execute_work_item(item: &WorkItem, scan_since_ms: i64) -> WorkerOutcome {
                 }
             }
         },
-        TaskKind::OpenCodeJson => match fs::read_to_string(&item.path) {
-            Ok(raw) => {
-                let recs = parse_opencode_message(&raw, None, None, Some(item.mtime_ms), None)
+        TaskKind::OpenCodeJson => match fs::File::open(&item.path) {
+            Ok(mut file) => {
+                let meta = file.metadata().ok();
+                let mut raw = String::new();
+                if std::io::Read::read_to_string(&mut file, &mut raw).is_err() {
+                    return error_outcome(item);
+                }
+                let mtime_ms = meta
+                    .as_ref()
+                    .map(crate::usage::transcript::file_mtime_ms)
+                    .unwrap_or(item.mtime_ms);
+                let file_size = meta.as_ref().map(|m| m.len()).unwrap_or(item.file_size);
+                let fingerprint = meta
+                    .as_ref()
+                    .and_then(crate::usage::transcript::file_identity_fingerprint)
+                    .or_else(|| item.fingerprint.clone());
+                let recs = parse_opencode_message(&raw, None, None, Some(mtime_ms), None)
                     .into_iter()
                     .filter(|r| scan_since_ms <= 0 || r.timestamp_ms >= scan_since_ms)
                     .collect();
                 WorkerOutcome {
                     kind: item.kind,
                     key: item.key.clone(),
-                    file_size: item.file_size,
-                    mtime_ms: item.mtime_ms,
+                    file_size,
+                    mtime_ms,
                     resume_offset: 0,
-                    next_offset: item.file_size,
+                    next_offset: file_size,
                     guard_hash: None,
-                    fingerprint: None,
+                    fingerprint,
                     codex_state: None,
                     pi_state: None,
                     ag_unit: None,
@@ -1864,7 +1904,7 @@ where
             resume_offset: item.resume_offset,
             next_offset: res.next_offset,
             guard_hash: res.guard_hash,
-            fingerprint: None,
+            fingerprint: res.fingerprint,
             codex_state: None,
             pi_state: None,
             ag_unit: None,
@@ -1928,7 +1968,7 @@ fn execute_codex_item(item: &WorkItem) -> WorkerOutcome {
             resume_offset: item.resume_offset,
             next_offset: res.next_offset,
             guard_hash: res.guard_hash,
-            fingerprint: None,
+            fingerprint: res.fingerprint,
             codex_state: Some(state),
             pi_state: None,
             ag_unit: None,
@@ -1953,7 +1993,7 @@ fn execute_pi_item(item: &WorkItem) -> WorkerOutcome {
             resume_offset: item.resume_offset,
             next_offset: res.next_offset,
             guard_hash: res.guard_hash,
-            fingerprint: None,
+            fingerprint: res.fingerprint,
             codex_state: None,
             pi_state: Some(state),
             ag_unit: None,
@@ -2117,13 +2157,13 @@ fn assemble_all_records(
     }
 
     let mut codex_dedup_by_key: HashMap<&str, (usize, u64)> = HashMap::new();
-    let mut codex_exact_slots: HashMap<(CodexExactSig<'_>, usize), usize> = HashMap::new();
-    let mut pending_unkeyed_codex: Vec<(&UsageRecord, CodexExactSig<'_>, usize)> = Vec::new();
+    let mut codex_sig_slots: HashMap<CodexExactSig<'_>, Vec<usize>> = HashMap::new();
+    let mut codex_slot_files: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut pending_unkeyed_codex: Vec<(usize, &UsageRecord, CodexExactSig<'_>)> = Vec::new();
     let mut ag_units: Vec<&AntigravityDbCacheUnit> = Vec::new();
-    for (_, entry) in ordered_entries {
+    for (file_idx, (_, entry)) in ordered_entries.into_iter().enumerate() {
         match entry.provider {
             UsageProviderKind::Codex => {
-                let mut per_file_occ: HashMap<CodexExactSig<'_>, usize> = HashMap::new();
                 for rec in &entry.records {
                     if since_ms > 0 && rec.timestamp_ms < since_ms {
                         continue;
@@ -2146,34 +2186,40 @@ fn assemble_all_records(
                             output: rec.totals.output_tokens,
                             reasoning: rec.totals.reasoning_tokens,
                         };
-                        let occ_slot = per_file_occ.entry(sig).or_insert(0);
-                        let occ = *occ_slot;
-                        *occ_slot += 1;
                         if let Some(dk) = rec.dedupe_key.as_deref().filter(|s| !s.is_empty()) {
                             let toks = rec.totals.total_tokens();
                             if let Some((idx, prev_toks)) = codex_dedup_by_key.get_mut(dk) {
+                                let target_idx = *idx;
                                 if toks > *prev_toks {
                                     *prev_toks = toks;
-                                    let prev_project = all_records[*idx].project.clone();
+                                    let prev_project = all_records[target_idx].project.clone();
                                     let mut next = rec.clone();
                                     if next.project.is_none() {
                                         next.project = prev_project;
                                     }
-                                    all_records[*idx] = next;
-                                } else if all_records[*idx].project.is_none()
+                                    all_records[target_idx] = next;
+                                } else if all_records[target_idx].project.is_none()
                                     && rec.project.is_some()
                                 {
-                                    all_records[*idx].project = rec.project.clone();
+                                    all_records[target_idx].project = rec.project.clone();
                                 }
-                                codex_exact_slots.entry((sig, occ)).or_insert(*idx);
+                                let files = codex_slot_files.entry(target_idx).or_default();
+                                if !files.contains(&file_idx) {
+                                    files.push(file_idx);
+                                }
+                                let slots = codex_sig_slots.entry(sig).or_default();
+                                if !slots.contains(&target_idx) {
+                                    slots.push(target_idx);
+                                }
                                 continue;
                             }
                             let idx = all_records.len();
                             codex_dedup_by_key.insert(dk, (idx, toks));
-                            codex_exact_slots.entry((sig, occ)).or_insert(idx);
+                            codex_slot_files.insert(idx, vec![file_idx]);
+                            codex_sig_slots.entry(sig).or_default().push(idx);
                             all_records.push(rec.clone());
                         } else {
-                            pending_unkeyed_codex.push((rec, sig, occ));
+                            pending_unkeyed_codex.push((file_idx, rec, sig));
                         }
                     } else {
                         all_records.push(rec.clone());
@@ -2195,14 +2241,21 @@ fn assemble_all_records(
         }
     }
 
-    for (rec, sig, occ) in pending_unkeyed_codex {
-        if let Some(&idx) = codex_exact_slots.get(&(sig, occ)) {
+    for (file_idx, rec, sig) in pending_unkeyed_codex {
+        let slots = codex_sig_slots.entry(sig).or_default();
+        if let Some(&idx) = slots.iter().find(|&&slot_idx| {
+            codex_slot_files
+                .get(&slot_idx)
+                .is_none_or(|files| !files.contains(&file_idx))
+        }) {
             if all_records[idx].project.is_none() && rec.project.is_some() {
                 all_records[idx].project = rec.project.clone();
             }
+            codex_slot_files.entry(idx).or_default().push(file_idx);
         } else {
             let idx = all_records.len();
-            codex_exact_slots.insert((sig, occ), idx);
+            codex_slot_files.insert(idx, vec![file_idx]);
+            slots.push(idx);
             all_records.push(rec.clone());
         }
     }
@@ -4153,6 +4206,286 @@ mod tests {
         };
         assert!(apply_outcome(&mut stale_entries, stale_outcome, 0, recent_ms).is_none());
         assert_eq!(stale_entries["/tmp/overlap.jsonl"].records.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_preserves_peer_updates_codex_same_file_unkeyed_and_inode_replace_and_partial_error()
+    {
+        let root =
+            std::env::temp_dir().join(format!("ai_usage_r11_scanner_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let claude_dir = root.join("claude").join("proj-r11");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let now_ms = 1_795_200_000_000i64;
+        let recent_ms = now_ms - DAY_MS;
+        let peer_key = "/nonexistent/peer-updated-session.jsonl".to_string();
+        let cache_path = root.join("usage-cache.db");
+
+        {
+            let mut seed = UsageSqlCache::open_at(&cache_path).unwrap();
+            let mut batch = Vec::new();
+            batch.push(CachedFileEntry {
+                key: peer_key.clone(),
+                provider: UsageProviderKind::Claude,
+                file_size: 100,
+                mtime_ms: recent_ms,
+                next_offset: 100,
+                scanned_since_ms: 0,
+                oversized_lines: 0,
+                guard_hash: None,
+                fingerprint: None,
+                codex_state: None,
+                pi_state: None,
+                ag_unit: None,
+                records: vec![UsageRecord {
+                    provider: UsageProviderKind::Claude,
+                    timestamp_ms: recent_ms,
+                    model: "claude-opus-5-5".into(),
+                    rate_model: None,
+                    session_id: "peer-s1".into(),
+                    project: None,
+                    totals: UsageTokenTotals {
+                        uncached_input_tokens: 100,
+                        cached_input_tokens: 0,
+                        cache_creation_tokens: 0,
+                        output_tokens: 20,
+                        reasoning_tokens: 0,
+                    },
+                    cache_creation_1h_tokens: 0,
+                    reported_cost_usd: None,
+                    speed: UsageSpeed::Standard,
+                    dedupe_key: Some("peer-m1".into()),
+                }],
+                updated_at_ms: recent_ms,
+            });
+            for i in 0..48 {
+                let mut recs = Vec::new();
+                for j in 0..8 {
+                    recs.push(UsageRecord {
+                        provider: UsageProviderKind::Claude,
+                        timestamp_ms: recent_ms + (i * 100 + j) as i64,
+                        model: format!("claude-opus-5-5-pad-{i:02}-{j:02}").into(),
+                        rate_model: None,
+                        session_id: format!("pad-session-{i:02}").into(),
+                        project: Some(format!("/Users/demo/dev/pad-{i:02}").into()),
+                        totals: UsageTokenTotals {
+                            uncached_input_tokens: 200 + i as u64,
+                            cached_input_tokens: 0,
+                            cache_creation_tokens: 0,
+                            output_tokens: 30,
+                            reasoning_tokens: 0,
+                        },
+                        cache_creation_1h_tokens: 0,
+                        reported_cost_usd: None,
+                        speed: UsageSpeed::Standard,
+                        dedupe_key: Some(format!("pad-dk-{i}-{j}").into()),
+                    });
+                }
+                batch.push(CachedFileEntry {
+                    key: format!("/nonexistent/r11-pad-{i:02}.jsonl"),
+                    provider: UsageProviderKind::Claude,
+                    file_size: 4096,
+                    mtime_ms: recent_ms,
+                    next_offset: 4096,
+                    scanned_since_ms: 0,
+                    oversized_lines: 0,
+                    guard_hash: None,
+                    fingerprint: None,
+                    codex_state: None,
+                    pi_state: None,
+                    ag_unit: None,
+                    records: recs,
+                    updated_at_ms: recent_ms,
+                });
+            }
+            seed.upsert_batch(&batch).unwrap();
+        }
+
+        let empty_dirs = ProviderDirs::default();
+        let mut proc_a = PersistentScannerState::new();
+        let _ = proc_a.scan_isolated(&cache_path, &empty_dirs, None, now_ms);
+        assert_eq!(proc_a.entries[&peer_key].records.len(), 1);
+        assert!(!proc_a.pending_dirty_keys.contains(&peer_key));
+
+        {
+            let mut proc_b = UsageSqlCache::open_at(&cache_path).unwrap();
+            let mut updated_v2 = proc_a.entries[&peer_key].clone();
+            updated_v2.file_size = 220;
+            updated_v2.mtime_ms = recent_ms + 5_000;
+            updated_v2.next_offset = 220;
+            updated_v2.updated_at_ms = recent_ms + 5_000;
+            let mut r2 = updated_v2.records[0].clone();
+            r2.timestamp_ms = recent_ms + 5_000;
+            r2.dedupe_key = Some("peer-m2".into());
+            updated_v2.records.push(r2);
+            proc_b.upsert_batch(&[updated_v2]).unwrap();
+            drop(proc_b);
+            let conn = rusqlite::Connection::open(&cache_path).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+
+        let mut bytes = fs::read(&cache_path).unwrap();
+        assert!(bytes.len() >= 24_576);
+        let tail = bytes.len() - 4096;
+        for b in &mut bytes[tail..] {
+            *b = 0xFF;
+        }
+        fs::write(&cache_path, &bytes).unwrap();
+
+        proc_a.recover_corrupt_cache(&cache_path);
+        assert!(proc_a.sql_cache.is_some());
+        assert_eq!(proc_a.entries[&peer_key].records.len(), 2);
+        assert_eq!(proc_a.entries[&peer_key].mtime_ms, recent_ms + 5_000);
+        let rebuilt_disk = UsageSqlCache::open_at(&cache_path)
+            .unwrap()
+            .load_all_entries()
+            .unwrap();
+        assert_eq!(rebuilt_disk[&peer_key].records.len(), 2);
+        assert_eq!(rebuilt_disk[&peer_key].mtime_ms, recent_ms + 5_000);
+
+        let mk_cx = |dk: Option<&str>| UsageRecord {
+            provider: UsageProviderKind::Codex,
+            timestamp_ms: recent_ms,
+            model: "gpt-5.3-codex".into(),
+            rate_model: None,
+            session_id: "sess-same-file".into(),
+            project: Some("/Users/demo/dev/app".into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 300,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 30,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: dk.map(Into::into),
+        };
+        let mk_cx_entry = |key: &str, recs: Vec<UsageRecord>| CachedFileEntry {
+            key: key.to_string(),
+            provider: UsageProviderKind::Codex,
+            file_size: 100,
+            mtime_ms: recent_ms,
+            next_offset: 100,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: recs,
+            updated_at_ms: recent_ms,
+        };
+        let mut same_file_a = HashMap::new();
+        same_file_a.insert(
+            "/a/f1.jsonl".into(),
+            mk_cx_entry("/a/f1.jsonl", vec![mk_cx(None), mk_cx(Some("codex:s:r1"))]),
+        );
+        same_file_a.insert(
+            "/b/f2.jsonl".into(),
+            mk_cx_entry("/b/f2.jsonl", vec![mk_cx(Some("codex:s:r1"))]),
+        );
+        assert_eq!(assemble_all_records(&same_file_a, 0).len(), 2);
+
+        let mut same_file_b = HashMap::new();
+        same_file_b.insert(
+            "/a/f1.jsonl".into(),
+            mk_cx_entry("/a/f1.jsonl", vec![mk_cx(Some("codex:s:r1"))]),
+        );
+        same_file_b.insert(
+            "/b/f2.jsonl".into(),
+            mk_cx_entry("/b/f2.jsonl", vec![mk_cx(None), mk_cx(Some("codex:s:r1"))]),
+        );
+        assert_eq!(assemble_all_records(&same_file_b, 0).len(), 2);
+
+        let line_v1 = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":{recent_ms},\"sessionId\":\"s1\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":111,\"output_tokens\":10}}}}}}\n"
+        );
+        let line_v2 = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":{recent_ms},\"sessionId\":\"s1\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":222,\"output_tokens\":10}}}}}}\n"
+        );
+        assert_eq!(line_v1.len(), line_v2.len());
+        let exact_mtime =
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(recent_ms as u64);
+        let transcript_path = claude_dir.join("replace.jsonl");
+        fs::write(&transcript_path, &line_v1).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&transcript_path)
+            .unwrap()
+            .set_modified(exact_mtime)
+            .unwrap();
+
+        let replace_cache = root.join("replace-cache.db");
+        let dirs = ProviderDirs {
+            claude: vec![root.join("claude")],
+            ..Default::default()
+        };
+        let mut st_rep = PersistentScannerState::new();
+        let s1 = st_rep.scan_isolated(&replace_cache, &dirs, None, now_ms);
+        assert_eq!(s1.records.len(), 1);
+        assert_eq!(s1.records[0].totals.uncached_input_tokens, 111);
+
+        let tmp_replace = claude_dir.join("replace.tmp");
+        fs::write(&tmp_replace, &line_v2).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp_replace)
+            .unwrap()
+            .set_modified(exact_mtime)
+            .unwrap();
+        fs::rename(&tmp_replace, &transcript_path).unwrap();
+
+        let s2 = st_rep.scan_isolated(&replace_cache, &dirs, None, now_ms + 1_000);
+        assert_eq!(s2.work_items_executed, 1);
+        assert_eq!(s2.records.len(), 1);
+        assert_eq!(s2.records[0].totals.uncached_input_tokens, 222);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let blocked_dir = root.join("claude").join("blocked-dir");
+            fs::create_dir_all(&blocked_dir).unwrap();
+            struct RestoreDir(PathBuf);
+            impl Drop for RestoreDir {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+            let _guard = RestoreDir(blocked_dir.clone());
+            fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read_dir(&blocked_dir).is_err() {
+                let (wtx, _wrx) = mpsc::channel();
+                let mb = Arc::new(Mutex::new(UiMailbox::default()));
+                let waker: Waker = Arc::new(|| {});
+                let last_refreshed = Arc::new(AtomicI64::new(0));
+                let mut ctx = LiveStreamCtx {
+                    scan_id: 7,
+                    silent: false,
+                    worker_tx: &wtx,
+                    mailbox: &mb,
+                    waker: &waker,
+                    last_refreshed_at_ms: &last_refreshed,
+                };
+                let partial = run_scan_core(
+                    &mut st_rep,
+                    &replace_cache,
+                    &dirs,
+                    None,
+                    now_ms + 2_000,
+                    Some(&mut ctx),
+                );
+                assert_eq!(partial.cached_hits, 1);
+                assert_eq!(partial.work_items_executed, 0);
+                assert!(last_refreshed.load(Ordering::Acquire) > 0);
+            }
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

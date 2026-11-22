@@ -329,7 +329,7 @@ impl RateTable {
 
         insert_rate(
             &mut entries,
-            &["claude-opus-4-6", "claude-opus-5-5"],
+            &["claude-opus-4-6"],
             5.0,
             25.0,
             0.5,
@@ -338,7 +338,11 @@ impl RateTable {
         );
         insert_rate(
             &mut entries,
-            &["claude-opus-4-5", "claude-opus-4-5-20251101"],
+            &[
+                "claude-opus-4-5",
+                "claude-opus-4-5-20251101",
+                "claude-opus-5-5",
+            ],
             5.0,
             25.0,
             0.5,
@@ -367,7 +371,6 @@ impl RateTable {
                 "claude-sonnet-4-5-20250929",
                 "claude-sonnet-4",
                 "claude-sonnet-4-20250514",
-                "claude-sonnet-5-5",
             ],
             3.0,
             15.0,
@@ -377,7 +380,11 @@ impl RateTable {
         );
         insert_rate(
             &mut entries,
-            &["claude-3-7-sonnet-20250219", "claude-3-5-sonnet-20241022"],
+            &[
+                "claude-3-7-sonnet-20250219",
+                "claude-3-5-sonnet-20241022",
+                "claude-sonnet-5-5",
+            ],
             3.0,
             15.0,
             0.3,
@@ -661,11 +668,22 @@ fn read_speed_rates(
     standard: TokenRates,
     suffix: &str,
 ) -> SpeedRates {
+    let output_fb = (!suffix.is_empty()).then_some(standard.output_cost_per_token);
     let fast = match fast_multiplier(entry) {
         Some(mult) => Some(scale_token_rates(standard, mult)),
-        None => read_token_rates(entry, &format!("{suffix}_priority"), Some(standard), None),
+        None => read_token_rates(
+            entry,
+            &format!("{suffix}_priority"),
+            Some(standard),
+            output_fb,
+        ),
     };
-    let ultrafast = read_token_rates(entry, &format!("{suffix}_ultrafast"), Some(standard), None);
+    let ultrafast = read_token_rates(
+        entry,
+        &format!("{suffix}_ultrafast"),
+        Some(standard),
+        output_fb,
+    );
     SpeedRates {
         standard,
         fast,
@@ -690,26 +708,33 @@ fn read_context_tiers(
     entry: &serde_json::Map<String, Value>,
     base: TokenRates,
 ) -> Vec<ContextTier> {
-    let mut thresholds = HashSet::new();
-    for key in entry.keys() {
-        if let Some(k) = parse_context_threshold_k(key) {
-            thresholds.insert(k);
-        }
-    }
+    let mut thresholds: Vec<u64> = entry
+        .keys()
+        .filter_map(|key| parse_context_threshold_k(key))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    thresholds.sort_unstable();
+    let mut prev_standard = base;
     let mut tiers: Vec<ContextTier> = thresholds
         .into_iter()
         .map(|k| {
             let suffix = format!("_above_{k}k_tokens");
-            let standard =
-                read_token_rates(entry, &suffix, Some(base), Some(base.output_cost_per_token))
-                    .unwrap_or(base);
+            let standard = read_token_rates(
+                entry,
+                &suffix,
+                Some(prev_standard),
+                Some(prev_standard.output_cost_per_token),
+            )
+            .unwrap_or(prev_standard);
+            prev_standard = standard;
             ContextTier {
                 threshold_tokens: k * 1_000,
                 rate: read_speed_rates(entry, standard, &suffix),
             }
         })
         .collect();
-    tiers.sort_by_key(|a| std::cmp::Reverse(a.threshold_tokens));
+    tiers.reverse();
     tiers
 }
 
@@ -794,14 +819,22 @@ fn rates_at(rate: &ModelRate, speed: UsageSpeed, totals: UsageTokenTotals) -> To
         .map(|t| &t.rate);
     match speed {
         UsageSpeed::Standard => tier.map_or(rate.speeds.standard, |t| t.standard),
-        UsageSpeed::Fast => tier
-            .and_then(|t| t.fast)
-            .or(rate.speeds.fast)
-            .unwrap_or_else(|| tier.map_or(rate.speeds.standard, |t| t.standard)),
-        UsageSpeed::Ultrafast => tier
-            .and_then(|t| t.ultrafast)
-            .or(rate.speeds.ultrafast)
-            .unwrap_or_else(|| tier.map_or(rate.speeds.standard, |t| t.standard)),
+        UsageSpeed::Fast => match tier {
+            Some(t) => t.fast.unwrap_or_else(|| {
+                rate.speeds.fast.map_or(t.standard, |base_fast| {
+                    scale_override_token_rates(rate.speeds.standard, base_fast, t.standard)
+                })
+            }),
+            None => rate.speeds.fast.unwrap_or(rate.speeds.standard),
+        },
+        UsageSpeed::Ultrafast => match tier {
+            Some(t) => t.ultrafast.unwrap_or_else(|| {
+                rate.speeds.ultrafast.map_or(t.standard, |base_ultra| {
+                    scale_override_token_rates(rate.speeds.standard, base_ultra, t.standard)
+                })
+            }),
+            None => rate.speeds.ultrafast.unwrap_or(rate.speeds.standard),
+        },
     }
 }
 
@@ -1028,8 +1061,7 @@ pub fn rates_cache_path() -> PathBuf {
     app_data_dir().join("usage-model-rates.json")
 }
 
-fn rates_disk_stamp(path: &std::path::Path) -> Option<(i64, u64)> {
-    let meta = fs::metadata(path).ok()?;
+fn rates_stamp_from_meta(meta: &fs::Metadata) -> Option<(i64, u64)> {
     let unix_ms = meta
         .modified()
         .ok()?
@@ -1058,17 +1090,11 @@ pub fn load_cached_rates_with_stamp() -> (RateTable, Option<i64>, Option<(i64, u
 }
 
 fn load_cached_rates_from(path: &std::path::Path) -> (RateTable, Option<i64>, Option<(i64, u64)>) {
-    let meta = fs::metadata(path).ok();
-    let disk_stamp = meta.as_ref().and_then(|m| {
-        let unix_ms = m
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_millis()
-            .min(i64::MAX as u128) as i64;
-        Some((unix_ms, m.len()))
-    });
+    let Ok(mut file) = fs::File::open(path) else {
+        return (RateTable::built_in_fallback(), None, None);
+    };
+    let meta = file.metadata().ok();
+    let disk_stamp = meta.as_ref().and_then(rates_stamp_from_meta);
     let fresh_mtime_ms = meta.and_then(|m| m.modified().ok()).and_then(|t| {
         let age = SystemTime::now().duration_since(t).ok()?;
         if age >= RATES_CACHE_TTL {
@@ -1082,7 +1108,8 @@ fn load_cached_rates_from(path: &std::path::Path) -> (RateTable, Option<i64>, Op
         Some(unix_ms)
     });
 
-    if let Ok(raw) = fs::read_to_string(path)
+    let mut raw = String::new();
+    if std::io::Read::read_to_string(&mut file, &mut raw).is_ok()
         && let Ok(json) = serde_json::from_str::<Value>(&raw)
     {
         let parsed = RateTable::parse_litellm_json(&json);
@@ -1115,23 +1142,30 @@ pub fn fetch_remote_rates() -> Option<(RateTable, Option<(i64, u64)>)> {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
-    let wrote = fs::File::create(&tmp).and_then(|mut f| {
+    let wrote_stamp = fs::File::create(&tmp).and_then(|mut f| {
         use std::io::Write;
         f.write_all(body.as_bytes())?;
-        f.sync_all()
+        f.sync_all()?;
+        Ok(f.metadata().ok().as_ref().and_then(rates_stamp_from_meta))
     });
-    if wrote.is_ok() {
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-        } else {
-            sync_parent_dir(&path);
+    let published_stamp = match wrote_stamp {
+        Ok(stamp) => {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+                None
+            } else {
+                sync_parent_dir(&path);
+                stamp
+            }
         }
-    } else {
-        let _ = fs::remove_file(&tmp);
-    }
+        Err(_) => {
+            let _ = fs::remove_file(&tmp);
+            None
+        }
+    };
     Some((
         parsed.merge_fallback(RateTable::built_in_fallback()),
-        rates_disk_stamp(&path),
+        published_stamp,
     ))
 }
 
@@ -1461,5 +1495,55 @@ mod tests {
         };
         let ag_priced = price_usage(&base, &ag_rec, Some(&overrides));
         assert!((ag_priced.cost_usd - 0.06).abs() < 1e-6);
+
+        let multi_tier_doc = json!({
+            "custom/multi-tier-model": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000004,
+                "input_cost_per_token_priority": 0.000002,
+                "output_cost_per_token_priority": 0.000008,
+                "input_cost_per_token_above_100k_tokens": 0.000003,
+                "output_cost_per_token_above_100k_tokens": 0.000009,
+                "input_cost_per_token_above_200k_tokens_priority": 0.000010
+            }
+        });
+        let multi = RateTable::parse_litellm_json(&multi_tier_doc);
+        let std_above_200k = UsageRecord {
+            model: "multi-tier-model".into(),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 250_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100_000,
+                reasoning_tokens: 0,
+            },
+            speed: UsageSpeed::Standard,
+            ..ag_rec.clone()
+        };
+        let p_std_200k = price_usage(&multi, &std_above_200k, None);
+        assert!((p_std_200k.cost_usd - 1.65).abs() < 1e-6);
+
+        let fast_above_100k = UsageRecord {
+            model: "multi-tier-model".into(),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 150_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100_000,
+                reasoning_tokens: 0,
+            },
+            speed: UsageSpeed::Fast,
+            ..ag_rec.clone()
+        };
+        let p_fast_100k = price_usage(&multi, &fast_above_100k, None);
+        assert!((p_fast_100k.cost_usd - 2.70).abs() < 1e-6);
+        assert!(p_fast_100k.speed_premium_usd > 0.0);
+
+        let fast_above_200k = UsageRecord {
+            speed: UsageSpeed::Fast,
+            ..std_above_200k
+        };
+        let p_fast_200k = price_usage(&multi, &fast_above_200k, None);
+        assert!((p_fast_200k.cost_usd - 3.40).abs() < 1e-6);
     }
 }

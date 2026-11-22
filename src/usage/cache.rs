@@ -156,6 +156,7 @@ fn encode_records_into<'a>(
             UsageSpeed::Fast => 1,
             UsageSpeed::Ultrafast => 2,
         };
+        let valid_cost = r.reported_cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
         let mut flags = (prov & 0x07) | ((speed & 0x03) << 3);
         if ix.rate_model != u32::MAX {
             flags |= 1 << 5;
@@ -163,7 +164,7 @@ fn encode_records_into<'a>(
         if ix.project != u32::MAX {
             flags |= 1 << 6;
         }
-        if r.reported_cost_usd.is_some() {
+        if valid_cost.is_some() {
             flags |= 1 << 7;
         }
         out.push(flags);
@@ -206,7 +207,7 @@ fn encode_records_into<'a>(
         if r.cache_creation_1h_tokens > 0 {
             write_uvarint(r.cache_creation_1h_tokens, out);
         }
-        if let Some(c) = r.reported_cost_usd {
+        if let Some(c) = valid_cost {
             out.extend_from_slice(&c.to_le_bytes());
         }
         if let Some(ref dk) = r.dedupe_key {
@@ -555,6 +556,11 @@ impl CachedFileEntry {
             self.fingerprint.clone(),
         )
     }
+}
+
+pub struct UpsertCheckedResult {
+    pub refreshed_keys: Vec<String>,
+    pub deferred_keys: Vec<String>,
 }
 
 pub struct CacheLoadResult {
@@ -1859,7 +1865,12 @@ fn finalize_interrupted_recovery_locked(path: &Path) {
             } else {
                 sqlite_sidecar_path(path, suffix)
             };
-            let _ = fs::hard_link(&src, &dst).or_else(|_| fs::copy(&src, &dst).map(|_| ()));
+            let _ = fs::copy(&src, &dst).and_then(|_| {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .open(&dst)
+                    .and_then(|f| f.sync_all())
+            });
         }
         sync_parent_dir(path);
     }
@@ -2149,8 +2160,14 @@ impl UsageSqlCache {
             Ok(cache) => Ok(OpenRecoveryOutcome::Opened(cache)),
             Err((err, salvaged)) if is_corrupt_sqlite_error(&err) => {
                 let empty_dirty = HashSet::new();
-                match Self::reset_and_open_with_entries_checked(path, &salvaged, &empty_dirty, true)
-                {
+                let empty_revs = HashMap::new();
+                match Self::reset_and_open_with_entries_checked(
+                    path,
+                    &salvaged,
+                    &empty_dirty,
+                    &empty_revs,
+                    true,
+                ) {
                     RecoveryOutcome::Published(rebuilt, _)
                     | RecoveryOutcome::ReopenedHealthy(rebuilt) => {
                         Ok(OpenRecoveryOutcome::Opened(rebuilt))
@@ -2191,7 +2208,14 @@ impl UsageSqlCache {
         entries: &[CachedFileEntry],
     ) -> rusqlite::Result<Self> {
         let empty_dirty = HashSet::new();
-        match Self::reset_and_open_with_entries_checked(path, entries, &empty_dirty, false) {
+        let empty_revs = HashMap::new();
+        match Self::reset_and_open_with_entries_checked(
+            path,
+            entries,
+            &empty_dirty,
+            &empty_revs,
+            false,
+        ) {
             RecoveryOutcome::Published(cache, _) | RecoveryOutcome::ReopenedHealthy(cache) => {
                 Ok(cache)
             }
@@ -2208,6 +2232,7 @@ impl UsageSqlCache {
         path: &Path,
         entries: &[CachedFileEntry],
         dirty_keys: &HashSet<String>,
+        known_disk_revs: &HashMap<String, Option<CacheRowRev>>,
         require_still_corrupt: bool,
     ) -> RecoveryOutcome {
         static REBUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2240,13 +2265,14 @@ impl UsageSqlCache {
                     slot.insert(salv);
                 }
                 std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    if !dirty_keys.contains(&salv.key) {
-                        let salv_rev = salv.row_rev();
-                        if compare_peer_conflict(salv.provider.id(), &salv_rev, slot.get())
+                    let salv_rev = salv.row_rev();
+                    let peer_changed =
+                        known_disk_revs.get(&salv.key).and_then(|v| v.as_ref()) != Some(&salv_rev);
+                    if (!dirty_keys.contains(&salv.key) || peer_changed)
+                        && compare_peer_conflict(salv.provider.id(), &salv_rev, slot.get())
                             == PeerConflictDecision::DiskWins
-                        {
-                            slot.insert(salv);
-                        }
+                    {
+                        slot.insert(salv);
                     }
                 }
             }
@@ -2736,9 +2762,12 @@ impl UsageSqlCache {
         keys: &[String],
         entries: &mut HashMap<String, CachedFileEntry>,
         known_disk_revs: &mut HashMap<String, Option<CacheRowRev>>,
-    ) -> rusqlite::Result<Vec<String>> {
+    ) -> rusqlite::Result<UpsertCheckedResult> {
         if keys.is_empty() {
-            return Ok(Vec::new());
+            return Ok(UpsertCheckedResult {
+                refreshed_keys: Vec::new(),
+                deferred_keys: Vec::new(),
+            });
         }
         let _shared_lock = self.acquire_shared_op_lock()?;
         let mut refreshed: Vec<(String, CachedFileEntry, CacheRowRev)> = Vec::new();
@@ -2776,6 +2805,10 @@ impl UsageSqlCache {
                         match compare_peer_conflict(db_prov, actual, entry) {
                             PeerConflictDecision::DiskWins => {
                                 pool.clear();
+                                let local_is_repair_placeholder = entry.scanned_since_ms
+                                    == i64::MAX
+                                    && entry.file_size == 0
+                                    && entry.mtime_ms == 0;
                                 match row_stmt
                                     .query_row(params![k], |r| {
                                         Ok(decode_cached_file_row(r, &mut pool))
@@ -2787,7 +2820,9 @@ impl UsageSqlCache {
                                         refreshed.push((k.clone(), fresh, rev));
                                         continue;
                                     }
-                                    Some(RowDecodeOutcome::Repaired(mut fresh)) => {
+                                    Some(RowDecodeOutcome::Repaired(mut fresh))
+                                        if local_is_repair_placeholder =>
+                                    {
                                         fresh.updated_at_ms =
                                             fresh.updated_at_ms.max(actual.0.saturating_add(1));
                                         execute_upsert(&mut ins_stmt, &fresh)?;
@@ -2795,7 +2830,9 @@ impl UsageSqlCache {
                                         refreshed.push((k.clone(), fresh, rev));
                                         continue;
                                     }
-                                    Some(RowDecodeOutcome::Unrecoverable) | None => {}
+                                    Some(RowDecodeOutcome::Repaired(_))
+                                    | Some(RowDecodeOutcome::Unrecoverable)
+                                    | None => {}
                                 }
                             }
                             PeerConflictDecision::Defer => {
@@ -2822,8 +2859,8 @@ impl UsageSqlCache {
             }
         }
         tx.commit()?;
-        for k in deferred {
-            known_disk_revs.remove(&k);
+        for k in &deferred {
+            known_disk_revs.remove(k);
         }
         for (k, upd, rev) in written {
             if let Some(e) = entries.get_mut(&k) {
@@ -2837,7 +2874,10 @@ impl UsageSqlCache {
             entries.insert(k.clone(), fresh);
             known_disk_revs.insert(k, Some(rev));
         }
-        Ok(refreshed_keys)
+        Ok(UpsertCheckedResult {
+            refreshed_keys,
+            deferred_keys: deferred,
+        })
     }
 
     fn upsert_refs(&mut self, entries: &[&CachedFileEntry]) -> rusqlite::Result<()> {
@@ -2885,6 +2925,17 @@ impl UsageSqlCache {
         retention_days: Option<u32>,
         now_ms: i64,
     ) -> rusqlite::Result<PruneOutcome> {
+        let empty = HashSet::new();
+        self.prune_expired_excluding(entries, retention_days, now_ms, &empty)
+    }
+
+    pub fn prune_expired_excluding(
+        &mut self,
+        entries: &mut HashMap<String, CachedFileEntry>,
+        retention_days: Option<u32>,
+        now_ms: i64,
+        skip_keys: &HashSet<String>,
+    ) -> rusqlite::Result<PruneOutcome> {
         let Some(cutoff) = retention_cutoff_ms(retention_days, now_ms) else {
             return Ok(PruneOutcome::default());
         };
@@ -2897,7 +2948,7 @@ impl UsageSqlCache {
         let mut updated_entries: Vec<(String, CacheRowRev, CachedFileEntry)> = Vec::new();
 
         for (key, entry) in entries.iter() {
-            if entry.provider == UsageProviderKind::Antigravity {
+            if entry.provider == UsageProviderKind::Antigravity || skip_keys.contains(key) {
                 continue;
             }
             let has_expired_rec = entry.records.iter().any(|r| r.timestamp_ms < cutoff);
@@ -2966,7 +3017,6 @@ impl UsageSqlCache {
                         }
                         RowDecodeOutcome::Repaired(e) => {
                             tx_ag_repaired.insert(e.key.clone());
-                            repaired_keys.push(e.key.clone());
                             tx_ag_rows.insert(e.key.clone(), e);
                         }
                         RowDecodeOutcome::Unrecoverable => {
@@ -2987,7 +3037,10 @@ impl UsageSqlCache {
                 }
 
                 for (k, e) in entries.iter() {
-                    if e.provider == UsageProviderKind::Antigravity && !tx_ag_rows.contains_key(k) {
+                    if e.provider == UsageProviderKind::Antigravity
+                        && !skip_keys.contains(k)
+                        && !tx_ag_rows.contains_key(k)
+                    {
                         applied_deletes.push(k.clone());
                     }
                 }
@@ -3022,15 +3075,22 @@ impl UsageSqlCache {
                     let Some(disk_entry) = tx_ag_rows.remove(&key) else {
                         continue;
                     };
+                    if skip_keys.contains(&key) {
+                        continue;
+                    }
                     let exists = ag_info_by_key
                         .get(&key)
                         .map(|(ex, _)| *ex)
                         .unwrap_or_else(|| Path::new(&key).exists());
                     if exists {
+                        let was_repaired = tx_ag_repaired.contains(&key);
+                        if was_repaired {
+                            repaired_keys.push(key.clone());
+                        }
                         if entries
                             .get(&key)
                             .is_none_or(|local| local.row_rev() != disk_entry.row_rev())
-                            || tx_ag_repaired.contains(&key)
+                            || was_repaired
                         {
                             refreshed_entries.push((key, disk_entry));
                         }
@@ -3062,10 +3122,14 @@ impl UsageSqlCache {
                         }
                     }
                     if !any_dropped {
+                        let was_repaired = tx_ag_repaired.contains(&key);
+                        if was_repaired {
+                            repaired_keys.push(key.clone());
+                        }
                         if entries
                             .get(&key)
                             .is_none_or(|local| local.row_rev() != disk_entry.row_rev())
-                            || tx_ag_repaired.contains(&key)
+                            || was_repaired
                         {
                             refreshed_entries.push((key, disk_entry));
                         }
@@ -3601,9 +3665,17 @@ mod tests {
 
         let mut neg_rec = sample_record(1_795_000_000_000);
         neg_rec.reported_cost_usd = Some(-0.5);
-        let neg_blob = encode_records_bin(&[neg_rec]);
-        assert!(decode_records_bin(&neg_blob, &mut pool).is_none());
-        assert_eq!(pool.len(), before);
+        let sanitized_blob = encode_records_bin(&[neg_rec]);
+        let sanitized_decoded = decode_records_bin(&sanitized_blob, &mut pool).unwrap();
+        assert_eq!(sanitized_decoded.len(), 1);
+        assert!(sanitized_decoded[0].reported_cost_usd.is_none());
+
+        let mut raw_neg_blob = valid.clone();
+        let cost_offset = raw_neg_blob.len() - 8;
+        raw_neg_blob[cost_offset..].copy_from_slice(&(-0.5f64).to_le_bytes());
+        let before_neg = pool.len();
+        assert!(decode_records_bin(&raw_neg_blob, &mut pool).is_none());
+        assert_eq!(pool.len(), before_neg);
 
         let mixed_ts_blob =
             encode_records_bin(&[sample_record(0), sample_record(1_795_000_000_000)]);
@@ -4747,7 +4819,8 @@ mod tests {
         let refreshed = inst_a
             .upsert_keys_checked(std::slice::from_ref(&key), &mut a_map, &mut a_revs)
             .unwrap();
-        assert_eq!(refreshed, vec![key.clone()]);
+        assert_eq!(refreshed.refreshed_keys, vec![key.clone()]);
+        assert!(refreshed.deferred_keys.is_empty());
         assert_eq!(a_map[&key].next_offset, 200);
         assert_eq!(a_map[&key].records.len(), 2);
         let disk_after = inst_b.load_all_entries().unwrap();
@@ -4766,7 +4839,8 @@ mod tests {
         let refreshed_back = inst_a
             .upsert_keys_checked(std::slice::from_ref(&key), &mut a_map, &mut a_revs)
             .unwrap();
-        assert!(refreshed_back.is_empty());
+        assert!(refreshed_back.refreshed_keys.is_empty());
+        assert!(refreshed_back.deferred_keys.is_empty());
         assert_eq!(a_map[&key].file_size, 80);
         assert_eq!(inst_b.load_all_entries().unwrap()[&key].file_size, 80);
 
@@ -4802,7 +4876,8 @@ mod tests {
         let wal_ref = inst_a
             .upsert_keys_checked(std::slice::from_ref(&wal_key), &mut wal_map, &mut wal_revs)
             .unwrap();
-        assert_eq!(wal_ref, vec![wal_key.clone()]);
+        assert_eq!(wal_ref.refreshed_keys, vec![wal_key.clone()]);
+        assert!(wal_ref.deferred_keys.is_empty());
         assert_eq!(wal_map[&wal_key].records.len(), 2);
 
         let healthy_guard_path = dir.path().join("healthy-guard.db");
@@ -4811,10 +4886,12 @@ mod tests {
             h.upsert_batch(std::slice::from_ref(&wal_new)).unwrap();
         }
         let empty_dirty = HashSet::new();
+        let empty_revs = HashMap::new();
         let guard_res = UsageSqlCache::reset_and_open_with_entries_checked(
             &healthy_guard_path,
             &[],
             &empty_dirty,
+            &empty_revs,
             true,
         );
         assert!(matches!(guard_res, RecoveryOutcome::ReopenedHealthy(_)));
@@ -4906,6 +4983,7 @@ mod tests {
     fn recovery_defers_on_busy_or_future_schema_salvages_peer_rows_and_validates_wal_and_ag_occ() {
         let dir = TestTempDir::new("r10_cache_guards");
         let empty_dirty = HashSet::new();
+        let empty_revs = HashMap::new();
 
         let busy_path = dir.path().join("busy-recovery.db");
         {
@@ -4937,8 +5015,13 @@ mod tests {
                  DELETE FROM cached_files WHERE key = '__none__';",
             )
             .unwrap();
-        let busy_res =
-            UsageSqlCache::reset_and_open_with_entries_checked(&busy_path, &[], &empty_dirty, true);
+        let busy_res = UsageSqlCache::reset_and_open_with_entries_checked(
+            &busy_path,
+            &[],
+            &empty_dirty,
+            &empty_revs,
+            true,
+        );
         assert!(matches!(busy_res, RecoveryOutcome::Failed));
         locker
             .execute_batch("ROLLBACK; PRAGMA locking_mode = NORMAL;")
@@ -4970,6 +5053,7 @@ mod tests {
             &future_path,
             &[],
             &empty_dirty,
+            &empty_revs,
             true,
         );
         assert!(matches!(future_res, RecoveryOutcome::Failed));
@@ -5055,6 +5139,7 @@ mod tests {
             &warm_corrupt_path,
             std::slice::from_ref(&local_only),
             &HashSet::from([local_only.key.clone()]),
+            &empty_revs,
             true,
         );
         assert!(!stale_tmp.exists());
@@ -5116,11 +5201,24 @@ mod tests {
         let ref_no_wal = occ_a
             .upsert_keys_checked(std::slice::from_ref(&oc_key), &mut map_a, &mut revs_a)
             .unwrap();
-        assert_eq!(ref_no_wal, vec![oc_key.clone()]);
+        assert_eq!(ref_no_wal.refreshed_keys, vec![oc_key.clone()]);
+        assert!(ref_no_wal.deferred_keys.is_empty());
         assert_eq!(map_a[&oc_key].records.len(), 2);
 
+        let exact_time =
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_795_000_002_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&src_oc)
+            .unwrap()
+            .set_modified(exact_time)
+            .unwrap();
+        let live_no_wal_fp = super::super::transcript::db_wal_fingerprint(&src_oc).unwrap();
+        assert!(live_no_wal_fp.ends_with("/-"));
+        let same_ms_prefix = live_no_wal_fp.strip_suffix("/-").unwrap();
+        let same_ms_wal_fp = format!("{same_ms_prefix}/8192:1795000002000");
         let same_ms_ckpt = CachedFileEntry {
-            fingerprint: Some("4096:1795000002000/-".into()),
+            fingerprint: Some(live_no_wal_fp.clone()),
             records: vec![
                 sample_record(1_795_000_000_000),
                 sample_record(1_795_000_002_000),
@@ -5133,10 +5231,10 @@ mod tests {
             .upsert_batch(std::slice::from_ref(&same_ms_ckpt))
             .unwrap();
         let pre_ckpt_same_ms = CachedFileEntry {
-            fingerprint: Some("4096:1795000002000/8192:1795000002000".into()),
+            fingerprint: Some(same_ms_wal_fp.clone()),
             records: vec![sample_record(1_795_000_000_000)],
             updated_at_ms: 1_795_000_005_000,
-            ..wal_entry_newer
+            ..wal_entry_newer.clone()
         };
         let mut map_same_ms = HashMap::from([(oc_key.clone(), pre_ckpt_same_ms)]);
         let mut revs_same_ms = HashMap::new();
@@ -5147,8 +5245,43 @@ mod tests {
                 &mut revs_same_ms,
             )
             .unwrap();
-        assert_eq!(ref_same_ms, vec![oc_key.clone()]);
+        assert_eq!(ref_same_ms.refreshed_keys, vec![oc_key.clone()]);
         assert_eq!(map_same_ms[&oc_key].records.len(), 3);
+
+        let src_oc_wal = sqlite_sidecar_path(&src_oc, "-wal");
+        fs::write(&src_oc_wal, vec![1u8; 8192]).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&src_oc_wal)
+            .unwrap()
+            .set_modified(exact_time)
+            .unwrap();
+        let live_with_wal_fp = super::super::transcript::db_wal_fingerprint(&src_oc).unwrap();
+        assert_eq!(live_with_wal_fp, same_ms_wal_fp);
+        let local_live_wal = CachedFileEntry {
+            fingerprint: Some(live_with_wal_fp),
+            records: vec![
+                sample_record(1_795_000_000_000),
+                sample_record(1_795_000_002_000),
+                sample_record(1_795_000_002_500),
+                sample_record(1_795_000_002_900),
+            ],
+            updated_at_ms: 1_795_000_006_000,
+            ..wal_entry_newer
+        };
+        let mut map_live_wal = HashMap::from([(oc_key.clone(), local_live_wal)]);
+        let mut revs_live_wal = HashMap::new();
+        let ref_live_wal = occ_a
+            .upsert_keys_checked(
+                std::slice::from_ref(&oc_key),
+                &mut map_live_wal,
+                &mut revs_live_wal,
+            )
+            .unwrap();
+        assert!(ref_live_wal.refreshed_keys.is_empty());
+        assert!(ref_live_wal.deferred_keys.is_empty());
+        assert_eq!(map_live_wal[&oc_key].records.len(), 4);
+        assert_eq!(occ_b.load_all_entries().unwrap()[&oc_key].records.len(), 4);
 
         let bad_ts_key = "/nonexistent/bad-ts-repair.jsonl".to_string();
         let mut bad_rec = sample_record(1_795_000_000_000);
@@ -5262,5 +5395,206 @@ mod tests {
         assert!(stale_a_map.contains_key(&live_ag_key));
         let disk_after_ag_prune = ag_b.load_all_entries().unwrap();
         assert!(disk_after_ag_prune.contains_key(&deleted_ag_key));
+    }
+
+    #[test]
+    fn upsert_checked_defers_narrower_newer_peer_rejects_repaired_clobber_and_ag_prune_clears_repaired_keys()
+     {
+        let dir = TestTempDir::new("r11_cache_occ_and_ag");
+        let db_path = dir.path().join("occ.db");
+        let mut inst_a = UsageSqlCache::open_at(&db_path).unwrap();
+        let mut inst_b = UsageSqlCache::open_at(&db_path).unwrap();
+
+        let defer_key = "/nonexistent/defer-horizon.jsonl".to_string();
+        let disk_newer_narrow = CachedFileEntry {
+            key: defer_key.clone(),
+            provider: UsageProviderKind::Claude,
+            file_size: 250,
+            mtime_ms: 1_795_000_005_000,
+            next_offset: 250,
+            scanned_since_ms: 1_794_500_000_000,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: vec![sample_record(1_795_000_005_000)],
+            updated_at_ms: 1_795_000_005_000,
+        };
+        let local_older_wide = CachedFileEntry {
+            file_size: 120,
+            mtime_ms: 1_795_000_001_000,
+            next_offset: 120,
+            scanned_since_ms: 0,
+            records: vec![
+                sample_record(1_794_000_000_000),
+                sample_record(1_795_000_001_000),
+            ],
+            updated_at_ms: 1_795_000_006_000,
+            ..disk_newer_narrow.clone()
+        };
+        inst_b
+            .upsert_batch(std::slice::from_ref(&disk_newer_narrow))
+            .unwrap();
+        let mut map_defer = HashMap::from([(defer_key.clone(), local_older_wide)]);
+        let mut revs_defer = HashMap::from([(defer_key.clone(), None)]);
+        let res_defer = inst_a
+            .upsert_keys_checked(
+                std::slice::from_ref(&defer_key),
+                &mut map_defer,
+                &mut revs_defer,
+            )
+            .unwrap();
+        assert!(res_defer.refreshed_keys.is_empty());
+        assert_eq!(res_defer.deferred_keys, vec![defer_key.clone()]);
+        assert!(!revs_defer.contains_key(&defer_key));
+        assert_eq!(map_defer[&defer_key].mtime_ms, 1_795_000_001_000);
+        assert_eq!(
+            inst_b.load_all_entries().unwrap()[&defer_key].mtime_ms,
+            1_795_000_005_000
+        );
+
+        let repaired_key = "/nonexistent/repaired-no-clobber.jsonl".to_string();
+        inst_b
+            .conn()
+            .execute(
+                "INSERT INTO cached_files VALUES (?1,'codex',500,1795000010000,500,0,0,NULL,NULL,'{corrupt',NULL,NULL,?2,?3)",
+                params![
+                    &repaired_key,
+                    encode_records_bin(&[sample_record(1_795_000_010_000)]),
+                    1_795_000_010_000i64
+                ],
+            )
+            .unwrap();
+        let valid_local = CachedFileEntry {
+            key: repaired_key.clone(),
+            provider: UsageProviderKind::Codex,
+            file_size: 200,
+            mtime_ms: 1_795_000_002_000,
+            next_offset: 200,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: vec![
+                sample_record(1_795_000_001_000),
+                sample_record(1_795_000_002_000),
+            ],
+            updated_at_ms: 1_795_000_002_000,
+        };
+        let mut map_rep = HashMap::from([(repaired_key.clone(), valid_local)]);
+        let mut revs_rep = HashMap::new();
+        let res_rep = inst_a
+            .upsert_keys_checked(
+                std::slice::from_ref(&repaired_key),
+                &mut map_rep,
+                &mut revs_rep,
+            )
+            .unwrap();
+        assert!(res_rep.refreshed_keys.is_empty());
+        assert!(res_rep.deferred_keys.is_empty());
+        assert_eq!(map_rep[&repaired_key].mtime_ms, 1_795_000_002_000);
+        assert_eq!(map_rep[&repaired_key].records.len(), 2);
+        let disk_rep_check = inst_b.load_all_entries_and_purge_corrupt().unwrap();
+        assert!(!disk_rep_check.repaired_keys.contains(&repaired_key));
+        assert_eq!(disk_rep_check.entries[&repaired_key].records.len(), 2);
+
+        let ag_now = 1_795_500_000_000i64;
+        let ag_old = ag_now - 20 * DAY_MS;
+        let ag_fresh = ag_now - DAY_MS;
+        let mk_ag_cand = |ts: i64, hash: &str| AntigravityCandidate {
+            model_id: 1,
+            model_quality: 2,
+            keys: vec![hash.into()],
+            timestamp_quality: 2,
+            record: UsageRecord {
+                provider: UsageProviderKind::Antigravity,
+                timestamp_ms: ts,
+                model: "gemini-3.5-flash".into(),
+                rate_model: None,
+                session_id: format!("ag-{hash}").into(),
+                project: None,
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 300,
+                    cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    output_tokens: 50,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: None,
+                speed: UsageSpeed::Standard,
+                dedupe_key: None,
+            },
+        };
+        let ag_del_key = "/nonexistent/repaired-ag-del.vscdb".to_string();
+        let ag_upd_key = "/nonexistent/repaired-ag-upd.vscdb".to_string();
+        let ag_del_unit = AntigravityDbCacheUnit {
+            candidates: vec![mk_ag_cand(ag_old, "del-1")],
+            models: HashMap::new(),
+            project: None,
+        };
+        let ag_upd_unit = AntigravityDbCacheUnit {
+            candidates: vec![
+                mk_ag_cand(ag_old, "upd-old"),
+                mk_ag_cand(ag_fresh, "upd-new"),
+            ],
+            models: HashMap::new(),
+            project: None,
+        };
+        let ag_db_path = dir.path().join("ag-repaired-prune.db");
+        let mut ag_cache = UsageSqlCache::open_at(&ag_db_path).unwrap();
+        ag_cache
+            .conn()
+            .execute(
+                "INSERT INTO cached_files VALUES (?1,'antigravity',100,?2,100,0,0,NULL,NULL,'{corrupt',NULL,?3,?4,?2)",
+                params![
+                    &ag_del_key,
+                    ag_old,
+                    encode_ag_unit_bin(&ag_del_unit),
+                    encode_records_bin(&[])
+                ],
+            )
+            .unwrap();
+        ag_cache
+            .conn()
+            .execute(
+                "INSERT INTO cached_files VALUES (?1,'antigravity',100,?2,100,0,0,NULL,NULL,'{corrupt',NULL,?3,?4,?2)",
+                params![
+                    &ag_upd_key,
+                    ag_fresh,
+                    encode_ag_unit_bin(&ag_upd_unit),
+                    encode_records_bin(&[])
+                ],
+            )
+            .unwrap();
+        let mut ag_entries = ag_cache
+            .load_all_entries_and_purge_corrupt()
+            .unwrap()
+            .entries;
+        let prune_out = ag_cache
+            .prune_expired(&mut ag_entries, Some(5), ag_now)
+            .unwrap();
+        assert!(prune_out.changed);
+        assert!(!prune_out.repaired_keys.contains(&ag_del_key));
+        assert!(!prune_out.repaired_keys.contains(&ag_upd_key));
+        assert!(!ag_entries.contains_key(&ag_del_key));
+        assert_eq!(
+            ag_entries[&ag_upd_key]
+                .ag_unit
+                .as_ref()
+                .unwrap()
+                .candidates
+                .len(),
+            1
+        );
+        let reloaded_ag = ag_cache.load_all_entries_and_purge_corrupt().unwrap();
+        assert!(reloaded_ag.repaired_keys.is_empty());
+        assert!(!reloaded_ag.entries.contains_key(&ag_del_key));
+        assert!(reloaded_ag.entries.contains_key(&ag_upd_key));
     }
 }

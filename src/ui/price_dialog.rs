@@ -140,20 +140,58 @@ impl PriceDialogForm {
     }
 }
 
+fn validate_alias_target(
+    model: &str,
+    target: &str,
+    existing_aliases: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if target.eq_ignore_ascii_case(model) {
+        return Err("Alias target cannot be the same as the model ID.".to_string());
+    }
+    let mut cursor = target;
+    let mut visited = HashSet::new();
+    while let Some((_, next)) = existing_aliases
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(cursor))
+    {
+        let next = next.trim();
+        if next.eq_ignore_ascii_case(model) {
+            return Err(format!(
+                "Alias cycle detected: {model} → {target} loops back to {model}."
+            ));
+        }
+        if !visited.insert(cursor.to_ascii_lowercase()) {
+            return Err(format!(
+                "Alias cycle detected: {target} points into an existing cycle."
+            ));
+        }
+        cursor = next;
+    }
+    Ok(())
+}
+
 fn apply_price_dialog_submission(
     settings: &mut crate::usage::settings::AppSettings,
     editing_model: Option<&str>,
     model: &str,
     alias: Option<String>,
     price: Option<ModelPriceOverride>,
-) {
+) -> Result<(), String> {
     let editing_same = editing_model.is_some_and(|m| m.eq_ignore_ascii_case(model));
+    if let Some(ref target) = alias {
+        validate_alias_target(model, target, &settings.model_aliases)?;
+    }
     match alias {
         Some(target) => {
+            settings
+                .model_aliases
+                .retain(|k, _| !k.eq_ignore_ascii_case(model));
             settings.model_aliases.insert(model.to_string(), target);
         }
         None if editing_same => {
-            settings.model_aliases.remove(model);
+            settings
+                .model_aliases
+                .retain(|k, _| !k.eq_ignore_ascii_case(model));
         }
         None => {}
     }
@@ -168,6 +206,7 @@ fn apply_price_dialog_submission(
             .price_overrides
             .retain(|k, _| !k.eq_ignore_ascii_case(&override_key));
     }
+    Ok(())
 }
 
 pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<El>) {
@@ -305,29 +344,34 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                     match s.price_form.parse_submission(&s.settings.model_aliases) {
                         Ok((model, alias, price)) => {
                             let editing_model = s.price_form.editing_model.clone();
-                            let saved = s.update_settings_if_live(|settings| {
+                            match s.try_update_settings_if_live(|settings| {
                                 apply_price_dialog_submission(
                                     settings,
                                     editing_model.as_deref(),
                                     &model,
                                     alias,
                                     price,
-                                );
-                            });
-                            if saved {
-                                s.price_form.error = None;
-                                s.price_form.open_for(
-                                    None,
-                                    &s.settings.price_overrides,
-                                    &s.settings.model_aliases,
-                                );
-                                s.recompute();
-                                s.sync_tray();
-                            } else {
-                                s.price_form.error = Some(
-                                    "Could not save settings.json — check file permissions and retry."
-                                        .to_string(),
-                                );
+                                )
+                            }) {
+                                Ok(true) => {
+                                    s.price_form.error = None;
+                                    s.price_form.open_for(
+                                        None,
+                                        &s.settings.price_overrides,
+                                        &s.settings.model_aliases,
+                                    );
+                                    s.recompute();
+                                    s.sync_tray();
+                                }
+                                Ok(false) => {
+                                    s.price_form.error = Some(
+                                        "Could not save settings.json — check file permissions and retry."
+                                            .to_string(),
+                                    );
+                                }
+                                Err(msg) => {
+                                    s.price_form.error = Some(msg);
+                                }
                             }
                         }
                         Err(msg) => {
@@ -548,14 +592,41 @@ mod tests {
             "m1",
             Some("claude-opus-4-6".to_string()),
             None,
-        );
+        )
+        .unwrap();
         assert!(settings.price_overrides.contains_key("m1"));
         assert_eq!(
             settings.model_aliases.get("m1").map(String::as_str),
             Some("claude-opus-4-6")
         );
-        apply_price_dialog_submission(&mut settings, Some("m1"), "m1", None, Some(ov));
+        apply_price_dialog_submission(
+            &mut settings,
+            Some("m1"),
+            "M1",
+            Some("claude-sonnet-4-6".to_string()),
+            None,
+        )
+        .unwrap();
         assert!(!settings.model_aliases.contains_key("m1"));
+        assert_eq!(
+            settings.model_aliases.get("M1").map(String::as_str),
+            Some("claude-sonnet-4-6")
+        );
+        apply_price_dialog_submission(&mut settings, Some("M1"), "m1", None, Some(ov)).unwrap();
+        assert!(settings.model_aliases.is_empty());
         assert!(settings.price_overrides.contains_key("m1"));
+        settings
+            .model_aliases
+            .insert("peer-b".to_string(), "peer-a".to_string());
+        assert!(
+            apply_price_dialog_submission(
+                &mut settings,
+                None,
+                "peer-a",
+                Some("peer-b".to_string()),
+                None,
+            )
+            .is_err()
+        );
     }
 }

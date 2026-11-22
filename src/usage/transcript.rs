@@ -107,6 +107,23 @@ pub fn file_mtime_ms(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
+pub fn file_identity_fingerprint(meta: &fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    Some(format!(
+        "{}:{}:{}:{}",
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn file_identity_fingerprint(_meta: &fs::Metadata) -> Option<String> {
+    None
+}
+
 pub fn db_wal_fingerprint(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     let main_part = format!("{}:{}", meta.len(), file_mtime_ms(&meta));
@@ -141,7 +158,7 @@ pub fn is_zst_path(path: &Path) -> bool {
         .is_some_and(|n| n.ends_with(".zst"))
 }
 
-pub type DiscoveredFile = (PathBuf, u64, i64);
+pub type DiscoveredFile = (PathBuf, u64, i64, Option<String>);
 
 pub fn collect_transcript_files(
     dir: &Path,
@@ -190,7 +207,12 @@ pub fn collect_transcript_files(
         if mtime < cutoff {
             continue;
         }
-        out.push((entry.into_path(), meta.len(), mtime));
+        out.push((
+            entry.into_path(),
+            meta.len(),
+            mtime,
+            file_identity_fingerprint(&meta),
+        ));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((out, had_error))
@@ -261,6 +283,7 @@ pub struct TranscriptReadResult {
     pub mtime_ms: i64,
     pub next_offset: u64,
     pub guard_hash: Option<u64>,
+    pub fingerprint: Option<String>,
     pub reset_occurred: bool,
     pub oversized_lines: u64,
 }
@@ -305,6 +328,7 @@ where
     let meta = file.metadata()?;
     let file_len = meta.len();
     let mtime_ms = file_mtime_ms(&meta);
+    let fingerprint = file_identity_fingerprint(&meta);
 
     let mut can_resume = false;
     let mut hasher = PrefixHasher::new();
@@ -360,6 +384,7 @@ where
             mtime_ms,
             next_offset,
             guard_hash: None,
+            fingerprint,
             reset_occurred: true,
             oversized_lines,
         });
@@ -417,6 +442,7 @@ where
         mtime_ms,
         next_offset,
         guard_hash,
+        fingerprint,
         reset_occurred,
         oversized_lines,
     })

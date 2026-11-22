@@ -55,9 +55,10 @@ fn preset_ranges(now_ms: i64, earliest_day: Option<&str>) -> [(&'static str, Str
     let ytd_start = NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap_or(today);
     let six_m_start = today - Duration::days(179);
     let one_y_start = today - Duration::days(364);
+    let min_date = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or(today);
     let all_start = earliest_day
         .and_then(parse_ymd)
-        .map(|d| d.min(today))
+        .map(|d| d.clamp(min_date, today))
         .unwrap_or(one_y_start);
 
     [

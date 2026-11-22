@@ -9,7 +9,17 @@ pub mod project_picker;
 pub mod share_bar;
 pub mod theme;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+type QueryInputsKey = (
+    WindowPreset,
+    Option<String>,
+    Option<String>,
+    BTreeSet<UsageProviderKind>,
+    BTreeSet<String>,
+    BTreeMap<String, crate::usage::settings::ModelPriceOverride>,
+    BTreeMap<String, String>,
+);
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -205,18 +215,59 @@ impl UsageApp {
         self.pending_query_gen > self.applied_query_gen
     }
 
+    fn query_inputs_key(s: &AppSettings) -> QueryInputsKey {
+        (
+            s.window,
+            s.custom_since_day.clone(),
+            s.custom_until_day.clone(),
+            s.hidden_providers.clone(),
+            s.selected_projects.clone(),
+            s.price_overrides.clone(),
+            s.model_aliases.clone(),
+        )
+    }
+
+    pub(super) fn try_update_settings_if_live<E>(
+        &mut self,
+        apply: impl FnOnce(&mut AppSettings) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        self.try_update_settings_inner(true, apply)
+    }
+
     pub(super) fn update_settings_if_live(&mut self, apply: impl FnOnce(&mut AppSettings)) -> bool {
+        self.try_update_settings_inner(true, |s| {
+            apply(s);
+            Ok::<(), ()>(())
+        })
+        .unwrap_or(false)
+    }
+
+    fn try_update_settings_inner<E>(
+        &mut self,
+        caller_recomputes: bool,
+        apply: impl FnOnce(&mut AppSettings) -> Result<(), E>,
+    ) -> Result<bool, E> {
         if !self.demo_mode && !rune::tooling::is_headless() {
             let prev_auto_refresh = self.settings.auto_refresh;
             let prev_retention = self.settings.retention_days;
             let prev_menu_bar_only = self.settings.menu_bar_only;
-            let saved = self.settings.update_and_save(apply);
+            let prev_query = Self::query_inputs_key(&self.settings);
+            let prev_display = (
+                self.settings.metric,
+                self.settings.chart_mode,
+                self.settings.tray_display,
+                self.settings.theme,
+            );
+            let saved = self.settings.try_update_and_save(apply)?;
             if saved {
                 if (self.settings.auto_refresh != prev_auto_refresh
                     || self.settings.retention_days != prev_retention)
                     && let Some(ref scanner) = self.scanner
                 {
                     scanner.configure(self.settings.auto_refresh, self.settings.retention_days);
+                    if self.settings.retention_days != prev_retention {
+                        scanner.scan_now(0, false, true);
+                    }
                 }
                 if self.settings.menu_bar_only != prev_menu_bar_only {
                     if let Some(ref handle) = self.app_handle {
@@ -227,16 +278,41 @@ impl UsageApp {
                         crate::APP_ICON_PNG,
                     );
                 }
+                let query_changed = Self::query_inputs_key(&self.settings) != prev_query;
+                let display_changed = (
+                    self.settings.metric,
+                    self.settings.chart_mode,
+                    self.settings.tray_display,
+                    self.settings.theme,
+                ) != prev_display;
+                if query_changed && !caller_recomputes {
+                    self.main_chart_hover = None;
+                    self.recompute();
+                    self.reconcile_selected_model();
+                }
+                if (query_changed || display_changed) && !caller_recomputes {
+                    self.sync_tray();
+                }
             }
-            saved
+            Ok(saved)
         } else {
-            apply(&mut self.settings);
-            true
+            apply(&mut self.settings)?;
+            Ok(true)
         }
     }
 
-    fn mutate_view_setting(&mut self, mut apply: impl FnMut(&mut AppSettings)) {
-        if !self.update_settings_if_live(&mut apply) {
+    fn mutate_view_setting(
+        &mut self,
+        caller_recomputes: bool,
+        mut apply: impl FnMut(&mut AppSettings),
+    ) {
+        let saved = self
+            .try_update_settings_inner(caller_recomputes, |s| {
+                apply(s);
+                Ok::<(), ()>(())
+            })
+            .unwrap_or(false);
+        if !saved {
             apply(&mut self.settings);
         }
     }
@@ -265,8 +341,9 @@ impl UsageApp {
             maximized: p.maximized,
         };
         if self.settings.window_placement != Some(saved) {
-            self.update_settings_if_live(|settings| {
+            let _ = self.try_update_settings_inner(false, |settings| {
                 settings.window_placement = Some(saved);
+                Ok::<(), ()>(())
             });
         }
     }
@@ -854,7 +931,7 @@ impl UsageApp {
                 .open_with(&self.view.window.since_day, &self.view.window.until_day);
             return;
         }
-        self.mutate_view_setting(|s| s.window = preset);
+        self.mutate_view_setting(true, |s| s.window = preset);
         if self.demo_mode {
             if preset == WindowPreset::Days7 {
                 self.view.window = demo_window();
@@ -869,7 +946,7 @@ impl UsageApp {
     }
 
     pub fn apply_custom_range(&mut self, since_day: String, until_day: String) {
-        self.mutate_view_setting(|s| {
+        self.mutate_view_setting(true, |s| {
             s.custom_since_day = Some(since_day.clone());
             s.custom_until_day = Some(until_day.clone());
             s.window = WindowPreset::Custom;
@@ -899,8 +976,7 @@ impl UsageApp {
         }
     }
 
-    fn commit_project_selection(&mut self, next_selected: BTreeSet<String>) {
-        self.mutate_view_setting(|s| s.selected_projects = next_selected.clone());
+    fn finish_project_selection(&mut self) {
         self.main_chart_hover = None;
         if !self.demo_mode {
             self.remerge_current_buckets();
@@ -911,50 +987,55 @@ impl UsageApp {
     }
 
     pub fn toggle_project(&mut self, project_key: String) {
-        let mut next = self.settings.selected_projects.clone();
-        if !next.remove(&project_key) {
-            next.insert(project_key);
-        }
-        self.commit_project_selection(next);
+        self.mutate_view_setting(true, |s| {
+            if !s.selected_projects.remove(&project_key) {
+                s.selected_projects.insert(project_key.clone());
+            }
+        });
+        self.finish_project_selection();
     }
 
     pub fn solo_project(&mut self, project_key: String) {
-        let mut next = BTreeSet::new();
-        next.insert(project_key);
         self.project_picker.close();
-        self.commit_project_selection(next);
+        self.mutate_view_setting(true, |s| {
+            s.selected_projects.clear();
+            s.selected_projects.insert(project_key.clone());
+        });
+        self.finish_project_selection();
     }
 
     pub fn select_projects_many(&mut self, keys: Vec<String>) {
-        let mut next = self.settings.selected_projects.clone();
-        for key in keys {
-            next.insert(key);
-        }
-        self.commit_project_selection(next);
+        self.mutate_view_setting(true, |s| {
+            for key in &keys {
+                s.selected_projects.insert(key.clone());
+            }
+        });
+        self.finish_project_selection();
     }
 
     pub fn clear_projects(&mut self) {
         if self.settings.selected_projects.is_empty() {
             return;
         }
-        self.commit_project_selection(BTreeSet::new());
+        self.mutate_view_setting(true, |s| s.selected_projects.clear());
+        self.finish_project_selection();
     }
 
     pub fn select_breakdown(&mut self, mode: BreakdownMode) {
         if self.settings.breakdown != mode {
-            self.mutate_view_setting(|s| s.breakdown = mode);
+            self.mutate_view_setting(false, |s| s.breakdown = mode);
         }
     }
 
     pub fn select_tray_display(&mut self, mode: TrayDisplayMode) {
         self.env_menu_open = false;
-        self.mutate_view_setting(|s| s.tray_display = mode);
+        self.mutate_view_setting(false, |s| s.tray_display = mode);
         self.sync_tray();
     }
 
     pub fn select_auto_refresh(&mut self, interval: AutoRefreshInterval) {
         self.env_menu_open = false;
-        self.mutate_view_setting(|s| s.auto_refresh = interval);
+        self.mutate_view_setting(false, |s| s.auto_refresh = interval);
         if let Some(ref scanner) = self.scanner {
             scanner.configure(self.settings.auto_refresh, self.settings.retention_days);
         }
@@ -963,7 +1044,7 @@ impl UsageApp {
 
     pub fn set_menu_bar_only(&mut self, menu_bar_only: bool) {
         self.env_menu_open = false;
-        self.mutate_view_setting(|s| s.menu_bar_only = menu_bar_only);
+        self.mutate_view_setting(false, |s| s.menu_bar_only = menu_bar_only);
         if !self.demo_mode && !rune::tooling::is_headless() {
             if let Some(ref handle) = self.app_handle {
                 handle.set_dock_icon(!self.settings.menu_bar_only);
@@ -978,7 +1059,7 @@ impl UsageApp {
 
     pub fn set_zoom(&mut self, scale: f32) {
         let clamped = (scale.clamp(0.85, 1.60) * 100.0).round() / 100.0;
-        self.mutate_view_setting(|s| s.ui_scale = clamped);
+        self.mutate_view_setting(false, |s| s.ui_scale = clamped);
     }
 
     pub fn adjust_zoom(&mut self, delta: f32) {
@@ -986,27 +1067,27 @@ impl UsageApp {
     }
 
     pub fn select_metric(&mut self, metric: UsageMetric) {
-        self.mutate_view_setting(|s| s.metric = metric);
+        self.mutate_view_setting(false, |s| s.metric = metric);
         self.sync_tray();
     }
 
     pub fn select_chart_mode(&mut self, mode: ChartMode) {
-        self.mutate_view_setting(|s| s.chart_mode = mode);
+        self.mutate_view_setting(false, |s| s.chart_mode = mode);
         self.sync_popover(false);
     }
 
     pub fn select_theme(&mut self, theme: ThemePreset) {
         self.theme_menu_open = false;
-        self.mutate_view_setting(|s| s.theme = theme);
+        self.mutate_view_setting(false, |s| s.theme = theme);
         self.sync_popover(false);
     }
 
     pub fn toggle_provider(&mut self, provider: UsageProviderKind) {
-        let mut next = self.settings.hidden_providers.clone();
-        if !next.remove(&provider) {
-            next.insert(provider);
-        }
-        self.mutate_view_setting(|s| s.hidden_providers = next.clone());
+        self.mutate_view_setting(true, |s| {
+            if !s.hidden_providers.remove(&provider) {
+                s.hidden_providers.insert(provider);
+            }
+        });
         if !self.demo_mode {
             self.remerge_current_buckets();
         }

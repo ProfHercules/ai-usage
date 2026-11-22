@@ -335,7 +335,7 @@ fn is_opencode_db_name(name: &str) -> bool {
 #[derive(Default)]
 pub struct OpenCodeTargets {
     pub dbs: Vec<(PathBuf, u64, i64)>,
-    pub json_files: Vec<(PathBuf, u64, i64)>,
+    pub json_files: Vec<(PathBuf, u64, i64, Option<String>)>,
     pub any_dir_found: bool,
     pub had_error: bool,
 }
@@ -407,9 +407,12 @@ pub fn discover_opencode_targets(dirs: &[PathBuf]) -> OpenCodeTargets {
                     continue;
                 }
                 match entry.metadata() {
-                    Ok(meta) => {
-                        json_files.push((entry.into_path(), meta.len(), file_mtime_ms(&meta)))
-                    }
+                    Ok(meta) => json_files.push((
+                        entry.into_path(),
+                        meta.len(),
+                        file_mtime_ms(&meta),
+                        crate::usage::transcript::file_identity_fingerprint(&meta),
+                    )),
                     Err(_) => had_error = true,
                 }
             }

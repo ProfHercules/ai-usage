@@ -760,20 +760,28 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         return Vec::new();
     }
 
+    if last.total_tokens != last.input_tokens.saturating_add(last.output_tokens) {
+        return recover_malformed_last(state, previous, cumulative, timestamp_ms, pending);
+    }
+
     if last.input_tokens == 0 && last.output_tokens == 0 {
         if let Some(cum) = cumulative {
+            if cum.total_tokens != cum.input_tokens.saturating_add(cum.output_tokens) {
+                state.malformed_records += 1;
+                return Vec::new();
+            }
+            let lowered = previous.is_some_and(|prev| cum.any_less_than(&prev));
+            let replayed = latest_at_ms.is_some_and(|t| {
+                timestamp_ms < t
+                    || (timestamp_ms == t
+                        && lowered
+                        && (cum.input_tokens > 0 || cum.output_tokens > 0))
+            });
+            if replayed {
+                state.malformed_records += 1;
+                return Vec::new();
+            }
             if !pending.is_empty() {
-                let lowered = previous.is_some_and(|prev| cum.any_less_than(&prev));
-                let replayed = latest_at_ms.is_some_and(|t| {
-                    timestamp_ms < t
-                        || (timestamp_ms == t
-                            && lowered
-                            && (cum.input_tokens > 0 || cum.output_tokens > 0))
-                });
-                if replayed {
-                    state.malformed_records += 1;
-                    return Vec::new();
-                }
                 let prev = previous.unwrap_or_else(zero_codex_usage);
                 let exact_match = sum_pending_usage(&pending).is_some_and(|sum| {
                     cum.checked_sub(&prev) == Some(sum)
@@ -818,10 +826,6 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         }
         state.last_usage_signature = None;
         return Vec::new();
-    }
-
-    if last.total_tokens != last.input_tokens.saturating_add(last.output_tokens) {
-        return recover_malformed_last(state, previous, cumulative, timestamp_ms, pending);
     }
 
     if let Some(cum) = cumulative {
@@ -1699,5 +1703,37 @@ mod tests {
         );
         assert_eq!(first_real.len(), 1);
         assert_eq!(first_real[0].totals.total_tokens(), 220);
+
+        let mut st_zero_guard = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-zg"}}"#,
+            &mut st_zero_guard,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st_zero_guard,
+        );
+        assert_eq!(parse_codex_line(r_t2, &mut st_zero_guard).len(), 1);
+        let zero_replay_empty_pending = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:02Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"total_tokens":0},"total_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100}}}}"#;
+        assert!(parse_codex_line(zero_replay_empty_pending, &mut st_zero_guard).is_empty());
+        assert_eq!(
+            st_zero_guard.last_cumulative_usage.unwrap().total_tokens,
+            200
+        );
+        assert_eq!(st_zero_guard.malformed_records, 1);
+        let zero_bad_total = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:06Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"total_tokens":50},"total_token_usage":{"input_tokens":300,"cached_input_tokens":0,"output_tokens":30,"total_tokens":999}}}}"#;
+        assert!(parse_codex_line(zero_bad_total, &mut st_zero_guard).is_empty());
+        assert_eq!(
+            st_zero_guard.last_cumulative_usage.unwrap().total_tokens,
+            200
+        );
+        assert_eq!(st_zero_guard.malformed_records, 2);
+        let zero_bad_cum = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:07Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"total_tokens":0},"total_token_usage":{"input_tokens":300,"cached_input_tokens":0,"output_tokens":30,"total_tokens":999}}}}"#;
+        assert!(parse_codex_line(zero_bad_cum, &mut st_zero_guard).is_empty());
+        assert_eq!(
+            st_zero_guard.last_cumulative_usage.unwrap().total_tokens,
+            200
+        );
+        assert_eq!(st_zero_guard.malformed_records, 3);
     }
 }
