@@ -568,7 +568,7 @@ pub struct PersistentScannerState {
     pending_dirty_keys: HashSet<String>,
     pending_delete_keys: HashMap<String, Option<CacheRowRev>>,
     oversized_keys: HashSet<String>,
-    failed_file_fingerprints: HashMap<String, (u64, i64, Option<String>)>,
+    failed_file_fingerprints: HashMap<String, (u64, i64, Option<String>, Instant, u64)>,
     pending_purge_rowids: Vec<i64>,
     last_statuses: Vec<ProviderSourceStatus>,
     cache_loaded: bool,
@@ -1340,6 +1340,9 @@ fn run_scan_core(
                         entries_refreshed_from_disk = true;
                     }
                 }
+                for k in &result.purged_keys {
+                    state.known_disk_revs.remove(k);
+                }
                 for k in result.repaired_keys {
                     if !state.pending_delete_keys.contains_key(&k) {
                         state.pending_dirty_keys.insert(k);
@@ -1411,6 +1414,9 @@ fn run_scan_core(
                             state.entries.insert(k, v);
                             entries_refreshed_from_disk = true;
                         }
+                    }
+                    for k in &result.purged_keys {
+                        state.known_disk_revs.remove(k);
                     }
                     for k in result.repaired_keys {
                         if !state.pending_delete_keys.contains_key(&k) {
@@ -1502,12 +1508,14 @@ fn run_scan_core(
     }
 
     let silent_large_batch = live.as_ref().is_some_and(|ctx| ctx.silent);
+    let plan_now = Instant::now();
     plan_transcript_provider(
         TaskKind::Claude,
         claude_disc,
         scan_since_ms,
         silent_large_batch,
         now_ms,
+        plan_now,
         &state.entries,
         &state.failed_file_fingerprints,
         &mut tracks,
@@ -1521,6 +1529,7 @@ fn run_scan_core(
         scan_since_ms,
         silent_large_batch,
         now_ms,
+        plan_now,
         &state.entries,
         &state.failed_file_fingerprints,
         &mut tracks,
@@ -1534,6 +1543,7 @@ fn run_scan_core(
         scan_since_ms,
         silent_large_batch,
         now_ms,
+        plan_now,
         &state.entries,
         &state.failed_file_fingerprints,
         &mut tracks,
@@ -1547,6 +1557,7 @@ fn run_scan_core(
         scan_since_ms,
         silent_large_batch,
         now_ms,
+        plan_now,
         &state.entries,
         &state.failed_file_fingerprints,
         &mut tracks,
@@ -1560,6 +1571,7 @@ fn run_scan_core(
         scan_since_ms,
         silent_large_batch,
         now_ms,
+        plan_now,
         &state.entries,
         &state.failed_file_fingerprints,
         &mut tracks,
@@ -1589,10 +1601,14 @@ fn run_scan_core(
             if unchanged {
                 cached_hits += 1;
             } else if silent_large_batch
-                && state
-                    .failed_file_fingerprints
-                    .get(&key)
-                    .is_some_and(|(fs, fm, ffp)| *fs == size && *fm == mtime && *ffp == fp)
+                && is_failed_file_backed_off(
+                    &state.failed_file_fingerprints,
+                    &key,
+                    size,
+                    mtime,
+                    &fp,
+                    plan_now,
+                )
             {
                 track.had_error = true;
             } else {
@@ -1637,10 +1653,14 @@ fn run_scan_core(
             if unchanged {
                 cached_hits += 1;
             } else if silent_large_batch
-                && state
-                    .failed_file_fingerprints
-                    .get(&key)
-                    .is_some_and(|(fs, fm, ffp)| *fs == size && *fm == mtime && *ffp == fp)
+                && is_failed_file_backed_off(
+                    &state.failed_file_fingerprints,
+                    &key,
+                    size,
+                    mtime,
+                    &fp,
+                    plan_now,
+                )
             {
                 track.had_error = true;
             } else {
@@ -1678,10 +1698,14 @@ fn run_scan_core(
             if unchanged {
                 cached_hits += 1;
             } else if silent_large_batch
-                && state
-                    .failed_file_fingerprints
-                    .get(&key)
-                    .is_some_and(|(fs, fm, ffp)| *fs == size && *fm == mtime && *ffp == fp)
+                && is_failed_file_backed_off(
+                    &state.failed_file_fingerprints,
+                    &key,
+                    size,
+                    mtime,
+                    &fp,
+                    plan_now,
+                )
             {
                 track.had_error = true;
             } else {
@@ -1979,12 +2003,24 @@ fn run_scan_core(
                 state.failed_file_fingerprints.remove(&outcome.key);
                 track.files_scanned = track.files_scanned.saturating_sub(1);
             } else if outcome.had_error {
+                let now_inst = Instant::now();
+                let next_backoff = state
+                    .failed_file_fingerprints
+                    .get(&outcome.key)
+                    .filter(|(fs, fm, ffp, _, _)| {
+                        *fs == outcome.file_size
+                            && *fm == outcome.mtime_ms
+                            && *ffp == outcome.fingerprint
+                    })
+                    .map_or(60u64, |(_, _, _, _, prev)| prev.saturating_mul(2).min(900));
                 state.failed_file_fingerprints.insert(
                     outcome.key.clone(),
                     (
                         outcome.file_size,
                         outcome.mtime_ms,
                         outcome.fingerprint.clone(),
+                        now_inst + Duration::from_secs(next_backoff),
+                        next_backoff,
                     ),
                 );
                 track.had_error = true;
@@ -2270,6 +2306,19 @@ fn same_unix_file_id(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
+fn is_failed_file_backed_off(
+    failed_fps: &HashMap<String, (u64, i64, Option<String>, Instant, u64)>,
+    key: &str,
+    size: u64,
+    mtime: i64,
+    fp: &Option<String>,
+    now: Instant,
+) -> bool {
+    failed_fps.get(key).is_some_and(|(fs, fm, ffp, until, _)| {
+        *fs == size && *fm == mtime && ffp == fp && now < *until
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_transcript_provider(
     kind: TaskKind,
@@ -2277,8 +2326,9 @@ fn plan_transcript_provider(
     scan_since_ms: i64,
     silent_large_batch: bool,
     now_ms: i64,
+    plan_now: Instant,
     entries: &HashMap<String, CachedFileEntry>,
-    failed_fps: &HashMap<String, (u64, i64, Option<String>)>,
+    failed_fps: &HashMap<String, (u64, i64, Option<String>, Instant, u64)>,
     tracks: &mut HashMap<UsageProviderKind, ProviderTrack>,
     work_items: &mut Vec<WorkItem>,
     cached_hits: &mut usize,
@@ -2342,9 +2392,7 @@ fn plan_transcript_provider(
         }
 
         if silent_large_batch
-            && failed_fps
-                .get(&key)
-                .is_some_and(|(fs, fm, ffp)| *fs == size && *fm == mtime && *ffp == fp)
+            && is_failed_file_backed_off(failed_fps, &key, size, mtime, &fp, plan_now)
         {
             track.had_error = true;
             continue;
@@ -2691,9 +2739,8 @@ fn apply_outcome(
     let file_size = outcome.file_size.max(outcome.next_offset);
     let provider = outcome.kind.provider();
     let key = outcome.key;
-    if !outcome.reset_occurred
-        && let Some(existing) = entries.get_mut(&key)
-    {
+    if !outcome.reset_occurred {
+        let existing = entries.get_mut(&key)?;
         if existing.next_offset != outcome.resume_offset {
             return None;
         }
@@ -2982,29 +3029,19 @@ fn assemble_all_records(
                 }
             }
             UsageProviderKind::OpenCode => {
-                let is_json = entry.key.ends_with(".json");
                 for rec in &entry.records {
                     if since_ms > 0 && rec.timestamp_ms < since_ms {
                         continue;
                     }
-                    if is_json
-                        && !oc_suppressed_ids.is_empty()
+                    if !oc_suppressed_ids.is_empty()
                         && let Some(dk) = rec.dedupe_key.as_deref()
+                        && !dk.contains('\x1f')
                         && let Some(msg_id) = dk.strip_prefix("opencode:")
                         && oc_suppressed_ids.contains(msg_id)
                     {
                         continue;
                     }
-                    if !is_json
-                        && let Some(dk) = rec.dedupe_key.as_deref()
-                        && let Some((canon, _)) = dk.split_once('\x1f')
-                    {
-                        let mut cleaned = rec.clone();
-                        cleaned.dedupe_key = Some(Arc::from(canon));
-                        all_records.push(cleaned);
-                    } else {
-                        all_records.push(rec.clone());
-                    }
+                    all_records.push(rec.clone());
                 }
             }
             _ => {
@@ -6215,12 +6252,93 @@ mod tests {
                 ..mk_entry("/oc/storage/message/m-child-copy.json", now_ms, now_ms, 0)
             },
         );
+        oc_entries.insert(
+            "/oc/opencode-beta.db".to_string(),
+            CachedFileEntry {
+                provider: UsageProviderKind::OpenCode,
+                records: vec![UsageRecord {
+                    provider: UsageProviderKind::OpenCode,
+                    timestamp_ms: now_ms - 400,
+                    model: "claude-sonnet-4-6".into(),
+                    rate_model: None,
+                    session_id: "child-1".into(),
+                    project: None,
+                    totals: UsageTokenTotals {
+                        uncached_input_tokens: 100,
+                        cached_input_tokens: 0,
+                        cache_creation_tokens: 0,
+                        output_tokens: 20,
+                        reasoning_tokens: 0,
+                    },
+                    cache_creation_1h_tokens: 0,
+                    reported_cost_usd: None,
+                    speed: UsageSpeed::Standard,
+                    dedupe_key: Some("opencode:m-child-copy".into()),
+                }],
+                ..mk_entry("/oc/opencode-beta.db", now_ms, now_ms, 0)
+            },
+        );
         let oc_assembled = assemble_all_records(&oc_entries, 0);
         assert_eq!(oc_assembled.len(), 1);
         assert_eq!(
             oc_assembled[0].dedupe_key.as_deref(),
-            Some("opencode:m-parent")
+            Some("opencode:m-parent\x1fm-child-copy")
         );
+
+        let mut missing_resume_entries = HashMap::new();
+        let resumed_orphan = WorkerOutcome {
+            kind: TaskKind::Claude,
+            key: "/missing/resumed.jsonl".into(),
+            file_size: 200,
+            mtime_ms: now_ms,
+            resume_offset: 100,
+            next_offset: 200,
+            guard_hash: Some(0x1111),
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            delta_records: vec![
+                mk_entry("/missing/resumed.jsonl", now_ms, now_ms, 50)
+                    .records
+                    .remove(0),
+            ],
+            oversized_lines: 0,
+            reset_occurred: false,
+            had_error: false,
+            vanished: false,
+        };
+        assert!(apply_outcome(&mut missing_resume_entries, resumed_orphan, 0, now_ms).is_none());
+        assert!(missing_resume_entries.is_empty());
+
+        let mut failed_map = HashMap::new();
+        let t0 = Instant::now();
+        failed_map.insert(
+            "/fail.db".to_string(),
+            (
+                10u64,
+                now_ms,
+                Some("fp".into()),
+                t0 + Duration::from_secs(60),
+                60u64,
+            ),
+        );
+        assert!(is_failed_file_backed_off(
+            &failed_map,
+            "/fail.db",
+            10,
+            now_ms,
+            &Some("fp".into()),
+            t0
+        ));
+        assert!(!is_failed_file_backed_off(
+            &failed_map,
+            "/fail.db",
+            10,
+            now_ms,
+            &Some("fp".into()),
+            t0 + Duration::from_secs(61)
+        ));
 
         let mut ag_entries = HashMap::new();
         let ag_key = "/ag/db.vscdb".to_string();

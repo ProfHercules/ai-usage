@@ -487,7 +487,10 @@ impl AppSettings {
             .is_ok()
     }
 
-    fn acquire_settings_lock(target: &std::path::Path) -> std::io::Result<fs::File> {
+    fn acquire_settings_lock(
+        target: &std::path::Path,
+        timeout_ms: u64,
+    ) -> std::io::Result<fs::File> {
         if let Some(parent) = target.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -498,7 +501,7 @@ impl AppSettings {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(file),
@@ -627,7 +630,7 @@ impl AppSettings {
             return parsed;
         }
 
-        let Ok(_lock) = Self::acquire_settings_lock(&target) else {
+        let Ok(_lock) = Self::acquire_settings_lock(&target, 150) else {
             let mut s = match std::str::from_utf8(&bytes) {
                 Ok(raw) => Self::recover_fields_from_json(raw),
                 Err(_) => Self::default(),
@@ -832,6 +835,13 @@ impl AppSettings {
         self.try_update_and_save_to(&settings_path(), apply)
     }
 
+    pub fn try_update_and_save_status<E>(
+        &mut self,
+        apply: impl FnOnce(&mut Self) -> Result<(), E>,
+    ) -> Result<SettingsSaveStatus, E> {
+        self.try_update_and_save_status_to(&settings_path(), apply)
+    }
+
     pub fn update_and_save_to(
         &mut self,
         path: &std::path::Path,
@@ -849,9 +859,17 @@ impl AppSettings {
         path: &std::path::Path,
         apply: impl FnOnce(&mut Self) -> Result<(), E>,
     ) -> Result<bool, E> {
+        Ok(self.try_update_and_save_status_to(path, apply)?.persisted())
+    }
+
+    pub fn try_update_and_save_status_to<E>(
+        &mut self,
+        path: &std::path::Path,
+        apply: impl FnOnce(&mut Self) -> Result<(), E>,
+    ) -> Result<SettingsSaveStatus, E> {
         let target = Self::resolve_write_target(path);
-        let Ok(_lock) = Self::acquire_settings_lock(&target) else {
-            return Ok(false);
+        let Ok(_lock) = Self::acquire_settings_lock(&target, 1500) else {
+            return Ok(SettingsSaveStatus::Failed);
         };
         let mut candidate = match fs::read(&target) {
             Ok(bytes) => {
@@ -862,7 +880,7 @@ impl AppSettings {
                     parsed
                 } else {
                     if !Self::write_corrupt_backup(&target, &bytes) {
-                        return Ok(false);
+                        return Ok(SettingsSaveStatus::Failed);
                     }
                     let mut recovered = match std::str::from_utf8(&bytes) {
                         Ok(raw) => Self::recover_fields_from_json(raw),
@@ -875,27 +893,30 @@ impl AppSettings {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 self.clone_with_guard(SAVE_GUARD_OPEN)
             }
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(SettingsSaveStatus::Failed),
         };
         apply(&mut candidate)?;
         candidate.sanitize();
-        if candidate.save_to_unlocked(&target) {
+        let status = candidate.save_to_unlocked_status(&target);
+        if status.persisted() {
             *self = candidate;
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        Ok(status)
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> bool {
         let target = Self::resolve_write_target(path);
-        let Ok(_lock) = Self::acquire_settings_lock(&target) else {
+        let Ok(_lock) = Self::acquire_settings_lock(&target, 1500) else {
             return false;
         };
-        self.save_to_unlocked(&target)
+        self.save_to_unlocked_status(&target).persisted()
     }
 
     fn save_to_unlocked(&self, target: &std::path::Path) -> bool {
+        self.save_to_unlocked_status(target).persisted()
+    }
+
+    fn save_to_unlocked_status(&self, target: &std::path::Path) -> SettingsSaveStatus {
         match self
             .save_guard_state
             .load(std::sync::atomic::Ordering::Acquire)
@@ -905,11 +926,11 @@ impl AppSettings {
                 match fs::read(target) {
                     Ok(existing) => {
                         if !Self::write_corrupt_backup(target, &existing) {
-                            return false;
+                            return SettingsSaveStatus::Failed;
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return false,
+                    Err(_) => return SettingsSaveStatus::Failed,
                 }
                 self.save_guard_state
                     .store(SAVE_GUARD_OPEN, std::sync::atomic::Ordering::Release);
@@ -919,7 +940,7 @@ impl AppSettings {
                     self.save_guard_state
                         .store(SAVE_GUARD_OPEN, std::sync::atomic::Ordering::Release);
                 }
-                _ => return false,
+                _ => return SettingsSaveStatus::Failed,
             },
         }
         let mut sanitized = self.clone();
@@ -928,7 +949,7 @@ impl AppSettings {
             let _ = fs::create_dir_all(parent);
         }
         let Ok(json) = serde_json::to_string_pretty(&sanitized) else {
-            return false;
+            return SettingsSaveStatus::Failed;
         };
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -941,14 +962,30 @@ impl AppSettings {
         if wrote.is_ok() {
             if fs::rename(&tmp, target).is_err() {
                 let _ = fs::remove_file(&tmp);
-                return false;
+                return SettingsSaveStatus::Failed;
             }
-            let _ = Self::sync_parent_dir(target);
-            true
+            if Self::sync_parent_dir(target) {
+                SettingsSaveStatus::Saved
+            } else {
+                SettingsSaveStatus::SavedWithoutDirSync
+            }
         } else {
             let _ = fs::remove_file(&tmp);
-            false
+            SettingsSaveStatus::Failed
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSaveStatus {
+    Saved,
+    SavedWithoutDirSync,
+    Failed,
+}
+
+impl SettingsSaveStatus {
+    pub fn persisted(self) -> bool {
+        !matches!(self, Self::Failed)
     }
 }
 
@@ -1630,7 +1667,7 @@ mod tests {
             fs::create_dir_all(&race_dir).unwrap();
             let race_path = race_dir.join("settings.json");
             fs::write(&race_path, b"{corrupt").unwrap();
-            let lock_guard = AppSettings::acquire_settings_lock(&race_path).unwrap();
+            let lock_guard = AppSettings::acquire_settings_lock(&race_path, 1500).unwrap();
             let race_p = race_path.clone();
             let loader = std::thread::spawn(move || AppSettings::load_from(&race_p));
             std::thread::sleep(std::time::Duration::from_millis(40));

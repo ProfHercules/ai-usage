@@ -309,6 +309,7 @@ pub fn aggregate_records(
         (cmin, cmax)
     };
 
+    const _: () = assert!(UsageProviderKind::LOCAL_SCANNED.len() <= 8);
     let has_bounds = coarse_min_ms != i64::MIN || coarse_max_ms != i64::MAX;
     let mut oc_alias_to_canon: FxHashMap<&str, &str> = FxHashMap::default();
     let mut in_win_total = 0usize;
@@ -324,7 +325,14 @@ pub fn aggregate_records(
             if let Some(canon) = parts.next() {
                 for alias_id in parts {
                     if !alias_id.is_empty() {
-                        oc_alias_to_canon.entry(alias_id).or_insert(canon);
+                        oc_alias_to_canon
+                            .entry(alias_id)
+                            .and_modify(|e| {
+                                if canon < *e {
+                                    *e = canon;
+                                }
+                            })
+                            .or_insert(canon);
                     }
                 }
             }
@@ -353,14 +361,29 @@ pub fn aggregate_records(
         aliases: &FxHashMap<&'a str, &'a str>,
     ) -> &'a str {
         if prov == UsageProviderKind::OpenCode {
-            let base = raw_key.split('\x1f').next().unwrap_or(raw_key);
-            if !aliases.is_empty()
-                && let Some(id) = base.strip_prefix("opencode:")
-                && let Some(&canon) = aliases.get(id)
-            {
-                return canon;
+            let mut cur = raw_key.split('\x1f').next().unwrap_or(raw_key);
+            if !aliases.is_empty() {
+                let mut best = cur;
+                for _ in 0..32 {
+                    let Some(id) = cur.strip_prefix("opencode:") else {
+                        break;
+                    };
+                    let Some(&next) = aliases.get(id) else {
+                        break;
+                    };
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                    if cur < best {
+                        best = cur;
+                    }
+                    if cur == raw_key.split('\x1f').next().unwrap_or(raw_key) {
+                        return best;
+                    }
+                }
             }
-            base
+            cur
         } else {
             raw_key
         }

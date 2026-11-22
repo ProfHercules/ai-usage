@@ -674,7 +674,6 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             preds.join(" AND ")
         );
 
-        const MAX_ABSORBED_FORK_IDS: usize = 64;
         let absorb_opencode_key = |target: &mut UsageRecord, absorbed: Option<&str>| {
             let Some(src) = absorbed else {
                 return;
@@ -683,11 +682,7 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
                 return;
             };
             let mut dst = dst_arc.to_string();
-            let mut count = dst.split('\x1f').count().saturating_sub(1);
             for (idx, part) in src.split('\x1f').enumerate() {
-                if count >= MAX_ABSORBED_FORK_IDS {
-                    break;
-                }
                 let id = if idx == 0 {
                     part.strip_prefix("opencode:").unwrap_or(part)
                 } else {
@@ -707,7 +702,6 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
                 if !already {
                     dst.push('\x1f');
                     dst.push_str(id);
-                    count += 1;
                 }
             }
             target.dedupe_key = Some(dst.into());

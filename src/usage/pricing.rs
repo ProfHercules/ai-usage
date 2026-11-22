@@ -578,8 +578,74 @@ impl RateTable {
     }
 
     pub fn merge_fallback(mut self, fallback: RateTable) -> Self {
-        for (k, v) in fallback.entries {
-            self.entries.entry(k).or_insert(v);
+        let inherit_speed =
+            |dst_std: TokenRates, fb_std: TokenRates, fb_sp: TokenRates| -> TokenRates {
+                let ratio = if fb_std.input_cost_per_token > 0.0
+                    && fb_sp.input_cost_per_token.is_finite()
+                {
+                    Some(fb_sp.input_cost_per_token / fb_std.input_cost_per_token)
+                } else if fb_std.output_cost_per_token > 0.0
+                    && fb_sp.output_cost_per_token.is_finite()
+                {
+                    Some(fb_sp.output_cost_per_token / fb_std.output_cost_per_token)
+                } else {
+                    None
+                };
+                ratio
+                    .and_then(|r| scale_token_rates(dst_std, r))
+                    .unwrap_or(fb_sp)
+            };
+        for (k, fb) in fallback.entries {
+            match self.entries.entry(k) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(fb);
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let dst = slot.get_mut();
+                    if dst.speeds.fast.is_none()
+                        && let Some(fb_fast) = fb.speeds.fast
+                    {
+                        dst.speeds.fast = Some(inherit_speed(
+                            dst.speeds.standard,
+                            fb.speeds.standard,
+                            fb_fast,
+                        ));
+                        for tier in &mut dst.context_tiers {
+                            if tier.rate.fast.is_none() {
+                                let (fb_t_std, fb_t_fast) = fb
+                                    .context_tiers
+                                    .iter()
+                                    .find(|t| t.threshold_tokens == tier.threshold_tokens)
+                                    .and_then(|t| t.rate.fast.map(|f| (t.rate.standard, f)))
+                                    .unwrap_or((fb.speeds.standard, fb_fast));
+                                tier.rate.fast =
+                                    Some(inherit_speed(tier.rate.standard, fb_t_std, fb_t_fast));
+                            }
+                        }
+                    }
+                    if dst.speeds.ultrafast.is_none()
+                        && let Some(fb_uf) = fb.speeds.ultrafast
+                    {
+                        dst.speeds.ultrafast = Some(inherit_speed(
+                            dst.speeds.standard,
+                            fb.speeds.standard,
+                            fb_uf,
+                        ));
+                        for tier in &mut dst.context_tiers {
+                            if tier.rate.ultrafast.is_none() {
+                                let (fb_t_std, fb_t_uf) = fb
+                                    .context_tiers
+                                    .iter()
+                                    .find(|t| t.threshold_tokens == tier.threshold_tokens)
+                                    .and_then(|t| t.rate.ultrafast.map(|f| (t.rate.standard, f)))
+                                    .unwrap_or((fb.speeds.standard, fb_uf));
+                                tier.rate.ultrafast =
+                                    Some(inherit_speed(tier.rate.standard, fb_t_std, fb_t_uf));
+                            }
+                        }
+                    }
+                }
+            }
         }
         self
     }
@@ -1982,5 +2048,25 @@ mod tests {
                 .abs()
                 < 1e-6
         );
+
+        let catalog_std_only = json!({
+            "claude-opus-4-6": {
+                "input_cost_per_token": 0.000005,
+                "output_cost_per_token": 0.000025,
+                "cache_read_input_token_cost": 0.0000005,
+                "cache_creation_input_token_cost": 0.00000625,
+                "input_cost_per_token_above_200k_tokens": 0.00001,
+                "output_cost_per_token_above_200k_tokens": 0.0000375
+            }
+        });
+        let merged = RateTable::parse_litellm_json(&catalog_std_only)
+            .merge_fallback(RateTable::built_in_fallback());
+        let merged_fast_base = price_usage(&merged, &mk(200_000, UsageSpeed::Fast), None);
+        assert!((merged_fast_base.cost_usd - 21.0).abs() < 1e-6);
+        assert!((merged_fast_base.speed_premium_usd - 17.5).abs() < 1e-6);
+        let merged_std_tier = price_usage(&merged, &mk(200_001, UsageSpeed::Standard), None);
+        let merged_fast_tier = price_usage(&merged, &mk(200_001, UsageSpeed::Fast), None);
+        assert!((merged_fast_tier.cost_usd - merged_std_tier.cost_usd * 6.0).abs() < 1e-6);
+        assert!(merged_fast_tier.speed_premium_usd > 20.0);
     }
 }

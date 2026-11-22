@@ -260,9 +260,17 @@ impl UsageApp {
                 self.settings.tray_display,
                 self.settings.theme,
             );
-            let saved = self.settings.try_update_and_save(apply)?;
+            let status = self.settings.try_update_and_save_status(apply)?;
+            let saved = status.persisted();
             if saved {
-                self.settings_save_error = None;
+                self.settings_save_error = match status {
+                    crate::usage::settings::SettingsSaveStatus::Saved => None,
+                    crate::usage::settings::SettingsSaveStatus::SavedWithoutDirSync => Some(
+                        "Saved settings.json, but directory sync failed — durability not guaranteed."
+                            .to_string(),
+                    ),
+                    crate::usage::settings::SettingsSaveStatus::Failed => unreachable!(),
+                };
                 if (self.settings.auto_refresh != prev_auto_refresh
                     || self.settings.retention_days != prev_retention)
                     && let Some(ref scanner) = self.scanner
