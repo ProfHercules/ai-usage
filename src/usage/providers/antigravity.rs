@@ -618,7 +618,9 @@ fn read_database(
         let cols = table_columns(&tx, "trajectory_metadata_blob")?;
         if cols.contains("data") {
             let mut stmt = tx
-                .prepare("SELECT data FROM trajectory_metadata_blob WHERE data IS NOT NULL LIMIT 4")
+                .prepare(
+                    "SELECT data FROM trajectory_metadata_blob WHERE data IS NOT NULL ORDER BY rowid ASC LIMIT 4",
+                )
                 .map_err(|e| e.to_string())?;
             let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
@@ -715,6 +717,16 @@ fn read_database(
                 }
                 if let Some(ref k7) = usage.key_7 {
                     keys.push(format!("antigravity:7:{k7}"));
+                }
+                if keys.is_empty() {
+                    keys.push(format!(
+                        "antigravity:slot:{session_id}:{idx}:{usage_idx}:{model_id}:{}:{}:{}:{}:{}",
+                        totals.uncached_input_tokens,
+                        totals.cached_input_tokens,
+                        totals.cache_creation_tokens,
+                        totals.output_tokens,
+                        totals.reasoning_tokens
+                    ));
                 }
                 let dedupe_key = keys.first().cloned().unwrap_or_else(|| {
                     format!("antigravity:{session_id}:{source_name}:{index}:{usage_idx}")
@@ -1462,6 +1474,34 @@ mod tests {
                 .keys
                 .contains(&"antigravity:11:req-old-1".to_string())
         );
+
+        let nokey_db = dir.join("nokey_dedupe.db");
+        {
+            let conn = Connection::open(&nokey_db).unwrap();
+            conn.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)", [])
+                .unwrap();
+            conn.execute("CREATE TABLE steps (idx INTEGER, metadata BLOB)", [])
+                .unwrap();
+            let mut usage = Vec::new();
+            encode_field_varint(1, 1417, &mut usage);
+            encode_field_varint(2, 700, &mut usage);
+            encode_field_varint(3, 150, &mut usage);
+            let mut gen_inner = Vec::new();
+            encode_field_bytes(4, &usage, &mut gen_inner);
+            encode_field_bytes(19, b"gemini-4-neon", &mut gen_inner);
+            let mut gen_root = Vec::new();
+            encode_field_bytes(1, &gen_inner, &mut gen_root);
+            let mut step_root = Vec::new();
+            encode_field_bytes(9, &usage, &mut step_root);
+            conn.execute("INSERT INTO gen_metadata VALUES (3, ?1)", [&gen_root])
+                .unwrap();
+            conn.execute("INSERT INTO steps VALUES (3, ?1)", [&step_root])
+                .unwrap();
+        }
+        let nokey_unit =
+            read_database(&nokey_db, "nokey-sess", Some(today_ms)).expect("read nokey db");
+        assert_eq!(nokey_unit.candidates.len(), 1);
+        assert_eq!(nokey_unit.candidates[0].record.totals.total_tokens(), 850);
 
         let _ = fs::remove_dir_all(&dir);
     }

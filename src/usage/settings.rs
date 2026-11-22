@@ -258,6 +258,8 @@ pub struct AppSettings {
     pub auto_refresh: AutoRefreshInterval,
     #[serde(default)]
     pub menu_bar_only: bool,
+    #[serde(flatten)]
+    extra_fields: BTreeMap<String, serde_json::Value>,
     #[serde(skip)]
     save_guard_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
@@ -331,6 +333,7 @@ impl Default for AppSettings {
             tray_display: TrayDisplayMode::default(),
             auto_refresh: AutoRefreshInterval::default(),
             menu_bar_only: false,
+            extra_fields: BTreeMap::new(),
             save_guard_state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
                 SAVE_GUARD_OPEN,
             )),
@@ -689,6 +692,32 @@ impl AppSettings {
             parse_field("menu_bar_only").and_then(|v| serde_json::from_value::<bool>(v).ok())
         {
             s.menu_bar_only = v;
+        }
+        const KNOWN_KEYS: &[&str] = &[
+            "settings_version",
+            "theme",
+            "ui_scale",
+            "metric",
+            "chart_mode",
+            "window",
+            "custom_since_day",
+            "custom_until_day",
+            "breakdown",
+            "selected_projects",
+            "selected_project",
+            "hidden_providers",
+            "price_overrides",
+            "model_aliases",
+            "retention_days",
+            "window_placement",
+            "tray_display",
+            "auto_refresh",
+            "menu_bar_only",
+        ];
+        for (k, v) in map {
+            if !KNOWN_KEYS.contains(&k.as_str()) {
+                s.extra_fields.insert(k, v);
+            }
         }
         s
     }
@@ -1305,6 +1334,23 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("corrupt-"))
             .any(|e| fs::read(e.path()).ok().as_deref() == Some(newest_bad.as_slice()));
         assert!(newest_preserved);
+
+        let future_dir = dir.join("future_fields");
+        fs::create_dir_all(&future_dir).unwrap();
+        let future_path = future_dir.join("settings.json");
+        fs::write(
+            &future_path,
+            r#"{"settings_version":3,"ui_scale":1.2,"future_feature_flag":{"enabled":true,"threshold":42}}"#,
+        )
+        .unwrap();
+        let future_loaded = AppSettings::load_from(&future_path);
+        assert_eq!(future_loaded.settings_version, 3);
+        future_loaded.save_to(&future_path);
+        let resaved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&future_path).unwrap()).unwrap();
+        assert_eq!(resaved["settings_version"], 3);
+        assert_eq!(resaved["future_feature_flag"]["enabled"], true);
+        assert_eq!(resaved["future_feature_flag"]["threshold"], 42);
 
         let _ = fs::remove_dir_all(&dir);
     }

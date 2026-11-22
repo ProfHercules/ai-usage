@@ -10,8 +10,8 @@ use rune::Waker;
 
 use super::aggregate::{aggregate_records, merge_buckets, resolve_model_aliases};
 use super::cache::{
-    CachedFileEntry, UsageSqlCache, is_corrupt_sqlite_error, retention_cutoff_ms,
-    usage_cache_db_path,
+    CachedFileEntry, OpenRecoveryOutcome, UsageSqlCache, is_corrupt_sqlite_error,
+    is_db_moved_error, retention_cutoff_ms, usage_cache_db_path,
 };
 use super::format::{
     DAY_MS, enumerate_days, enumerate_hour_starts, enumerate_months, enumerate_weeks,
@@ -155,6 +155,7 @@ fn merge_completed_meta(
     if let Some(p) = prev {
         next.scan_id = p.scan_id.max(next.scan_id);
         next.silent = p.silent && next.silent;
+        next.scanned_at_ms = p.scanned_at_ms.max(next.scanned_at_ms);
     }
     next
 }
@@ -214,7 +215,9 @@ fn spawn_compute_worker_with(
                         records = recs;
                         records_changed = true;
                         need_recompute = true;
-                        now_ms_override = Some(scanned_at_ms);
+                        if scanned_at_ms > 0 {
+                            now_ms_override = Some(scanned_at_ms);
+                        }
                         completed_meta = Some(merge_completed_meta(
                             completed_meta.take(),
                             ScanCompletedMeta {
@@ -449,6 +452,7 @@ struct WorkerOutcome {
     oversized_lines: u64,
     reset_occurred: bool,
     had_error: bool,
+    vanished: bool,
 }
 
 #[derive(Default)]
@@ -560,6 +564,7 @@ pub struct PersistentScannerState {
     next_non_ag_expiry_ms: Option<i64>,
     rates_disk_loaded: bool,
     rates_fetch_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    pending_force_rates: Arc<std::sync::atomic::AtomicBool>,
     last_rates_attempt_at: Option<Instant>,
     last_rates_success_ms: Arc<AtomicI64>,
 }
@@ -586,9 +591,11 @@ impl PersistentScannerState {
         for k in self.entries.keys() {
             self.pending_dirty_keys.insert(k.clone());
         }
-        if let Ok(rebuilt) = UsageSqlCache::reset_and_open(cache_path) {
+        let snapshot: Vec<CachedFileEntry> = self.entries.values().cloned().collect();
+        if let Ok(rebuilt) = UsageSqlCache::reset_and_open_with_entries(cache_path, &snapshot) {
             self.sql_cache = Some(rebuilt);
             self.pending_cache_reset = false;
+            self.pending_dirty_keys.clear();
         }
     }
 
@@ -601,6 +608,11 @@ impl PersistentScannerState {
                 Ok(()) => self.pending_purge_rowids.clear(),
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     self.recover_corrupt_cache(cache_path);
+                    return self.sql_cache.is_some();
+                }
+                Err(err) if is_db_moved_error(&err) => {
+                    self.sql_cache = None;
+                    return false;
                 }
                 Err(_) => return false,
             }
@@ -610,20 +622,17 @@ impl PersistentScannerState {
         }
         let keys: Vec<String> = self.pending_dirty_keys.iter().cloned().collect();
         if let Some(ref mut cache) = self.sql_cache {
-            match cache.upsert_keys(&keys, &self.entries) {
+            match cache.upsert_keys_checked(&keys, &mut self.entries) {
                 Ok(()) => {
                     self.pending_dirty_keys.clear();
                     true
                 }
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     self.recover_corrupt_cache(cache_path);
-                    let all_keys: Vec<String> = self.pending_dirty_keys.iter().cloned().collect();
-                    if let Some(ref mut rebuilt) = self.sql_cache
-                        && rebuilt.upsert_keys(&all_keys, &self.entries).is_ok()
-                    {
-                        self.pending_dirty_keys.clear();
-                        return true;
-                    }
+                    self.sql_cache.is_some()
+                }
+                Err(err) if is_db_moved_error(&err) => {
+                    self.sql_cache = None;
                     false
                 }
                 Err(_) => false,
@@ -732,22 +741,29 @@ pub fn spawn_background_scanner(
                     } else {
                         backoff_elapsed
                     };
-                    if (fetch_rates || cooldown_elapsed)
-                        && state
+                    let want_force =
+                        fetch_rates || state.pending_force_rates.load(Ordering::Acquire);
+                    if want_force || cooldown_elapsed {
+                        if state
                             .rates_fetch_in_flight
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                             .is_ok()
-                    {
-                        let send_disk_cache = !state.rates_disk_loaded;
-                        state.rates_disk_loaded = true;
-                        state.last_rates_attempt_at = Some(Instant::now());
-                        spawn_rates_loader(
-                            worker_tx.clone(),
-                            Arc::clone(&state.last_rates_success_ms),
-                            Arc::clone(&state.rates_fetch_in_flight),
-                            fetch_rates,
-                            send_disk_cache,
-                        );
+                        {
+                            state.pending_force_rates.store(false, Ordering::Release);
+                            let send_disk_cache = !state.rates_disk_loaded;
+                            state.rates_disk_loaded = true;
+                            state.last_rates_attempt_at = Some(Instant::now());
+                            spawn_rates_loader(
+                                worker_tx.clone(),
+                                Arc::clone(&state.last_rates_success_ms),
+                                Arc::clone(&state.rates_fetch_in_flight),
+                                Arc::clone(&state.pending_force_rates),
+                                want_force,
+                                send_disk_cache,
+                            );
+                        } else if fetch_rates {
+                            state.pending_force_rates.store(true, Ordering::Release);
+                        }
                     }
                     let scan_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         run_scan_cycle(
@@ -762,7 +778,6 @@ pub fn spawn_background_scanner(
                         );
                     }));
                     if scan_res.is_err() {
-                        let done_ms = chrono::Utc::now().timestamp_millis();
                         if let Ok(mut mb) = mailbox.lock() {
                             mb.completed = Some(merge_completed_meta(
                                 mb.completed.take(),
@@ -770,7 +785,7 @@ pub fn spawn_background_scanner(
                                     scan_id,
                                     statuses: state.last_statuses.clone(),
                                     silent,
-                                    scanned_at_ms: done_ms,
+                                    scanned_at_ms: 0,
                                 },
                             ));
                             mb.dirty = true;
@@ -794,33 +809,64 @@ fn spawn_rates_loader(
     tx_rates: mpsc::Sender<WorkerMsg>,
     last_success_ms: Arc<AtomicI64>,
     in_flight: Arc<std::sync::atomic::AtomicBool>,
-    force_remote: bool,
+    pending_force: Arc<std::sync::atomic::AtomicBool>,
+    mut force_remote: bool,
     send_disk_cache: bool,
 ) {
-    struct ClearOnDrop(Arc<std::sync::atomic::AtomicBool>);
+    struct ClearOnDrop {
+        flag: Arc<std::sync::atomic::AtomicBool>,
+        armed: bool,
+    }
     impl Drop for ClearOnDrop {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
+            if self.armed {
+                self.flag.store(false, Ordering::Release);
+            }
         }
     }
     let flag_for_thread = Arc::clone(&in_flight);
     if std::thread::Builder::new()
         .name("ai-usage-rates".into())
         .spawn(move || {
-            let _guard = ClearOnDrop(flag_for_thread);
+            let mut guard = ClearOnDrop {
+                flag: Arc::clone(&flag_for_thread),
+                armed: true,
+            };
             let (cached, fresh_mtime_ms) = load_cached_rates();
             if send_disk_cache {
                 let _ = tx_rates.send(WorkerMsg::Rates(Arc::new(cached)));
             }
-            if !force_remote && let Some(mtime_ms) = fresh_mtime_ms {
-                last_success_ms.store(mtime_ms, Ordering::Release);
-            } else if let Some(remote) = fetch_remote_rates() {
-                last_success_ms.store(chrono::Utc::now().timestamp_millis(), Ordering::Release);
-                let _ = tx_rates.send(WorkerMsg::Rates(Arc::new(remote)));
-            } else if let Some(mtime_ms) = fresh_mtime_ms
-                && last_success_ms.load(Ordering::Acquire) == 0
-            {
-                last_success_ms.store(mtime_ms, Ordering::Release);
+            loop {
+                if !force_remote && let Some(mtime_ms) = fresh_mtime_ms {
+                    last_success_ms.store(mtime_ms, Ordering::Release);
+                } else if let Some(remote) = fetch_remote_rates() {
+                    last_success_ms.store(chrono::Utc::now().timestamp_millis(), Ordering::Release);
+                    let _ = tx_rates.send(WorkerMsg::Rates(Arc::new(remote)));
+                } else if let Some(mtime_ms) = fresh_mtime_ms
+                    && last_success_ms.load(Ordering::Acquire) == 0
+                {
+                    last_success_ms.store(mtime_ms, Ordering::Release);
+                }
+                if pending_force.swap(false, Ordering::AcqRel) {
+                    force_remote = true;
+                    continue;
+                }
+                guard.armed = false;
+                flag_for_thread.store(false, Ordering::Release);
+                if pending_force.load(Ordering::Acquire)
+                    && flag_for_thread
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    guard.armed = true;
+                    if pending_force.swap(false, Ordering::AcqRel) {
+                        force_remote = true;
+                        continue;
+                    }
+                    guard.armed = false;
+                    flag_for_thread.store(false, Ordering::Release);
+                }
+                break;
             }
         })
         .is_err()
@@ -973,15 +1019,21 @@ fn run_scan_core(
 
     if state.pending_cache_reset {
         state.recover_corrupt_cache(cache_path);
-    } else if state.sql_cache.is_none()
-        && let Ok((cache, unsaved_salvaged)) =
-            UsageSqlCache::open_with_recovery_salvaged(cache_path)
-    {
-        for entry in unsaved_salvaged {
-            state.pending_dirty_keys.insert(entry.key.clone());
-            state.entries.entry(entry.key.clone()).or_insert(entry);
+    } else if state.sql_cache.is_none() {
+        match UsageSqlCache::open_with_recovery_salvaged(cache_path) {
+            Ok(OpenRecoveryOutcome::Opened(cache)) => {
+                state.sql_cache = Some(cache);
+            }
+            Ok(OpenRecoveryOutcome::FailedWithSalvaged(salvaged)) => {
+                for entry in salvaged {
+                    state.pending_dirty_keys.insert(entry.key.clone());
+                    state.entries.entry(entry.key.clone()).or_insert(entry);
+                }
+                state.cache_loaded = true;
+                state.pending_cache_reset = true;
+            }
+            Err(_) => {}
         }
-        state.sql_cache = Some(cache);
     }
 
     if !state.cache_loaded {
@@ -1004,6 +1056,9 @@ fn run_scan_core(
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     state.recover_corrupt_cache(cache_path);
                     state.cache_loaded = state.sql_cache.is_some();
+                }
+                Err(err) if is_db_moved_error(&err) => {
+                    state.sql_cache = None;
                 }
                 Err(_) => {}
             }
@@ -1250,7 +1305,9 @@ fn run_scan_core(
         && build_statuses(&tracks) == state.last_statuses
     {
         let done_ms = chrono::Utc::now().timestamp_millis();
-        ctx.last_refreshed_at_ms.store(done_ms, Ordering::Release);
+        if cached_hits > 0 || !tracks.values().any(|t| t.had_error) {
+            ctx.last_refreshed_at_ms.store(done_ms, Ordering::Release);
+        }
         if clock_rolled {
             state.last_emitted_day = today_day;
             state.last_emitted_minute_bucket = minute_bucket;
@@ -1311,7 +1368,9 @@ fn run_scan_core(
             completed += 1;
             let provider = outcome.kind.provider();
             let track = tracks.entry(provider).or_default();
-            if outcome.had_error {
+            if outcome.vanished {
+                track.files_scanned = track.files_scanned.saturating_sub(1);
+            } else if outcome.had_error {
                 track.had_error = true;
                 error_files += 1;
             } else {
@@ -1389,7 +1448,10 @@ fn run_scan_core(
             state.pending_ag_prune = true;
         } else if let Some(ref mut cache) = state.sql_cache {
             match cache.prune_expired(&mut state.entries, retention_days, now_ms) {
-                Ok(_) => {
+                Ok(outcome) => {
+                    for k in outcome.repaired_keys {
+                        state.pending_dirty_keys.insert(k);
+                    }
                     state.initial_prune_done = true;
                     state.pending_ag_prune = false;
                     state.last_pruned_day = today_day.clone();
@@ -1397,7 +1459,10 @@ fn run_scan_core(
                 }
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     state.recover_corrupt_cache(cache_path);
-                    let _ = state.flush_pending_dirty(cache_path);
+                }
+                Err(err) if is_db_moved_error(&err) => {
+                    state.sql_cache = None;
+                    state.pending_ag_prune = true;
                 }
                 Err(_) => {
                     state.pending_ag_prune = true;
@@ -1426,18 +1491,25 @@ fn run_scan_core(
     } else {
         now_ms
     };
+    let scan_failed_completely = (work_items_executed > 0 && error_files == work_items_executed)
+        || (work_items_executed == 0 && cached_hits == 0 && tracks.values().any(|t| t.had_error));
 
     state.has_completed_once = true;
     state.last_emitted_day = local_day_string(done_ms);
     state.last_emitted_minute_bucket = done_ms.div_euclid(60_000);
 
     if let Some(ctx) = live.take() {
-        ctx.last_refreshed_at_ms.store(done_ms, Ordering::Release);
+        let reported_at_ms = if scan_failed_completely {
+            0
+        } else {
+            ctx.last_refreshed_at_ms.store(done_ms, Ordering::Release);
+            done_ms
+        };
         let _ = ctx.worker_tx.send(WorkerMsg::ScanCompleted {
             scan_id: ctx.scan_id,
             records: Arc::new(all_records),
             statuses,
-            scanned_at_ms: done_ms,
+            scanned_at_ms: reported_at_ms,
             silent: ctx.silent,
         });
         return ScanCycleSummary {
@@ -1591,8 +1663,16 @@ fn execute_work_item(item: &WorkItem, scan_since_ms: i64) -> WorkerOutcome {
                 oversized_lines: 0,
                 reset_occurred: true,
                 had_error: false,
+                vanished: false,
             },
-            Err(_) => error_outcome(item),
+            Err(_) => {
+                if matches!(fs::symlink_metadata(&item.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    vanished_outcome(item)
+                } else {
+                    error_outcome(item)
+                }
+            }
         },
         TaskKind::OpenCodeDb => match read_opencode_db_records(&item.path, scan_since_ms) {
             Ok(records) => WorkerOutcome {
@@ -1610,8 +1690,16 @@ fn execute_work_item(item: &WorkItem, scan_since_ms: i64) -> WorkerOutcome {
                 oversized_lines: 0,
                 reset_occurred: true,
                 had_error: false,
+                vanished: false,
             },
-            Err(_) => error_outcome(item),
+            Err(_) => {
+                if matches!(fs::symlink_metadata(&item.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    vanished_outcome(item)
+                } else {
+                    error_outcome(item)
+                }
+            }
         },
         TaskKind::OpenCodeJson => match fs::read_to_string(&item.path) {
             Ok(raw) => {
@@ -1634,8 +1722,10 @@ fn execute_work_item(item: &WorkItem, scan_since_ms: i64) -> WorkerOutcome {
                     oversized_lines: 0,
                     reset_occurred: true,
                     had_error: false,
+                    vanished: false,
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vanished_outcome(item),
             Err(_) => error_outcome(item),
         },
     }
@@ -1671,7 +1761,9 @@ where
             oversized_lines: res.oversized_lines,
             reset_occurred: res.reset_occurred || item.resume_offset == 0,
             had_error: false,
+            vanished: false,
         },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vanished_outcome(item),
         Err(_) => error_outcome(item),
     }
 }
@@ -1732,7 +1824,9 @@ fn execute_codex_item(item: &WorkItem) -> WorkerOutcome {
             oversized_lines: res.oversized_lines,
             reset_occurred,
             had_error: false,
+            vanished: false,
         },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vanished_outcome(item),
         Err(_) => error_outcome(item),
     }
 }
@@ -1754,7 +1848,9 @@ fn execute_pi_item(item: &WorkItem) -> WorkerOutcome {
             oversized_lines: res.oversized_lines,
             reset_occurred,
             had_error: false,
+            vanished: false,
         },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vanished_outcome(item),
         Err(_) => error_outcome(item),
     }
 }
@@ -1775,6 +1871,27 @@ fn error_outcome(item: &WorkItem) -> WorkerOutcome {
         oversized_lines: 0,
         reset_occurred: false,
         had_error: true,
+        vanished: false,
+    }
+}
+
+fn vanished_outcome(item: &WorkItem) -> WorkerOutcome {
+    WorkerOutcome {
+        kind: item.kind,
+        key: item.key.clone(),
+        file_size: item.file_size,
+        mtime_ms: item.mtime_ms,
+        next_offset: item.resume_offset,
+        guard_hash: item.resume_guard,
+        fingerprint: item.fingerprint.clone(),
+        codex_state: None,
+        pi_state: None,
+        ag_unit: None,
+        delta_records: Vec::new(),
+        oversized_lines: 0,
+        reset_occurred: false,
+        had_error: false,
+        vanished: true,
     }
 }
 
@@ -1883,6 +2000,7 @@ fn assemble_all_records(
 
     let mut codex_dedup_by_key: HashMap<&str, (usize, u64)> = HashMap::new();
     let mut codex_exact_slots: HashMap<(CodexExactSig<'_>, usize), usize> = HashMap::new();
+    let mut pending_unkeyed_codex: Vec<(&UsageRecord, CodexExactSig<'_>, usize)> = Vec::new();
     let mut ag_units: Vec<&AntigravityDbCacheUnit> = Vec::new();
     for (_, entry) in ordered_entries {
         match entry.provider {
@@ -1929,30 +2047,15 @@ fn assemble_all_records(
                                 {
                                     all_records[*idx].project = rec.project.clone();
                                 }
-                                continue;
-                            }
-                            if let Some(&idx) = codex_exact_slots.get(&(sig, occ))
-                                && all_records[idx].dedupe_key.is_none()
-                            {
-                                all_records[idx].dedupe_key = Some(dk.into());
-                                if all_records[idx].project.is_none() && rec.project.is_some() {
-                                    all_records[idx].project = rec.project.clone();
-                                }
-                                codex_dedup_by_key.insert(dk, (idx, toks));
+                                codex_exact_slots.entry((sig, occ)).or_insert(*idx);
                                 continue;
                             }
                             let idx = all_records.len();
                             codex_dedup_by_key.insert(dk, (idx, toks));
                             codex_exact_slots.entry((sig, occ)).or_insert(idx);
                             all_records.push(rec.clone());
-                        } else if let Some(&idx) = codex_exact_slots.get(&(sig, occ)) {
-                            if all_records[idx].project.is_none() && rec.project.is_some() {
-                                all_records[idx].project = rec.project.clone();
-                            }
                         } else {
-                            let idx = all_records.len();
-                            codex_exact_slots.insert((sig, occ), idx);
-                            all_records.push(rec.clone());
+                            pending_unkeyed_codex.push((rec, sig, occ));
                         }
                     } else {
                         all_records.push(rec.clone());
@@ -1971,6 +2074,18 @@ fn assemble_all_records(
                     }
                 }
             }
+        }
+    }
+
+    for (rec, sig, occ) in pending_unkeyed_codex {
+        if let Some(&idx) = codex_exact_slots.get(&(sig, occ)) {
+            if all_records[idx].project.is_none() && rec.project.is_some() {
+                all_records[idx].project = rec.project.clone();
+            }
+        } else {
+            let idx = all_records.len();
+            codex_exact_slots.insert((sig, occ), idx);
+            all_records.push(rec.clone());
         }
     }
 
@@ -2038,9 +2153,20 @@ mod tests {
     use crate::usage::types::{UsageSpeed, UsageTokenTotals};
     use std::sync::atomic::AtomicBool;
 
+    fn local_noon_ms() -> i64 {
+        chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .timestamp_millis()
+    }
+
     #[test]
     fn compute_worker_coalesces_updates_and_publishes_mailbox_atomically() {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = local_noon_ms();
         let initial_query = ViewQuery {
             query_gen: 1,
             window_preset: WindowPreset::Days7,
@@ -2151,7 +2277,7 @@ mod tests {
 
     #[test]
     fn today_totals_stay_accurate_across_past_custom_ranges_and_hidden_providers() {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = local_noon_ms();
         let today_rec = UsageRecord {
             provider: UsageProviderKind::Claude,
             timestamp_ms: now_ms - 1_000,
@@ -2254,7 +2380,7 @@ mod tests {
 
     #[test]
     fn compute_snapshot_filters_multiple_selected_projects() {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = local_noon_ms();
         let mk = |project: Option<&str>, tok: u64, sid: &str| UsageRecord {
             provider: UsageProviderKind::Claude,
             timestamp_ms: now_ms - 1_000,
@@ -2345,7 +2471,7 @@ mod tests {
 
     #[test]
     fn compute_snapshot_applies_hidden_providers_with_selected_projects() {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = local_noon_ms();
         let mk = |provider: UsageProviderKind, project: &str, tok: u64, cost: f64, sid: &str| {
             UsageRecord {
                 provider,
@@ -3772,6 +3898,101 @@ mod tests {
             dedup_b[0].project.as_deref(),
             Some("/Users/demo/dev/proj-u")
         );
+
+        let mk_cx_tok = |in_tok: u64, dk: Option<&str>, proj: Option<&str>| UsageRecord {
+            provider: UsageProviderKind::Codex,
+            timestamp_ms: recent_ms,
+            model: "gpt-5.3-codex".into(),
+            rate_model: None,
+            session_id: "sess-3copy".into(),
+            project: proj.map(Into::into),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: in_tok,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 20,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: dk.map(Into::into),
+        };
+        let mut three_a = HashMap::new();
+        three_a.insert(
+            "/a/1.jsonl".into(),
+            mk_entry(
+                "/a/1.jsonl",
+                vec![mk_cx_tok(80, Some("codex:sess-3copy:r1"), None)],
+            ),
+        );
+        three_a.insert(
+            "/b/2.jsonl".into(),
+            mk_entry(
+                "/b/2.jsonl",
+                vec![mk_cx_tok(100, Some("codex:sess-3copy:r1"), None)],
+            ),
+        );
+        three_a.insert(
+            "/c/3.jsonl".into(),
+            mk_entry(
+                "/c/3.jsonl",
+                vec![mk_cx_tok(100, None, Some("/Users/demo/dev/proj-3"))],
+            ),
+        );
+        let dedup_3a = assemble_all_records(&three_a, 0);
+        assert_eq!(dedup_3a.len(), 1);
+        assert_eq!(dedup_3a[0].totals.total_tokens(), 120);
+        assert_eq!(
+            dedup_3a[0].project.as_deref(),
+            Some("/Users/demo/dev/proj-3")
+        );
+
+        let mut three_b = HashMap::new();
+        three_b.insert(
+            "/a/1.jsonl".into(),
+            mk_entry(
+                "/a/1.jsonl",
+                vec![mk_cx_tok(100, None, Some("/Users/demo/dev/proj-3b"))],
+            ),
+        );
+        three_b.insert(
+            "/b/2.jsonl".into(),
+            mk_entry(
+                "/b/2.jsonl",
+                vec![mk_cx_tok(80, Some("codex:sess-3copy:r1"), None)],
+            ),
+        );
+        three_b.insert(
+            "/c/3.jsonl".into(),
+            mk_entry(
+                "/c/3.jsonl",
+                vec![mk_cx_tok(100, Some("codex:sess-3copy:r1"), None)],
+            ),
+        );
+        let dedup_3b = assemble_all_records(&three_b, 0);
+        assert_eq!(dedup_3b.len(), 1);
+        assert_eq!(dedup_3b[0].totals.total_tokens(), 120);
+        assert_eq!(
+            dedup_3b[0].project.as_deref(),
+            Some("/Users/demo/dev/proj-3b")
+        );
+
+        let missing_item = WorkItem {
+            kind: TaskKind::Claude,
+            key: "/nonexistent/vanished-mid-scan.jsonl".into(),
+            path: PathBuf::from("/nonexistent/vanished-mid-scan.jsonl"),
+            file_size: 100,
+            mtime_ms: recent_ms,
+            fingerprint: None,
+            resume_offset: 0,
+            resume_guard: None,
+            codex_state: None,
+            pi_state: None,
+        };
+        let missing_out = execute_work_item(&missing_item, 0);
+        assert!(missing_out.vanished);
+        assert!(!missing_out.had_error);
 
         let _ = fs::remove_dir_all(&root);
     }

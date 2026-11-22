@@ -722,11 +722,13 @@ impl UsageApp {
         }
 
         if let Some(done) = completed {
-            state.last_refreshed_at_ms = Some(
-                state
-                    .last_refreshed_at_ms
-                    .map_or(done.scanned_at_ms, |prev| prev.max(done.scanned_at_ms)),
-            );
+            if done.scanned_at_ms > 0 {
+                state.last_refreshed_at_ms = Some(
+                    state
+                        .last_refreshed_at_ms
+                        .map_or(done.scanned_at_ms, |prev| prev.max(done.scanned_at_ms)),
+                );
+            }
             if !done.silent && done.scan_id >= state.active_scan_id {
                 state.is_scanning = false;
                 state.scan_active_provider = None;
@@ -871,8 +873,8 @@ impl UsageApp {
         if !self.demo_mode {
             self.remerge_current_buckets();
         }
-        self.reconcile_selected_model();
         self.recompute();
+        self.reconcile_selected_model();
         self.sync_tray();
     }
 
@@ -979,8 +981,8 @@ impl UsageApp {
         if !self.demo_mode {
             self.remerge_current_buckets();
         }
-        self.reconcile_selected_model();
         self.recompute();
+        self.reconcile_selected_model();
         self.sync_tray();
     }
 

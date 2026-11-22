@@ -481,7 +481,7 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
                     continue;
                 };
                 if let Some(d) = dir.and_then(|s| normalize_project_path(&s)) {
-                    session_dirs.insert(sid, d);
+                    session_dirs.entry(sid).or_insert(d);
                 }
             }
         }
@@ -601,9 +601,6 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             else {
                 continue;
             };
-            if since_ms > 0 && rec.timestamp_ms < since_ms {
-                continue;
-            }
             if rec.project.is_none()
                 && !rec.session_id.is_empty()
                 && let Some(dir) = session_dirs.get(rec.session_id.as_ref())
@@ -631,6 +628,10 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             }
             out.push(rec);
         }
+    }
+
+    if since_ms > 0 {
+        out.retain(|r| r.timestamp_ms >= since_ms);
     }
 
     Ok(out)
@@ -965,6 +966,57 @@ mod tests {
         assert_eq!(
             rev_recs[0].project.as_deref(),
             Some("/Users/alice/dev/parent-proj")
+        );
+
+        let filt_db = dir.join("opencode_fork_filter.db");
+        {
+            let conn = Connection::open(&filt_db).unwrap();
+            conn.execute("CREATE TABLE session (id TEXT, directory TEXT)", [])
+                .unwrap();
+            conn.execute(
+                "CREATE TABLE session_v2 (id TEXT, directory TEXT, fork_session_id TEXT, time_created INTEGER, fork_boundary TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE session_message (id TEXT, session_id TEXT, seq INTEGER, time_created INTEGER, type TEXT, data TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session VALUES ('parent-old', '/Users/alice/dev/legacy-dir')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 VALUES ('parent-old', '/Users/alice/dev/v2-dir', NULL, ?1, NULL)",
+                [base_sec],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 VALUES ('fork-new', '/Users/alice/dev/fork-dir', 'parent-old', ?1, '{\"type\":\"through\",\"messageID\":\"old-m1\"}')",
+                [base_sec + 100],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message VALUES ('old-m1', 'parent-old', 1, ?1, 'assistant', ?2)",
+                rusqlite::params![base_sec + 10, no_json_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message VALUES ('fork-copy-old-m1', 'fork-new', 1, ?1, 'assistant', ?2)",
+                rusqlite::params![base_sec + 80, no_json_ts],
+            )
+            .unwrap();
+        }
+        let filtered_fork = read_opencode_db_records(&filt_db, since_ms).unwrap();
+        assert!(filtered_fork.is_empty());
+        let unfiltered_fork = read_opencode_db_records(&filt_db, 0).unwrap();
+        assert_eq!(unfiltered_fork.len(), 1);
+        assert_eq!(unfiltered_fork[0].session_id.as_ref(), "parent-old");
+        assert_eq!(
+            unfiltered_fork[0].project.as_deref(),
+            Some("/Users/alice/dev/v2-dir")
         );
 
         let _ = fs::remove_dir_all(&dir);
