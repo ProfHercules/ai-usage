@@ -428,6 +428,17 @@ where
                 if !trimmed.is_empty() && has_any_marker(trimmed, markers) {
                     records.extend(parse_line(trimmed, state));
                 }
+            } else {
+                let lossy = String::from_utf8_lossy(&line_buf);
+                let trimmed = lossy.trim();
+                if !trimmed.is_empty() && has_any_marker(trimmed, markers) {
+                    let parsed = parse_line(trimmed, state);
+                    if parsed.is_empty() {
+                        oversized_lines += 1;
+                    } else {
+                        records.extend(parsed);
+                    }
+                }
             }
         }
         next_offset = file_len;
@@ -468,6 +479,16 @@ where
         let Some(trimmed) = parsed else {
             if !ended_with_nl {
                 break;
+            }
+            let lossy = String::from_utf8_lossy(&line_buf);
+            let lossy_trimmed = lossy.trim();
+            if !lossy_trimmed.is_empty() && has_any_marker(lossy_trimmed, markers) {
+                let recs = parse_line(lossy_trimmed, state);
+                if recs.is_empty() {
+                    oversized_lines += 1;
+                } else {
+                    records.extend(recs);
+                }
             }
             next_offset += n as u64;
             streaming_hasher = line_hasher;
@@ -985,5 +1006,26 @@ mod tests {
             let fp2 = db_wal_fingerprint(&db_path).unwrap();
             assert_ne!(fp1, fp2);
         }
+
+        let bad_utf8_path = dir.path().join("bad_utf8.jsonl");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"{\"tok\":777,\"note\":\"");
+        raw.push(0xff);
+        raw.extend_from_slice(b"\"}\n");
+        raw.extend_from_slice(b"{\"tok\":");
+        raw.push(0xfe);
+        raw.extend_from_slice(b"}\n");
+        fs::write(&bad_utf8_path, &raw).unwrap();
+        let bad_res = read_transcript_file(
+            &bad_utf8_path,
+            &["\"tok\""],
+            0,
+            None,
+            parse_simple_marker_line,
+        )
+        .expect("read bad utf8");
+        assert_eq!(bad_res.records.len(), 1);
+        assert_eq!(bad_res.records[0].totals.uncached_input_tokens, 777);
+        assert_eq!(bad_res.oversized_lines, 1);
     }
 }

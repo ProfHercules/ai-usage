@@ -535,10 +535,21 @@ pub struct AntigravityDiscovery {
 }
 
 pub fn read_antigravity_db_unit(path: &Path) -> Result<AntigravityDbCacheUnit, String> {
-    let fallback_ts = fs::metadata(path)
+    let main_ts = fs::metadata(path)
         .ok()
         .map(|m| file_mtime_ms(&m))
         .and_then(validate_timestamp_ms);
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_ts = fs::metadata(PathBuf::from(wal_os))
+        .ok()
+        .filter(|m| m.len() > 0)
+        .map(|m| file_mtime_ms(&m))
+        .and_then(validate_timestamp_ms);
+    let fallback_ts = match (main_ts, wal_ts) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     let session_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1515,6 +1526,44 @@ mod tests {
             nokey_unit.candidates[0].record.model.as_ref(),
             "gemini-4-neon"
         );
+
+        let wal_db = dir.join("wal_mtime.db");
+        {
+            let conn = Connection::open(&wal_db).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+            conn.execute("CREATE TABLE steps (idx INTEGER, metadata BLOB)", [])
+                .unwrap();
+            let mut step_usage = Vec::new();
+            encode_field_varint(2, 500, &mut step_usage);
+            encode_field_varint(3, 100, &mut step_usage);
+            let mut step_root = Vec::new();
+            encode_field_bytes(9, &step_usage, &mut step_root);
+            conn.execute("INSERT INTO steps VALUES (0, ?1)", [&step_root])
+                .unwrap();
+            let old_t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_790_000_000_000);
+            let new_t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_794_000_000_000);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&wal_db)
+                .unwrap()
+                .set_modified(old_t)
+                .unwrap();
+            let wal_sidecar = PathBuf::from(format!("{}-wal", wal_db.display()));
+            if wal_sidecar.exists() && fs::metadata(&wal_sidecar).unwrap().len() > 0 {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&wal_sidecar)
+                    .unwrap()
+                    .set_modified(new_t)
+                    .unwrap();
+                let wal_unit = read_antigravity_db_unit(&wal_db).expect("read wal db");
+                assert_eq!(wal_unit.candidates.len(), 1);
+                assert_eq!(
+                    wal_unit.candidates[0].record.timestamp_ms,
+                    1_794_000_000_000
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

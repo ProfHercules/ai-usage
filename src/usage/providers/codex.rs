@@ -838,6 +838,15 @@ fn handle_token_count(
                     })
             }
         };
+        if restarted
+            && previous.is_some()
+            && let Some(prev_at) = latest_at_ms
+            && !pending.is_empty()
+        {
+            let before = pending.len();
+            pending.retain(|r| r.timestamp_ms >= prev_at);
+            state.malformed_records += (before - pending.len()) as u64;
+        }
         if ((reconciled && !rewound) || restarted) && !pending.is_empty() {
             let mut prefix_k = None;
             let mut acc = zero_codex_usage();
@@ -1198,6 +1207,15 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                 return Vec::new();
             }
             let pending = std::mem::take(&mut state.unreported_requests);
+            let latest_cum_at = state.latest_cumulative_at_ms;
+            let mut live_pending = Vec::with_capacity(pending.len());
+            for req in pending {
+                if latest_cum_at.is_some_and(|t| req.timestamp_ms < t) {
+                    state.malformed_records += 1;
+                } else {
+                    live_pending.push(req);
+                }
+            }
             state.suppressing_fork_copies = false;
             state.last_usage_signature = None;
             state.request_ledger_active = true;
@@ -1207,12 +1225,12 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
             if let Some(eu) = state.emitted_unreported_usage.take() {
                 state.last_cumulative_usage = advance_usage(state.last_cumulative_usage, eu);
             }
-            for req in &pending {
+            for req in &live_pending {
                 state.last_cumulative_usage = advance_usage(state.last_cumulative_usage, req.usage);
             }
             state.last_cumulative_usage = advance_usage(state.last_cumulative_usage, usage);
             date_baseline(state, timestamp_ms);
-            let mut out: Vec<UsageRecord> = pending
+            let mut out: Vec<UsageRecord> = live_pending
                 .into_iter()
                 .map(|req| {
                     codex_record(
@@ -1249,17 +1267,24 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         if state.unreported_requests.len() >= MAX_UNREPORTED_REQUESTS
             && let Some(evicted) = state.unreported_requests.pop_front()
         {
-            state.emitted_unreported_usage =
-                advance_usage(state.emitted_unreported_usage, evicted.usage);
-            evicted_out.push(codex_record(
-                &state.session_id,
-                evicted.cwd,
-                evicted.timestamp_ms,
-                evicted.model,
-                evicted.speed,
-                evicted.usage,
-                None,
-            ));
+            if state
+                .latest_cumulative_at_ms
+                .is_some_and(|t| evicted.timestamp_ms < t)
+            {
+                state.malformed_records += 1;
+            } else {
+                state.emitted_unreported_usage =
+                    advance_usage(state.emitted_unreported_usage, evicted.usage);
+                evicted_out.push(codex_record(
+                    &state.session_id,
+                    evicted.cwd,
+                    evicted.timestamp_ms,
+                    evicted.model,
+                    evicted.speed,
+                    evicted.usage,
+                    None,
+                ));
+            }
         }
         let model = state
             .unreported_requests
@@ -2886,5 +2911,58 @@ mod tests {
         assert_eq!(rec_mid[0].totals.total_tokens(), 25);
         assert_eq!(st_rec.unreported_requests.len(), 1);
         assert_eq!(st_rec.unreported_requests[0].usage.total_tokens, 40);
+
+        let keyed_after_stale = parse_codex_line(
+            r#"{"type":"token_usage_record","timestamp":1795000009000,"payload":{"response_id":"resp-keyed-1","usage":{"input_tokens":15,"cached_input_tokens":0,"output_tokens":0,"total_tokens":15}}}"#,
+            &mut st_rec,
+        );
+        assert_eq!(keyed_after_stale.len(), 1);
+        assert_eq!(keyed_after_stale[0].totals.total_tokens(), 15);
+        assert!(st_rec.unreported_requests.is_empty());
+        assert_eq!(st_rec.malformed_records, 1);
+        assert_eq!(
+            st_rec.last_cumulative_usage.map(|u| u.total_tokens),
+            Some(170)
+        );
+
+        let mut st_rst = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-rst"}}"#,
+            &mut st_rst,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"m1"}}"#,
+            &mut st_rst,
+        );
+        assert_eq!(
+            parse_codex_line(
+                r#"{"type":"event_msg","timestamp":1795000005000,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":0,"total_tokens":100},"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":0,"total_tokens":100}}}}"#,
+                &mut st_rst,
+            )
+            .len(),
+            1
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":1795000004000,"payload":{"usage":{"input_tokens":40,"cached_input_tokens":0,"output_tokens":0,"total_tokens":40}}}"#,
+                &mut st_rst,
+            )
+            .is_empty()
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":1795000006000,"payload":{"usage":{"input_tokens":25,"cached_input_tokens":0,"output_tokens":0,"total_tokens":25}}}"#,
+                &mut st_rst,
+            )
+            .is_empty()
+        );
+        let rst_recs = parse_codex_line(
+            r#"{"type":"event_msg","timestamp":1795000007000,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":25,"cached_input_tokens":0,"output_tokens":0,"total_tokens":25},"total_token_usage":{"input_tokens":25,"cached_input_tokens":0,"output_tokens":0,"total_tokens":25}}}}"#,
+            &mut st_rst,
+        );
+        assert_eq!(rst_recs.len(), 1);
+        assert_eq!(rst_recs[0].totals.total_tokens(), 25);
+        assert!(st_rst.unreported_requests.is_empty());
+        assert_eq!(st_rst.malformed_records, 1);
     }
 }

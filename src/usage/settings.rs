@@ -262,13 +262,7 @@ pub struct AppSettings {
     pub menu_bar_only: bool,
     #[serde(flatten)]
     extra_fields: BTreeMap<String, serde_json::Value>,
-    #[serde(skip)]
-    save_guard_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
-
-const SAVE_GUARD_OPEN: u8 = 0;
-const SAVE_GUARD_UNBACKED_CORRUPT: u8 = 1;
-const SAVE_GUARD_UNREAD_IO_ERROR: u8 = 2;
 
 pub fn default_ui_scale() -> f32 {
     1.15
@@ -336,9 +330,6 @@ impl Default for AppSettings {
             auto_refresh: AutoRefreshInterval::default(),
             menu_bar_only: false,
             extra_fields: BTreeMap::new(),
-            save_guard_state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
-                SAVE_GUARD_OPEN,
-            )),
         }
     }
 }
@@ -458,224 +449,14 @@ impl AppSettings {
         PathBuf::from(os)
     }
 
-    fn parse_corrupt_backup_order(name: &str, prefix: &str, path: &std::path::Path) -> (u64, u64) {
-        if let Some(rest) = name.strip_prefix(prefix) {
-            let mut parts = rest.split('-');
-            if let Some(ts) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
-                let seq = parts
-                    .next_back()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                return (ts, seq);
-            }
-        }
-        let mtime = fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        (mtime, 0)
-    }
-
-    fn sync_parent_dir(path: &std::path::Path) -> bool {
-        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            return true;
-        };
-        fs::File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .is_ok()
-    }
-
-    fn acquire_settings_lock(
-        target: &std::path::Path,
-        timeout_ms: u64,
-    ) -> std::io::Result<fs::File> {
-        if let Some(parent) = target.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let lock_path = Self::append_suffix(target, ".lock");
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(fs::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            "timed out waiting for settings lock",
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(fs::TryLockError::Error(e)) => return Err(e),
-            }
-        }
-    }
-
-    fn clone_with_guard(&self, guard: u8) -> Self {
-        let mut cloned = self.clone();
-        cloned.save_guard_state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(guard));
-        cloned
-    }
-
-    fn resolve_write_target(path: &std::path::Path) -> PathBuf {
-        if let Ok(canon) = fs::canonicalize(path) {
-            return canon;
-        }
-        let mut cur = path.to_path_buf();
-        for _ in 0..16 {
-            if !fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                break;
-            }
-            let Ok(link_target) = fs::read_link(&cur) else {
-                break;
-            };
-            cur = if link_target.is_absolute() {
-                link_target
-            } else if let Some(parent) = cur.parent() {
-                parent.join(link_target)
-            } else {
-                link_target
-            };
-            if let Ok(canon) = fs::canonicalize(&cur) {
-                return canon;
-            }
-        }
-        cur
-    }
-
-    fn write_corrupt_backup(path: &std::path::Path, bytes: &[u8]) -> bool {
-        static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let ts = chrono::Utc::now().timestamp_millis();
-        let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let backup = Self::append_suffix(
-            path,
-            &format!(".corrupt-{ts:016}-{}-{seq:04}", std::process::id()),
-        );
-        let ok = fs::File::create(&backup)
-            .and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(bytes)?;
-                f.sync_all()
-            })
-            .is_ok();
-        if !ok || !Self::sync_parent_dir(&backup) {
-            let _ = fs::remove_file(&backup);
-            return false;
-        }
-        if let (Some(parent), Some(base_name)) =
-            (path.parent(), path.file_name().and_then(|n| n.to_str()))
-            && let Ok(rd) = fs::read_dir(parent)
-        {
-            let prefix = format!("{base_name}.corrupt-");
-            let keep_name = backup
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string);
-            let mut backups: Vec<(u64, u64, String, PathBuf)> = rd
-                .flatten()
-                .filter_map(|e| {
-                    let name = e.file_name();
-                    let name_str = name.to_str()?;
-                    if !name_str.starts_with(&prefix) {
-                        return None;
-                    }
-                    let p = e.path();
-                    let (bts, bseq) = Self::parse_corrupt_backup_order(name_str, &prefix, &p);
-                    Some((bts, bseq, name_str.to_string(), p))
-                })
-                .collect();
-            backups.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-            let mut to_drop = backups.len().saturating_sub(3);
-            for (_, _, name, old) in backups {
-                if to_drop == 0 {
-                    break;
-                }
-                if keep_name.as_deref() == Some(name.as_str()) {
-                    continue;
-                }
-                let _ = fs::remove_file(old);
-                to_drop -= 1;
-            }
-        }
-        true
-    }
-
     pub fn load_from(path: &std::path::Path) -> Self {
-        let target = Self::resolve_write_target(path);
-        let bytes = match fs::read(&target) {
-            Ok(b) => b,
-            Err(err) => {
-                let s = Self::default();
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    s.save_guard_state.store(
-                        SAVE_GUARD_UNREAD_IO_ERROR,
-                        std::sync::atomic::Ordering::Release,
-                    );
-                }
-                return s;
-            }
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
         };
-        if let Ok(raw) = std::str::from_utf8(&bytes)
-            && let Ok(mut parsed) = serde_json::from_str::<Self>(raw)
-        {
-            parsed.sanitize();
-            return parsed;
-        }
-
-        let Ok(_lock) = Self::acquire_settings_lock(&target, 150) else {
-            let mut s = match std::str::from_utf8(&bytes) {
-                Ok(raw) => Self::recover_fields_from_json(raw),
-                Err(_) => Self::default(),
-            };
-            s.sanitize();
-            s.save_guard_state.store(
-                SAVE_GUARD_UNBACKED_CORRUPT,
-                std::sync::atomic::Ordering::Release,
-            );
-            return s;
-        };
-        let fresh_bytes = match fs::read(&target) {
-            Ok(b) => b,
-            Err(err) => {
-                let s = Self::default();
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    s.save_guard_state.store(
-                        SAVE_GUARD_UNREAD_IO_ERROR,
-                        std::sync::atomic::Ordering::Release,
-                    );
-                }
-                return s;
-            }
-        };
-        if let Ok(raw) = std::str::from_utf8(&fresh_bytes)
-            && let Ok(mut parsed) = serde_json::from_str::<Self>(raw)
-        {
-            parsed.sanitize();
-            return parsed;
-        }
-        let backed_up = Self::write_corrupt_backup(&target, &fresh_bytes);
-        let mut s = match std::str::from_utf8(&fresh_bytes) {
-            Ok(raw) => Self::recover_fields_from_json(raw),
-            Err(_) => Self::default(),
-        };
-        s.sanitize();
-        if backed_up {
-            s.save_to_unlocked(&target);
-        } else {
-            s.save_guard_state.store(
-                SAVE_GUARD_UNBACKED_CORRUPT,
-                std::sync::atomic::Ordering::Release,
-            );
-        }
-        s
+        let mut parsed = serde_json::from_str::<Self>(&raw)
+            .unwrap_or_else(|_| Self::recover_fields_from_json(&raw));
+        parsed.sanitize();
+        parsed
     }
 
     fn recover_fields_from_json(raw: &str) -> Self {
@@ -835,13 +616,6 @@ impl AppSettings {
         self.try_update_and_save_to(&settings_path(), apply)
     }
 
-    pub fn try_update_and_save_status<E>(
-        &mut self,
-        apply: impl FnOnce(&mut Self) -> Result<(), E>,
-    ) -> Result<SettingsSaveStatus, E> {
-        self.try_update_and_save_status_to(&settings_path(), apply)
-    }
-
     pub fn update_and_save_to(
         &mut self,
         path: &std::path::Path,
@@ -859,133 +633,43 @@ impl AppSettings {
         path: &std::path::Path,
         apply: impl FnOnce(&mut Self) -> Result<(), E>,
     ) -> Result<bool, E> {
-        Ok(self.try_update_and_save_status_to(path, apply)?.persisted())
-    }
-
-    pub fn try_update_and_save_status_to<E>(
-        &mut self,
-        path: &std::path::Path,
-        apply: impl FnOnce(&mut Self) -> Result<(), E>,
-    ) -> Result<SettingsSaveStatus, E> {
-        let target = Self::resolve_write_target(path);
-        let Ok(_lock) = Self::acquire_settings_lock(&target, 1500) else {
-            return Ok(SettingsSaveStatus::Failed);
-        };
-        let mut candidate = match fs::read(&target) {
-            Ok(bytes) => {
-                if let Ok(raw) = std::str::from_utf8(&bytes)
-                    && let Ok(mut parsed) = serde_json::from_str::<Self>(raw)
-                {
-                    parsed.sanitize();
-                    parsed
-                } else {
-                    if !Self::write_corrupt_backup(&target, &bytes) {
-                        return Ok(SettingsSaveStatus::Failed);
-                    }
-                    let mut recovered = match std::str::from_utf8(&bytes) {
-                        Ok(raw) => Self::recover_fields_from_json(raw),
-                        Err(_) => Self::default(),
-                    };
-                    recovered.sanitize();
-                    recovered
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                self.clone_with_guard(SAVE_GUARD_OPEN)
-            }
-            Err(_) => return Ok(SettingsSaveStatus::Failed),
-        };
+        let mut candidate = self.clone();
         apply(&mut candidate)?;
         candidate.sanitize();
-        let status = candidate.save_to_unlocked_status(&target);
-        if status.persisted() {
+        let saved = candidate.save_to(path);
+        if saved {
             *self = candidate;
         }
-        Ok(status)
+        Ok(saved)
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> bool {
-        let target = Self::resolve_write_target(path);
-        let Ok(_lock) = Self::acquire_settings_lock(&target, 1500) else {
-            return false;
-        };
-        self.save_to_unlocked_status(&target).persisted()
-    }
-
-    fn save_to_unlocked(&self, target: &std::path::Path) -> bool {
-        self.save_to_unlocked_status(target).persisted()
-    }
-
-    fn save_to_unlocked_status(&self, target: &std::path::Path) -> SettingsSaveStatus {
-        match self
-            .save_guard_state
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            SAVE_GUARD_OPEN => {}
-            SAVE_GUARD_UNBACKED_CORRUPT => {
-                match fs::read(target) {
-                    Ok(existing) => {
-                        if !Self::write_corrupt_backup(target, &existing) {
-                            return SettingsSaveStatus::Failed;
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return SettingsSaveStatus::Failed,
-                }
-                self.save_guard_state
-                    .store(SAVE_GUARD_OPEN, std::sync::atomic::Ordering::Release);
-            }
-            _ => match fs::symlink_metadata(target) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    self.save_guard_state
-                        .store(SAVE_GUARD_OPEN, std::sync::atomic::Ordering::Release);
-                }
-                _ => return SettingsSaveStatus::Failed,
-            },
-        }
         let mut sanitized = self.clone();
         sanitized.sanitize();
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let Ok(json) = serde_json::to_string_pretty(&sanitized) else {
-            return SettingsSaveStatus::Failed;
+            return false;
         };
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = Self::append_suffix(target, &format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp = Self::append_suffix(path, &format!(".{}.{seq}.tmp", std::process::id()));
         let wrote = fs::File::create(&tmp).and_then(|mut f| {
             use std::io::Write;
             f.write_all(json.as_bytes())?;
             f.sync_all()
         });
         if wrote.is_ok() {
-            if fs::rename(&tmp, target).is_err() {
+            if fs::rename(&tmp, path).is_err() {
                 let _ = fs::remove_file(&tmp);
-                return SettingsSaveStatus::Failed;
+                return false;
             }
-            if Self::sync_parent_dir(target) {
-                SettingsSaveStatus::Saved
-            } else {
-                SettingsSaveStatus::SavedWithoutDirSync
-            }
+            true
         } else {
             let _ = fs::remove_file(&tmp);
-            SettingsSaveStatus::Failed
+            false
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsSaveStatus {
-    Saved,
-    SavedWithoutDirSync,
-    Failed,
-}
-
-impl SettingsSaveStatus {
-    pub fn persisted(self) -> bool {
-        !matches!(self, Self::Failed)
     }
 }
 
@@ -1426,11 +1110,9 @@ mod tests {
     }
 
     #[test]
-    fn load_from_recovers_valid_fields_and_backs_up_partially_invalid_settings_json() {
-        let dir = std::env::temp_dir().join(format!(
-            "ai_usage_settings_recover_test_{}",
-            std::process::id()
-        ));
+    fn load_from_recovers_valid_fields_and_preserves_unknown_fields() {
+        let dir =
+            std::env::temp_dir().join(format!("ai_usage_settings_recover_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
@@ -1445,11 +1127,12 @@ mod tests {
                 "my-model": { "input_per_million": 2.5, "output_per_million": 10.0 }
             },
             "model_aliases": { "custom-a": "claude-opus-4-6" },
-            "retention_days": 0
+            "retention_days": 0,
+            "future_flag": { "enabled": true }
         }"#;
         fs::write(&path, partial_bad).unwrap();
 
-        let loaded = AppSettings::load_from(&path);
+        let mut loaded = AppSettings::load_from(&path);
         assert_eq!(loaded.window, default_window());
         assert_eq!(loaded.tray_display, TrayDisplayMode::ActiveWindow);
         assert_eq!(loaded.ui_scale, default_ui_scale());
@@ -1462,346 +1145,20 @@ mod tests {
             Some("claude-opus-4-6")
         );
 
-        let backup_count = |d: &std::path::Path| -> usize {
-            fs::read_dir(d)
-                .unwrap()
-                .flatten()
-                .filter(|e| e.file_name().to_string_lossy().contains("corrupt-"))
-                .count()
-        };
-        assert_eq!(backup_count(&dir), 1);
-
-        let second_load = AppSettings::load_from(&path);
-        assert_eq!(backup_count(&dir), 1);
-        assert_eq!(
-            second_load.price_overrides["my-model"].input_per_million,
-            2.5
-        );
-        assert_eq!(
-            second_load
-                .model_aliases
-                .get("custom-a")
-                .map(String::as_str),
-            Some("claude-opus-4-6")
-        );
-
-        let utf8_dir = dir.join("bad_utf8");
-        fs::create_dir_all(&utf8_dir).unwrap();
-        let bad_utf8_path = utf8_dir.join("settings.json");
-        fs::write(&bad_utf8_path, [0xFFu8, 0xFE, 0x00, 0x7B]).unwrap();
-        let fallback = AppSettings::load_from(&bad_utf8_path);
-        assert_eq!(fallback.window, default_window());
-        assert_eq!(backup_count(&utf8_dir), 1);
-        let second_utf8 = AppSettings::load_from(&bad_utf8_path);
-        assert_eq!(second_utf8.window, default_window());
-        assert_eq!(backup_count(&utf8_dir), 1);
-
-        let blocked_dir = dir.join("blocked_backup");
-        fs::create_dir_all(&blocked_dir).unwrap();
-        let blocked_path = blocked_dir.join("settings.json");
-        let original_bad = br#"{"window":"BadFuture","ui_scale":1.25}"#;
-        fs::write(&blocked_path, original_bad).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            struct RestorePerms(PathBuf, u32);
-            impl Drop for RestorePerms {
-                fn drop(&mut self) {
-                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
-                }
-            }
-
-            let _blocked_guard = RestorePerms(blocked_dir.clone(), 0o755);
-            fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o555)).unwrap();
-            let dir_enforces_ro = fs::File::create(blocked_dir.join(".perm_probe")).is_err();
-            if dir_enforces_ro {
-                let mut blocked_loaded = AppSettings::load_from(&blocked_path);
-                assert_eq!(blocked_loaded.ui_scale, 1.25);
-                assert_eq!(backup_count(&blocked_dir), 0);
-                assert!(!blocked_loaded.update_and_save_to(&blocked_path, |s| {
-                    s.model_aliases.insert("unsaved-m".into(), "target".into());
-                }));
-                assert!(!blocked_loaded.model_aliases.contains_key("unsaved-m"));
-                blocked_loaded.save_to(&blocked_path);
-                assert_eq!(fs::read(&blocked_path).unwrap(), original_bad);
-                assert_eq!(backup_count(&blocked_dir), 0);
-
-                fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o755)).unwrap();
-                blocked_loaded.save_to(&blocked_path);
-                assert_eq!(backup_count(&blocked_dir), 1);
-                blocked_loaded.save_to(&blocked_path);
-                assert_eq!(backup_count(&blocked_dir), 1);
-            } else {
-                let _ = fs::remove_file(blocked_dir.join(".perm_probe"));
-            }
-            drop(_blocked_guard);
-
-            let unread_dir = dir.join("unread_io");
-            fs::create_dir_all(&unread_dir).unwrap();
-            let unread_path = unread_dir.join("settings.json");
-            let valid_settings = br#"{"settings_version":2,"ui_scale":1.4}"#;
-            fs::write(&unread_path, valid_settings).unwrap();
-            let _unread_guard = RestorePerms(unread_path.clone(), 0o644);
-            fs::set_permissions(&unread_path, fs::Permissions::from_mode(0o000)).unwrap();
-            if fs::read(&unread_path).is_err() {
-                let mut unread_loaded = AppSettings::load_from(&unread_path);
-                assert_eq!(unread_loaded.ui_scale, default_ui_scale());
-                assert!(!unread_loaded.update_and_save_to(&unread_path, |s| {
-                    s.model_aliases.insert("m1".into(), "m2".into());
-                }));
-                assert!(!unread_loaded.model_aliases.contains_key("m1"));
-                fs::set_permissions(&unread_path, fs::Permissions::from_mode(0o644)).unwrap();
-                assert!(!unread_loaded.save_to(&unread_path));
-                assert_eq!(fs::read(&unread_path).unwrap(), valid_settings);
-                assert_eq!(backup_count(&unread_dir), 0);
-                assert!(unread_loaded.update_and_save_to(&unread_path, |s| {
-                    s.model_aliases.insert("m1".into(), "m2".into());
-                }));
-                assert_eq!(unread_loaded.ui_scale, 1.4);
-                let merged_disk = AppSettings::load_from(&unread_path);
-                assert_eq!(merged_disk.ui_scale, 1.4);
-                assert_eq!(
-                    merged_disk.model_aliases.get("m1").map(String::as_str),
-                    Some("m2")
-                );
-            }
-            drop(_unread_guard);
-
-            let sym_dir = dir.join("symlink_settings");
-            fs::create_dir_all(&sym_dir).unwrap();
-            let real_target = sym_dir.join("real-settings.json");
-            let sym_link = sym_dir.join("settings.json");
-            fs::write(&real_target, r#"{"settings_version":2,"ui_scale":1.1}"#).unwrap();
-            std::os::unix::fs::symlink(&real_target, &sym_link).unwrap();
-            let mut inst_a = AppSettings::load_from(&sym_link);
-            let mut inst_b = AppSettings::load_from(&sym_link);
-            assert!(inst_b.update_and_save_to(&sym_link, |s| {
-                s.model_aliases.insert("peer-a".into(), "peer-b".into());
-            }));
-            assert!(inst_a.update_and_save_to(&sym_link, |s| {
-                s.ui_scale = 1.3;
-            }));
-            assert!(
-                fs::symlink_metadata(&sym_link)
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
-            assert_eq!(
-                inst_a.model_aliases.get("peer-a").map(String::as_str),
-                Some("peer-b")
-            );
-            let final_sym = AppSettings::load_from(&real_target);
-            assert_eq!(final_sym.ui_scale, 1.3);
-            assert_eq!(
-                final_sym.model_aliases.get("peer-a").map(String::as_str),
-                Some("peer-b")
-            );
-
-            let corrupt_post_dir = dir.join("corrupt_post_startup");
-            fs::create_dir_all(&corrupt_post_dir).unwrap();
-            let corrupt_post_path = corrupt_post_dir.join("settings.json");
-            let mut running = AppSettings {
-                ui_scale: 1.2,
-                ..AppSettings::default()
-            };
-            assert!(running.save_to(&corrupt_post_path));
-            let hand_edited =
-                br#"{"window":"BadHandEdit","model_aliases":{"kept-a":"kept-b"},"future_key":7}"#;
-            fs::write(&corrupt_post_path, hand_edited).unwrap();
-            assert!(running.update_and_save_to(&corrupt_post_path, |s| {
-                s.ui_scale = 1.35;
-            }));
-            assert_eq!(backup_count(&corrupt_post_dir), 1);
-            assert_eq!(
-                running.model_aliases.get("kept-a").map(String::as_str),
-                Some("kept-b")
-            );
-            let reloaded_post: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(&corrupt_post_path).unwrap()).unwrap();
-            assert_eq!(reloaded_post["future_key"], 7);
-            assert_eq!(reloaded_post["model_aliases"]["kept-a"], "kept-b");
-
-            let unrd_post_path = corrupt_post_dir.join("unreadable_post.json");
-            let mut open_inst = AppSettings::default();
-            assert!(open_inst.save_to(&unrd_post_path));
-            let _unrd_post_guard = RestorePerms(unrd_post_path.clone(), 0o644);
-            fs::set_permissions(&unrd_post_path, fs::Permissions::from_mode(0o000)).unwrap();
-            if fs::read(&unrd_post_path).is_err() {
-                assert!(!open_inst.update_and_save_to(&unrd_post_path, |s| {
-                    s.ui_scale = 1.5;
-                }));
-                assert_ne!(open_inst.ui_scale, 1.5);
-            }
-            drop(_unrd_post_guard);
-
-            let conc_dir = dir.join("concurrent_saves");
-            fs::create_dir_all(&conc_dir).unwrap();
-            let conc_path = conc_dir.join("settings.json");
-            AppSettings::default().save_to(&conc_path);
-            let p1 = conc_path.clone();
-            let p2 = conc_path.clone();
-            let t1 = std::thread::spawn(move || {
-                let mut s = AppSettings::load_from(&p1);
-                for i in 0..8 {
-                    assert!(s.update_and_save_to(&p1, |cfg| {
-                        cfg.model_aliases.insert(format!("t1-{i}"), "target".into());
-                    }));
-                }
-            });
-            let t2 = std::thread::spawn(move || {
-                let mut s = AppSettings::load_from(&p2);
-                for i in 0..8 {
-                    assert!(s.update_and_save_to(&p2, |cfg| {
-                        cfg.selected_projects.insert(format!("proj-{i}"));
-                    }));
-                }
-            });
-            t1.join().unwrap();
-            t2.join().unwrap();
-            let merged_conc = AppSettings::load_from(&conc_path);
-            assert_eq!(merged_conc.model_aliases.len(), 8);
-            assert_eq!(merged_conc.selected_projects.len(), 8);
-
-            let race_dir = dir.join("startup_repair_race");
-            fs::create_dir_all(&race_dir).unwrap();
-            let race_path = race_dir.join("settings.json");
-            fs::write(&race_path, b"{corrupt").unwrap();
-            let lock_guard = AppSettings::acquire_settings_lock(&race_path, 1500).unwrap();
-            let race_p = race_path.clone();
-            let loader = std::thread::spawn(move || AppSettings::load_from(&race_p));
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            let peer_valid = AppSettings {
-                ui_scale: 1.45,
-                ..AppSettings::default()
-            };
-            assert!(peer_valid.save_to_unlocked(&race_path));
-            drop(lock_guard);
-            let loaded_after_race = loader.join().unwrap();
-            assert_eq!(loaded_after_race.ui_scale, 1.45);
-            assert_eq!(backup_count(&race_dir), 0);
-            assert_eq!(AppSettings::load_from(&race_path).ui_scale, 1.45);
-
-            let sym_corrupt_dir = dir.join("sym_corrupt_real");
-            let sym_link_dir = dir.join("sym_corrupt_link");
-            fs::create_dir_all(&sym_corrupt_dir).unwrap();
-            fs::create_dir_all(&sym_link_dir).unwrap();
-            let sym_real = sym_corrupt_dir.join("settings.json");
-            let sym_link = sym_link_dir.join("settings.json");
-            fs::write(&sym_real, br#"{"window":"BadSym","ui_scale":1.25}"#).unwrap();
-            std::os::unix::fs::symlink(&sym_real, &sym_link).unwrap();
-            let sym_loaded = AppSettings::load_from(&sym_link);
-            assert_eq!(sym_loaded.ui_scale, 1.25);
-            assert_eq!(backup_count(&sym_corrupt_dir), 1);
-            assert_eq!(backup_count(&sym_link_dir), 0);
-
-            let unbacked_dir = dir.join("unbacked_repaired_ext");
-            fs::create_dir_all(&unbacked_dir).unwrap();
-            let unbacked_path = unbacked_dir.join("settings.json");
-            fs::write(&unbacked_path, b"{broken").unwrap();
-            let _ro_unb = RestorePerms(unbacked_dir.clone(), 0o755);
-            fs::set_permissions(&unbacked_dir, fs::Permissions::from_mode(0o555)).unwrap();
-            if fs::File::create(unbacked_dir.join(".probe")).is_err() {
-                let mut guarded = AppSettings::load_from(&unbacked_path);
-                assert_eq!(
-                    guarded
-                        .save_guard_state
-                        .load(std::sync::atomic::Ordering::Acquire),
-                    SAVE_GUARD_UNBACKED_CORRUPT
-                );
-                drop(_ro_unb);
-                let mut ext = AppSettings::default();
-                ext.selected_projects.insert("/Users/dev/ext".to_string());
-                assert!(ext.save_to(&unbacked_path));
-                assert!(guarded.update_and_save_to(&unbacked_path, |s| {
-                    s.ui_scale = 1.3;
-                }));
-                assert_eq!(backup_count(&unbacked_dir), 0);
-                assert!(guarded.selected_projects.contains("/Users/dev/ext"));
-                assert_eq!(guarded.ui_scale, 1.3);
-            } else {
-                let _ = fs::remove_file(unbacked_dir.join(".probe"));
-                drop(_ro_unb);
-            }
-        }
-
-        let mix_dir = dir.join("mixed_old_backups");
-        fs::create_dir_all(&mix_dir).unwrap();
-        let mix_path = mix_dir.join("settings.json");
-        let old_a = mix_dir.join("settings.json.corrupt-1700000000000");
-        let old_b = mix_dir.join("settings.json.corrupt-1700000001000");
-        let old_c = mix_dir.join("settings.json.corrupt-1700000002000");
-        fs::write(&old_a, b"old-a").unwrap();
-        fs::write(&old_b, b"old-b").unwrap();
-        fs::write(&old_c, b"old-c").unwrap();
-        let newest_bad = br#"{"window":"BadNewest","sentinel":"must_survive"}"#;
-        fs::write(&mix_path, newest_bad).unwrap();
-        let _ = AppSettings::load_from(&mix_path);
-        assert!(!old_a.exists());
-        assert!(old_b.exists());
-        assert!(old_c.exists());
-        assert_eq!(backup_count(&mix_dir), 3);
-        let newest_preserved = fs::read_dir(&mix_dir)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains("corrupt-"))
-            .any(|e| fs::read(e.path()).ok().as_deref() == Some(newest_bad.as_slice()));
-        assert!(newest_preserved);
-
-        let future_dir = dir.join("future_fields");
-        fs::create_dir_all(&future_dir).unwrap();
-        let future_path = future_dir.join("settings.json");
-        fs::write(
-            &future_path,
-            r#"{"settings_version":3,"ui_scale":1.2,"future_feature_flag":{"enabled":true,"threshold":42}}"#,
-        )
-        .unwrap();
-        let future_loaded = AppSettings::load_from(&future_path);
-        assert_eq!(future_loaded.settings_version, 3);
-        future_loaded.save_to(&future_path);
+        assert!(loaded.update_and_save_to(&path, |s| {
+            s.ui_scale = 1.3;
+        }));
         let resaved: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&future_path).unwrap()).unwrap();
-        assert_eq!(resaved["settings_version"], 3);
-        assert_eq!(resaved["future_feature_flag"]["enabled"], true);
-        assert_eq!(resaved["future_feature_flag"]["threshold"], 42);
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(resaved["future_flag"]["enabled"], true);
+        assert_eq!(AppSettings::load_from(&path).ui_scale, 1.3);
 
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dangling_multi_hop_symlink_resolves_without_replacing_links() {
-        let dir =
-            std::env::temp_dir().join(format!("ai_usage_settings_multihop_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let real_dir = dir.join("real");
-        fs::create_dir_all(&real_dir).unwrap();
-        let target = real_dir.join("target.json");
-        let hop1 = dir.join("hop1.json");
-        let entry_link = dir.join("settings.json");
-        std::os::unix::fs::symlink(&target, &hop1).unwrap();
-        std::os::unix::fs::symlink(&hop1, &entry_link).unwrap();
-
-        let s = AppSettings {
-            ui_scale: 1.35,
-            ..AppSettings::default()
-        };
-        assert!(s.save_to(&entry_link));
-        assert!(target.exists());
-        assert!(
-            fs::symlink_metadata(&entry_link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
+        let bad_utf8_path = dir.join("bad_utf8.json");
+        fs::write(&bad_utf8_path, [0xFFu8, 0xFE, 0x00, 0x7B]).unwrap();
+        assert_eq!(
+            AppSettings::load_from(&bad_utf8_path).window,
+            default_window()
         );
-        assert!(
-            fs::symlink_metadata(&hop1)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(AppSettings::load_from(&entry_link).ui_scale, 1.35);
-
         let _ = fs::remove_dir_all(&dir);
     }
 }

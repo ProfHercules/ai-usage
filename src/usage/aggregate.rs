@@ -311,7 +311,9 @@ pub fn aggregate_records(
 
     const _: () = assert!(UsageProviderKind::LOCAL_SCANNED.len() <= 8);
     let has_bounds = coarse_min_ms != i64::MIN || coarse_max_ms != i64::MAX;
-    let mut oc_alias_to_canon: FxHashMap<&str, &str> = FxHashMap::default();
+    let mut oc_id_to_idx: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut oc_uf_parent: Vec<u32> = Vec::new();
+    let mut oc_uf_min_id: Vec<&str> = Vec::new();
     let mut in_win_total = 0usize;
     let mut in_win_dedupe = 0usize;
     let mut in_win_keyed_mask = 0u8;
@@ -322,17 +324,43 @@ pub fn aggregate_records(
             && key.contains('\x1f')
         {
             let mut parts = key.split('\x1f');
-            if let Some(canon) = parts.next() {
-                for alias_id in parts {
-                    if !alias_id.is_empty() {
-                        oc_alias_to_canon
-                            .entry(alias_id)
-                            .and_modify(|e| {
-                                if canon < *e {
-                                    *e = canon;
-                                }
-                            })
-                            .or_insert(canon);
+            if let Some(first) = parts.next() {
+                let first_id = first.strip_prefix("opencode:").unwrap_or(first);
+                if !first_id.is_empty() {
+                    let first_idx = *oc_id_to_idx.entry(first_id).or_insert_with(|| {
+                        let idx = oc_uf_parent.len() as u32;
+                        oc_uf_parent.push(idx);
+                        oc_uf_min_id.push(first_id);
+                        idx
+                    });
+                    for alias_id in parts {
+                        if alias_id.is_empty() {
+                            continue;
+                        }
+                        let alias_idx = *oc_id_to_idx.entry(alias_id).or_insert_with(|| {
+                            let idx = oc_uf_parent.len() as u32;
+                            oc_uf_parent.push(idx);
+                            oc_uf_min_id.push(alias_id);
+                            idx
+                        });
+                        let mut ra = first_idx;
+                        while oc_uf_parent[ra as usize] != ra {
+                            let p = oc_uf_parent[ra as usize];
+                            oc_uf_parent[ra as usize] = oc_uf_parent[p as usize];
+                            ra = p;
+                        }
+                        let mut rb = alias_idx;
+                        while oc_uf_parent[rb as usize] != rb {
+                            let p = oc_uf_parent[rb as usize];
+                            oc_uf_parent[rb as usize] = oc_uf_parent[p as usize];
+                            rb = p;
+                        }
+                        if ra != rb {
+                            oc_uf_parent[rb as usize] = ra;
+                            if oc_uf_min_id[rb as usize] < oc_uf_min_id[ra as usize] {
+                                oc_uf_min_id[ra as usize] = oc_uf_min_id[rb as usize];
+                            }
+                        }
                     }
                 }
             }
@@ -355,35 +383,32 @@ pub fn aggregate_records(
         return Vec::new();
     }
 
+    let oc_alias_to_canon: FxHashMap<&str, &str> = if oc_id_to_idx.is_empty() {
+        FxHashMap::default()
+    } else {
+        let mut map = FxHashMap::with_capacity_and_hasher(oc_id_to_idx.len(), Default::default());
+        for (&id, &idx) in &oc_id_to_idx {
+            let mut r = idx;
+            while oc_uf_parent[r as usize] != r {
+                r = oc_uf_parent[r as usize];
+            }
+            map.insert(id, oc_uf_min_id[r as usize]);
+        }
+        map
+    };
+
     fn resolve_dedupe_key<'a>(
         prov: UsageProviderKind,
         raw_key: &'a str,
         aliases: &FxHashMap<&'a str, &'a str>,
     ) -> &'a str {
         if prov == UsageProviderKind::OpenCode {
-            let mut cur = raw_key.split('\x1f').next().unwrap_or(raw_key);
-            if !aliases.is_empty() {
-                let mut best = cur;
-                for _ in 0..32 {
-                    let Some(id) = cur.strip_prefix("opencode:") else {
-                        break;
-                    };
-                    let Some(&next) = aliases.get(id) else {
-                        break;
-                    };
-                    if next == cur {
-                        break;
-                    }
-                    cur = next;
-                    if cur < best {
-                        best = cur;
-                    }
-                    if cur == raw_key.split('\x1f').next().unwrap_or(raw_key) {
-                        return best;
-                    }
-                }
+            let base = raw_key.split('\x1f').next().unwrap_or(raw_key);
+            if aliases.is_empty() {
+                return base;
             }
-            cur
+            let id = base.strip_prefix("opencode:").unwrap_or(base);
+            aliases.get(id).copied().unwrap_or(id)
         } else {
             raw_key
         }
@@ -2292,5 +2317,56 @@ mod tests {
         assert_eq!(m_day4.total_tokens, 4_400);
         assert_eq!(m_7d.records, 1);
         assert_eq!(m_7d.total_tokens, 4_400);
+
+        let oc_shared_a = UsageRecord {
+            provider: UsageProviderKind::OpenCode,
+            timestamp_ms: day4_ms,
+            model: "claude-sonnet-4-6".into(),
+            rate_model: None,
+            session_id: "oc-uf".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 1_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: Some("opencode:id-a\x1fid-shared".into()),
+        };
+        let oc_shared_b = UsageRecord {
+            project: Some("/Users/dev/merged".into()),
+            dedupe_key: Some("opencode:id-b\x1fid-shared".into()),
+            ..oc_shared_a.clone()
+        };
+        let oc_lasso_1 = UsageRecord {
+            dedupe_key: Some("opencode:l-a\x1fl-b\x1fl-d".into()),
+            ..oc_shared_a.clone()
+        };
+        let oc_lasso_2 = UsageRecord {
+            dedupe_key: Some("opencode:l-b\x1fl-a".into()),
+            ..oc_shared_a.clone()
+        };
+        let oc_lasso_3 = UsageRecord {
+            dedupe_key: Some("opencode:l-d".into()),
+            ..oc_shared_a.clone()
+        };
+        let uf_merged = merge_buckets(
+            &aggregate_records(
+                &[oc_shared_a, oc_shared_b, oc_lasso_1, oc_lasso_2, oc_lasso_3],
+                &win_7d,
+                &rates,
+                None,
+                &HashMap::new(),
+                &mut resolver,
+            ),
+            &BTreeSet::new(),
+            |_| true,
+        );
+        assert_eq!(uf_merged.records, 2);
+        assert_eq!(uf_merged.total_tokens, 2_200);
     }
 }

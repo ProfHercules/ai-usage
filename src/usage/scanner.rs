@@ -10,8 +10,8 @@ use rune::Waker;
 
 use super::aggregate::{aggregate_records, merge_buckets, resolve_model_aliases};
 use super::cache::{
-    CacheRowRev, CachedFileEntry, OpenRecoveryOutcome, RecoveryOutcome, UsageSqlCache,
-    is_corrupt_sqlite_error, is_db_moved_error, retention_cutoff_ms, usage_cache_db_path,
+    CachedFileEntry, UsageSqlCache, is_corrupt_sqlite_error, retention_cutoff_ms,
+    usage_cache_db_path,
 };
 use super::format::{
     DAY_MS, enumerate_days, enumerate_hour_starts, enumerate_months, enumerate_weeks,
@@ -564,16 +564,11 @@ struct RatesSyncState {
 pub struct PersistentScannerState {
     sql_cache: Option<UsageSqlCache>,
     entries: HashMap<String, CachedFileEntry>,
-    known_disk_revs: HashMap<String, Option<CacheRowRev>>,
     pending_dirty_keys: HashSet<String>,
-    pending_delete_keys: HashMap<String, Option<CacheRowRev>>,
     oversized_keys: HashSet<String>,
     failed_file_fingerprints: HashMap<String, (u64, i64, Option<String>, Instant, u64)>,
-    pending_purge_rowids: Vec<i64>,
     last_statuses: Vec<ProviderSourceStatus>,
     cache_loaded: bool,
-    pending_incremental_reload: bool,
-    pending_cache_reset: bool,
     initial_prune_done: bool,
     pending_ag_prune: bool,
     has_completed_once: bool,
@@ -587,43 +582,11 @@ pub struct PersistentScannerState {
     rates_state: Arc<Mutex<RatesSyncState>>,
     last_rates_attempt_at: Option<Instant>,
     last_rates_success_ms: Arc<AtomicI64>,
-    last_recovery_failure_at: Option<Instant>,
-    recovery_backoff_secs: u64,
-    last_open_failure_at: Option<Instant>,
-    open_backoff_secs: u64,
 }
 
 impl PersistentScannerState {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    fn recovery_backed_off(&self) -> bool {
-        self.recovery_backoff_secs > 0
-            && self
-                .last_recovery_failure_at
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(self.recovery_backoff_secs))
-    }
-
-    fn open_backed_off(&self) -> bool {
-        self.open_backoff_secs > 0
-            && self
-                .last_open_failure_at
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(self.open_backoff_secs))
-    }
-
-    fn record_open_failure(&mut self) {
-        self.last_open_failure_at = Some(Instant::now());
-        self.open_backoff_secs = if self.open_backoff_secs == 0 {
-            30
-        } else {
-            (self.open_backoff_secs * 2).min(300)
-        };
-    }
-
-    fn clear_open_backoff(&mut self) {
-        self.last_open_failure_at = None;
-        self.open_backoff_secs = 0;
     }
 
     pub fn scan_isolated(
@@ -636,199 +599,56 @@ impl PersistentScannerState {
         run_scan_core(self, cache_path, dirs, retention_days, now_ms, None)
     }
 
-    fn handle_cache_file_replaced(&mut self) {
+    fn reset_cache(&mut self, cache_path: &Path, clear_entries: bool) {
         self.sql_cache = None;
-        self.cache_loaded = false;
-        self.pending_incremental_reload = false;
-        self.known_disk_revs.clear();
+        if clear_entries {
+            self.entries.clear();
+            self.pending_dirty_keys.clear();
+            self.oversized_keys.clear();
+            self.cache_loaded = true;
+        } else {
+            for k in self.entries.keys() {
+                if !self.oversized_keys.contains(k) {
+                    self.pending_dirty_keys.insert(k.clone());
+                }
+            }
+        }
+        self.sql_cache = UsageSqlCache::reset_and_open(cache_path).ok();
     }
 
-    fn check_cache_file_replaced(&mut self, cache_path: &Path) -> bool {
-        if let Some(ref cache) = self.sql_cache
-            && !cache.matches_path_identity(cache_path)
-        {
-            self.handle_cache_file_replaced();
+    fn flush_pending_dirty(&mut self, cache_path: &Path) -> bool {
+        if self.pending_dirty_keys.is_empty() {
             return true;
         }
-        false
-    }
-
-    fn recover_corrupt_cache(&mut self, cache_path: &Path) {
-        self.sql_cache = None;
-        self.pending_cache_reset = true;
-        self.pending_incremental_reload = false;
-        self.pending_purge_rowids.clear();
-        let snapshot: Vec<CachedFileEntry> = self.entries.values().cloned().collect();
-        match UsageSqlCache::reset_and_open_with_entries_checked_with_deletes(
-            cache_path,
-            &snapshot,
-            &self.pending_dirty_keys,
-            &self.known_disk_revs,
-            &self.pending_delete_keys,
-            true,
-        ) {
-            RecoveryOutcome::Published(rebuilt, merged, oversized) => {
-                self.sql_cache = Some(rebuilt);
-                self.cache_loaded = true;
-                self.pending_cache_reset = false;
-                self.last_recovery_failure_at = None;
-                self.recovery_backoff_secs = 0;
-                self.clear_open_backoff();
-                self.pending_dirty_keys.clear();
-                self.pending_delete_keys.clear();
-                self.oversized_keys = oversized.into_iter().collect();
-                self.entries.clear();
-                self.known_disk_revs.clear();
-                for e in merged {
-                    if !self.oversized_keys.contains(&e.key) {
-                        let rev = e.row_rev();
-                        self.known_disk_revs.insert(e.key.clone(), Some(rev));
-                    }
-                    self.entries.insert(e.key.clone(), e);
-                }
-            }
-            RecoveryOutcome::PublishedReopenFailed => {
-                self.pending_cache_reset = false;
-                self.last_recovery_failure_at = None;
-                self.recovery_backoff_secs = 0;
-                self.pending_dirty_keys.clear();
-                self.pending_delete_keys.clear();
-                self.known_disk_revs.clear();
-                self.cache_loaded = false;
-            }
-            RecoveryOutcome::ReopenedHealthy(healthy) => {
-                self.sql_cache = Some(healthy);
-                self.pending_cache_reset = false;
-                self.last_recovery_failure_at = None;
-                self.recovery_backoff_secs = 0;
-                self.clear_open_backoff();
-                self.known_disk_revs.clear();
-                self.cache_loaded = false;
-            }
-            RecoveryOutcome::Failed => {
-                self.last_recovery_failure_at = Some(Instant::now());
-                self.recovery_backoff_secs = if self.recovery_backoff_secs == 0 {
-                    30
-                } else {
-                    (self.recovery_backoff_secs * 2).min(300)
-                };
-                for k in self.entries.keys() {
-                    if !self.oversized_keys.contains(k) {
-                        self.pending_dirty_keys.insert(k.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    fn flush_pending_dirty(
-        &mut self,
-        cache_path: &Path,
-        min_retention_ms: Option<i64>,
-    ) -> (bool, bool) {
-        if self.check_cache_file_replaced(cache_path) {
-            return (false, false);
-        }
-        if !self.pending_purge_rowids.is_empty() {
-            let Some(ref mut cache) = self.sql_cache else {
-                return (false, false);
-            };
-            match cache.delete_corrupt_rowids(&self.pending_purge_rowids) {
-                Ok(()) => self.pending_purge_rowids.clear(),
-                Err(err) if is_corrupt_sqlite_error(&err) => {
-                    self.recover_corrupt_cache(cache_path);
-                    return (self.sql_cache.is_some(), true);
-                }
-                Err(err) if is_db_moved_error(&err) => {
-                    self.handle_cache_file_replaced();
-                    return (false, false);
-                }
-                Err(_) => return (false, false),
-            }
-        }
-        let mut refreshed_any = false;
-        if !self.pending_delete_keys.is_empty() {
-            let Some(ref mut cache) = self.sql_cache else {
-                return (false, false);
-            };
-            let targets: Vec<(String, Option<CacheRowRev>)> = self
-                .pending_delete_keys
-                .iter()
-                .filter(|(k, _)| !self.entries.contains_key(*k))
-                .map(|(k, rev)| (k.clone(), rev.clone()))
-                .collect();
-            if targets.is_empty() {
-                self.pending_delete_keys.clear();
-            } else {
-                match cache.delete_keys_if_rev_matches(&targets) {
-                    Ok(peer_rows) => {
-                        self.pending_delete_keys.clear();
-                        for (k, fresh, rev, is_repaired) in peer_rows {
-                            self.oversized_keys.remove(&k);
-                            if is_repaired {
-                                self.known_disk_revs.insert(k.clone(), None);
-                                self.pending_dirty_keys.insert(k.clone());
-                            } else {
-                                self.known_disk_revs.insert(k.clone(), Some(rev));
-                            }
-                            self.entries.insert(k, fresh);
-                            refreshed_any = true;
-                        }
-                    }
-                    Err(err) if is_corrupt_sqlite_error(&err) => {
-                        self.recover_corrupt_cache(cache_path);
-                        return (self.sql_cache.is_some(), true);
-                    }
-                    Err(err) if is_db_moved_error(&err) => {
-                        self.handle_cache_file_replaced();
-                        return (false, false);
-                    }
-                    Err(_) => return (false, false),
-                }
-            }
-        }
-        if self.pending_dirty_keys.is_empty() {
-            return (true, refreshed_any);
-        }
         let keys: Vec<String> = self.pending_dirty_keys.iter().cloned().collect();
-        if let Some(ref mut cache) = self.sql_cache {
-            match cache.upsert_keys_checked_with_cutoff(
-                &keys,
-                &mut self.entries,
-                &mut self.known_disk_revs,
-                min_retention_ms,
-            ) {
-                Ok(res) => {
-                    let deferred: HashSet<String> = res.deferred_keys.into_iter().collect();
-                    let oversized: HashSet<String> = res.oversized_keys.into_iter().collect();
-                    let had_peer_deletes = !res.deleted_keys.is_empty();
-                    for k in &res.deleted_keys {
+        let Some(ref mut cache) = self.sql_cache else {
+            return false;
+        };
+        match cache.upsert_keys(&keys, &self.entries) {
+            Ok(oversized) => {
+                let over_set: HashSet<String> = oversized.into_iter().collect();
+                for k in &keys {
+                    if !over_set.contains(k) {
                         self.oversized_keys.remove(k);
                     }
-                    for k in &keys {
-                        if !deferred.contains(k) && !oversized.contains(k) {
-                            self.oversized_keys.remove(k);
-                        }
-                    }
-                    self.oversized_keys.extend(oversized);
-                    self.pending_dirty_keys = deferred;
-                    (
-                        true,
-                        refreshed_any || !res.refreshed_keys.is_empty() || had_peer_deletes,
-                    )
                 }
-                Err(err) if is_corrupt_sqlite_error(&err) => {
-                    self.recover_corrupt_cache(cache_path);
-                    (self.sql_cache.is_some(), true)
-                }
-                Err(err) if is_db_moved_error(&err) => {
-                    self.handle_cache_file_replaced();
-                    (false, false)
-                }
-                Err(_) => (false, refreshed_any),
+                self.oversized_keys.extend(over_set);
+                self.pending_dirty_keys.clear();
+                true
             }
-        } else {
-            (false, refreshed_any)
+            Err(err) if is_corrupt_sqlite_error(&err) => {
+                self.reset_cache(cache_path, false);
+                if let Some(ref mut rebuilt) = self.sql_cache {
+                    let retry_keys: Vec<String> = self.pending_dirty_keys.iter().cloned().collect();
+                    if let Ok(oversized) = rebuilt.upsert_keys(&retry_keys, &self.entries) {
+                        self.oversized_keys.extend(oversized);
+                        self.pending_dirty_keys.clear();
+                        return true;
+                    }
+                }
+                false
+            }
+            Err(_) => false,
         }
     }
 }
@@ -1212,8 +1032,7 @@ fn run_scan_core(
     now_ms: i64,
     mut live: Option<&mut LiveStreamCtx<'_>>,
 ) -> ScanCycleSummary {
-    let min_retention_ms = retention_cutoff_ms(retention_days, now_ms);
-    let scan_since_ms = min_retention_ms.unwrap_or(0);
+    let scan_since_ms = retention_cutoff_ms(retention_days, now_ms).unwrap_or(0);
     let discovery_since_ms = if scan_since_ms > 0 {
         scan_since_ms.saturating_sub(5 * DAY_MS)
     } else {
@@ -1222,228 +1041,33 @@ fn run_scan_core(
     let today_day = local_day_string(now_ms);
     let minute_bucket = now_ms.div_euclid(60_000);
 
-    let mut entries_refreshed_from_disk = state.check_cache_file_replaced(cache_path);
+    let mut entries_refreshed_from_disk = false;
+    if state.sql_cache.is_none() {
+        state.sql_cache = UsageSqlCache::open_or_recreate(cache_path).ok();
+    }
 
-    if state.cache_loaded
-        && !state.pending_cache_reset
-        && let Some(ref cache) = state.sql_cache
+    if !state.cache_loaded
+        && let Some(ref mut cache) = state.sql_cache
     {
-        match cache.peer_wrote_since_last_sync() {
-            Ok(true) => {
-                if state.known_disk_revs.is_empty() {
-                    state.cache_loaded = false;
-                } else {
-                    state.pending_incremental_reload = true;
-                }
-                entries_refreshed_from_disk = true;
-            }
-            Ok(false) => {}
-            Err(err) if is_corrupt_sqlite_error(&err) => {
-                state.recover_corrupt_cache(cache_path);
-                entries_refreshed_from_disk = true;
-            }
-            Err(err) if is_db_moved_error(&err) => {
-                state.handle_cache_file_replaced();
-                entries_refreshed_from_disk = true;
-            }
-            Err(_) => {}
-        }
-    }
-
-    if state.pending_cache_reset {
-        let silent_backed_off =
-            live.as_ref().is_some_and(|ctx| ctx.silent) && state.recovery_backed_off();
-        if !silent_backed_off {
-            state.recover_corrupt_cache(cache_path);
-            entries_refreshed_from_disk = true;
-        }
-    } else if state.sql_cache.is_none() {
-        let silent_backed_off =
-            live.as_ref().is_some_and(|ctx| ctx.silent) && state.open_backed_off();
-        if !silent_backed_off {
-            match UsageSqlCache::open_with_recovery_salvaged(cache_path) {
-                Ok(OpenRecoveryOutcome::Opened(cache)) => {
-                    state.clear_open_backoff();
-                    state.sql_cache = Some(cache);
-                }
-                Ok(OpenRecoveryOutcome::OpenedWithOversized(cache, unpersisted, oversized)) => {
-                    state.clear_open_backoff();
-                    state.sql_cache = Some(cache);
-                    for entry in unpersisted {
-                        if !state.pending_delete_keys.contains_key(&entry.key) {
-                            state.entries.entry(entry.key.clone()).or_insert(entry);
-                        }
-                    }
-                    state.oversized_keys.extend(oversized);
-                    entries_refreshed_from_disk = true;
-                }
-                Ok(OpenRecoveryOutcome::FailedWithSalvaged(salvaged)) => {
-                    state.record_open_failure();
-                    for entry in salvaged {
-                        if !state.pending_delete_keys.contains_key(&entry.key) {
-                            state.pending_dirty_keys.insert(entry.key.clone());
-                            state.entries.entry(entry.key.clone()).or_insert(entry);
-                        }
-                    }
-                    state.cache_loaded = true;
-                    state.pending_cache_reset = true;
-                }
-                Err(_) => {
-                    state.record_open_failure();
-                }
-            }
-        }
-    }
-
-    if state.cache_loaded && state.pending_incremental_reload && state.sql_cache.is_some() {
-        let inc_res = state
-            .sql_cache
-            .as_mut()
-            .map(|cache| cache.load_changed_entries_and_purge_corrupt(&state.known_disk_revs));
-        match inc_res {
-            Some(Ok(result)) => {
-                state.pending_incremental_reload = false;
-                let repaired_set: HashSet<&str> =
-                    result.repaired_keys.iter().map(String::as_str).collect();
-                if !result.corrupt_needs_recovery {
-                    let prev_len = state.entries.len();
-                    state.entries.retain(|k, _| {
-                        result.present_keys.contains(k)
-                            || state.pending_dirty_keys.contains(k)
-                            || state.oversized_keys.contains(k)
-                    });
-                    if state.entries.len() != prev_len {
-                        state
-                            .known_disk_revs
-                            .retain(|k, _| state.entries.contains_key(k));
-                        entries_refreshed_from_disk = true;
-                    }
-                }
-                for (k, v) in result.changed_entries {
-                    if state.pending_delete_keys.contains_key(&k) {
-                        continue;
-                    }
-                    let is_repaired = repaired_set.contains(k.as_str());
-                    if let std::collections::hash_map::Entry::Vacant(slot) =
-                        state.entries.entry(k.clone())
-                    {
-                        let rev = (!is_repaired).then(|| v.row_rev());
-                        state.known_disk_revs.insert(k, rev);
-                        slot.insert(v);
-                        entries_refreshed_from_disk = true;
-                    } else if !state.pending_dirty_keys.contains(&k)
-                        && !state.oversized_keys.contains(&k)
-                    {
-                        let rev = (!is_repaired).then(|| v.row_rev());
-                        state.known_disk_revs.insert(k.clone(), rev);
+        match cache.load_all_entries() {
+            Ok(loaded) => {
+                for (k, v) in loaded {
+                    if !state.pending_dirty_keys.contains(&k) {
                         state.entries.insert(k, v);
                         entries_refreshed_from_disk = true;
                     }
                 }
-                for k in &result.purged_keys {
-                    state.known_disk_revs.remove(k);
-                }
-                for k in result.repaired_keys {
-                    if !state.pending_delete_keys.contains_key(&k) {
-                        state.pending_dirty_keys.insert(k);
-                    }
-                }
-                if result.corrupt_needs_recovery {
-                    state.recover_corrupt_cache(cache_path);
-                    entries_refreshed_from_disk = true;
-                } else if !result.pending_purge_rowids.is_empty() {
-                    state.pending_purge_rowids = result.pending_purge_rowids;
-                }
+                state.cache_loaded = true;
             }
-            Some(Err(err)) if is_corrupt_sqlite_error(&err) => {
-                state.recover_corrupt_cache(cache_path);
+            Err(err) if is_corrupt_sqlite_error(&err) => {
+                state.reset_cache(cache_path, true);
                 entries_refreshed_from_disk = true;
             }
-            Some(Err(err)) if is_db_moved_error(&err) => {
-                state.handle_cache_file_replaced();
-                entries_refreshed_from_disk = true;
-            }
-            Some(Err(_)) | None => {}
-        }
-    }
-
-    if !state.cache_loaded {
-        for _ in 0..2 {
-            if state.cache_loaded || state.sql_cache.is_none() {
-                break;
-            }
-            let load_res = state
-                .sql_cache
-                .as_mut()
-                .map(UsageSqlCache::load_all_entries_and_purge_corrupt);
-            match load_res {
-                Some(Ok(result)) => {
-                    let repaired_set: HashSet<&str> =
-                        result.repaired_keys.iter().map(String::as_str).collect();
-                    if !result.corrupt_needs_recovery {
-                        let prev_len = state.entries.len();
-                        state.entries.retain(|k, _| {
-                            result.entries.contains_key(k)
-                                || state.pending_dirty_keys.contains(k)
-                                || state.oversized_keys.contains(k)
-                        });
-                        if state.entries.len() != prev_len {
-                            state
-                                .known_disk_revs
-                                .retain(|k, _| state.entries.contains_key(k));
-                            entries_refreshed_from_disk = true;
-                        }
-                    }
-                    for (k, v) in result.entries {
-                        if state.pending_delete_keys.contains_key(&k) {
-                            continue;
-                        }
-                        let is_repaired = repaired_set.contains(k.as_str());
-                        if let std::collections::hash_map::Entry::Vacant(slot) =
-                            state.entries.entry(k.clone())
-                        {
-                            let rev = (!is_repaired).then(|| v.row_rev());
-                            state.known_disk_revs.insert(k, rev);
-                            slot.insert(v);
-                            entries_refreshed_from_disk = true;
-                        } else if !state.pending_dirty_keys.contains(&k)
-                            && !state.oversized_keys.contains(&k)
-                        {
-                            let rev = (!is_repaired).then(|| v.row_rev());
-                            state.known_disk_revs.insert(k.clone(), rev);
-                            state.entries.insert(k, v);
-                            entries_refreshed_from_disk = true;
-                        }
-                    }
-                    for k in &result.purged_keys {
-                        state.known_disk_revs.remove(k);
-                    }
-                    for k in result.repaired_keys {
-                        if !state.pending_delete_keys.contains_key(&k) {
-                            state.pending_dirty_keys.insert(k);
-                        }
-                    }
-                    state.cache_loaded = true;
-                    if result.corrupt_needs_recovery {
-                        state.recover_corrupt_cache(cache_path);
-                        entries_refreshed_from_disk = true;
-                    } else if !result.pending_purge_rowids.is_empty() {
-                        state.pending_purge_rowids = result.pending_purge_rowids;
-                    }
-                }
-                Some(Err(err)) if is_corrupt_sqlite_error(&err) => {
-                    state.recover_corrupt_cache(cache_path);
-                    entries_refreshed_from_disk = true;
-                }
-                Some(Err(err)) if is_db_moved_error(&err) => {
-                    state.handle_cache_file_replaced();
-                    break;
-                }
-                Some(Err(_)) | None => break,
-            }
+            Err(_) => {}
         }
 
-        if let Some(ref ctx) = live
+        if state.cache_loaded
+            && let Some(ref ctx) = live
             && !state.entries.is_empty()
         {
             let cached_records = assemble_all_records(&state.entries, scan_since_ms);
@@ -1455,8 +1079,7 @@ fn run_scan_core(
         }
     }
 
-    let (mut flush_ok, flush_refreshed) = state.flush_pending_dirty(cache_path, min_retention_ms);
-    entries_refreshed_from_disk |= flush_refreshed;
+    let mut flush_ok = state.flush_pending_dirty(cache_path);
 
     let (claude_disc, codex_disc, grok_disc, pi_disc, muse_disc, ag_disc, oc_targets) =
         std::thread::scope(|s| {
@@ -1725,168 +1348,6 @@ fn run_scan_core(
         }
     }
 
-    let mut pruned_oversized = false;
-    if let Some(cutoff) = min_retention_ms
-        && !state.oversized_keys.is_empty()
-    {
-        let over_keys: Vec<String> = state.oversized_keys.iter().cloned().collect();
-        let has_over_ag = over_keys.iter().any(|k| {
-            state
-                .entries
-                .get(k)
-                .is_some_and(|e| e.provider == UsageProviderKind::Antigravity)
-        });
-        let ag_info_by_key: HashMap<String, (bool, Vec<(i64, bool)>)> = if has_over_ag {
-            let mut ag_ordered: Vec<(
-                &str,
-                bool,
-                &crate::usage::providers::antigravity::AntigravityDbCacheUnit,
-            )> = state
-                .entries
-                .iter()
-                .filter(|(_, e)| e.provider == UsageProviderKind::Antigravity)
-                .filter_map(|(k, e)| {
-                    e.ag_unit
-                        .as_ref()
-                        .map(|u| (k.as_str(), Path::new(k).exists(), u))
-                })
-                .collect();
-            ag_ordered.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            let ag_refs: Vec<(
-                &crate::usage::providers::antigravity::AntigravityDbCacheUnit,
-                bool,
-            )> = ag_ordered
-                .iter()
-                .map(|(_, exists, u)| (*u, *exists))
-                .collect();
-            let ag_resolved =
-                crate::usage::providers::antigravity::resolve_antigravity_candidate_timestamps(
-                    &ag_refs,
-                );
-            ag_ordered
-                .into_iter()
-                .map(|(k, exists, _)| (k.to_string(), exists))
-                .zip(ag_resolved)
-                .map(|((k, exists), info)| (k, (exists, info)))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        let mut deleted_over_targets: Vec<(String, Option<CacheRowRev>)> = Vec::new();
-        for k in over_keys {
-            let Some(provider) = state.entries.get(&k).map(|e| e.provider) else {
-                state.oversized_keys.remove(&k);
-                continue;
-            };
-            if provider == UsageProviderKind::Antigravity {
-                let exists = ag_info_by_key
-                    .get(&k)
-                    .map(|(ex, _)| *ex)
-                    .unwrap_or_else(|| Path::new(&k).exists());
-                if exists {
-                    continue;
-                }
-                let mut should_remove = false;
-                let mut pruned_any = false;
-                if let Some(e) = state.entries.get_mut(&k) {
-                    if let Some(u) = e.ag_unit.as_mut() {
-                        if let Some((_, info_list)) = ag_info_by_key.get(&k) {
-                            let prev_len = u.candidates.len();
-                            let mut idx = 0usize;
-                            u.candidates.retain(|_| {
-                                let (resolved, in_live_group) =
-                                    info_list.get(idx).copied().unwrap_or((i64::MAX, false));
-                                idx += 1;
-                                resolved >= cutoff || in_live_group
-                            });
-                            pruned_any = u.candidates.len() < prev_len;
-                        }
-                        should_remove = u.candidates.is_empty();
-                    } else {
-                        should_remove = true;
-                    }
-                    if pruned_any {
-                        e.scanned_since_ms = e.scanned_since_ms.max(cutoff);
-                        pruned_oversized = true;
-                    }
-                }
-                if should_remove {
-                    let expected_rev = state.known_disk_revs.remove(&k).flatten();
-                    state.entries.remove(&k);
-                    state.oversized_keys.remove(&k);
-                    deleted_over_targets.push((k, expected_rev));
-                    pruned_oversized = true;
-                } else if pruned_any {
-                    state.oversized_keys.remove(&k);
-                    state.pending_dirty_keys.insert(k);
-                }
-                continue;
-            }
-            let Some(e) = state.entries.get_mut(&k) else {
-                state.oversized_keys.remove(&k);
-                continue;
-            };
-            let had_expired = e.records.iter().any(|r| r.timestamp_ms < cutoff);
-            if had_expired {
-                e.records.retain(|r| r.timestamp_ms >= cutoff);
-                e.scanned_since_ms = e.scanned_since_ms.max(cutoff);
-                pruned_oversized = true;
-            }
-            if e.records.is_empty() && !Path::new(&k).exists() {
-                let expected_rev = state.known_disk_revs.remove(&k).flatten();
-                state.entries.remove(&k);
-                state.oversized_keys.remove(&k);
-                deleted_over_targets.push((k, expected_rev));
-                pruned_oversized = true;
-            } else if had_expired {
-                state.oversized_keys.remove(&k);
-                state.pending_dirty_keys.insert(k);
-            }
-        }
-        if !deleted_over_targets.is_empty() {
-            if let Some(ref mut cache) = state.sql_cache {
-                match cache.delete_keys_if_rev_matches(&deleted_over_targets) {
-                    Ok(peer_rows) => {
-                        for (k, fresh, rev, is_repaired) in peer_rows {
-                            state.oversized_keys.remove(&k);
-                            if is_repaired {
-                                state.known_disk_revs.insert(k.clone(), None);
-                                state.pending_dirty_keys.insert(k.clone());
-                            } else {
-                                state.known_disk_revs.insert(k.clone(), Some(rev));
-                            }
-                            state.entries.insert(k, fresh);
-                        }
-                    }
-                    Err(err) if is_corrupt_sqlite_error(&err) => {
-                        for (k, rev) in deleted_over_targets {
-                            state.pending_delete_keys.insert(k, rev);
-                        }
-                        state.recover_corrupt_cache(cache_path);
-                    }
-                    Err(err) if is_db_moved_error(&err) => {
-                        for (k, rev) in deleted_over_targets {
-                            state.pending_delete_keys.insert(k, rev);
-                        }
-                        state.handle_cache_file_replaced();
-                    }
-                    Err(_) => {
-                        for (k, rev) in deleted_over_targets {
-                            state.pending_delete_keys.insert(k, rev);
-                        }
-                    }
-                }
-            } else {
-                for (k, rev) in deleted_over_targets {
-                    state.pending_delete_keys.insert(k, rev);
-                }
-            }
-        }
-        if pruned_oversized {
-            entries_refreshed_from_disk = true;
-        }
-    }
-
     let clock_rolled =
         state.last_emitted_day != today_day || state.last_emitted_minute_bucket != minute_bucket;
     let ag_aged_out =
@@ -1899,18 +1360,7 @@ fn run_scan_core(
         && (state.next_non_ag_expiry_ms.is_none()
             || non_ag_aged_out
             || entries_refreshed_from_disk)
-        && {
-            let fast_skip_owned: Option<HashSet<String>> =
-                (!state.oversized_keys.is_empty()).then(|| {
-                    let mut s = state.pending_dirty_keys.clone();
-                    s.extend(state.oversized_keys.iter().cloned());
-                    s
-                });
-            let fast_skip = fast_skip_owned
-                .as_ref()
-                .unwrap_or(&state.pending_dirty_keys);
-            entries_have_expired_non_ag(&state.entries, scan_since_ms, fast_skip)
-        };
+        && entries_have_expired_non_ag(&state.entries, scan_since_ms, &state.pending_dirty_keys);
     if ag_aged_out && retention_days.is_some() {
         state.pending_ag_prune = true;
     }
@@ -2044,7 +1494,7 @@ fn run_scan_core(
 
             if !flush_backed_off
                 && state.pending_dirty_keys.len() >= 256
-                && !state.flush_pending_dirty(cache_path, min_retention_ms).0
+                && !state.flush_pending_dirty(cache_path)
             {
                 flush_backed_off = true;
             }
@@ -2073,9 +1523,7 @@ fn run_scan_core(
                     && dirty_since_snapshot
                     && last_snapshot_at.elapsed() >= snapshot_interval
                 {
-                    if !flush_backed_off
-                        && !state.flush_pending_dirty(cache_path, min_retention_ms).0
-                    {
+                    if !flush_backed_off && !state.flush_pending_dirty(cache_path) {
                         flush_backed_off = true;
                     }
                     let snapshot = assemble_all_records(&state.entries, scan_since_ms);
@@ -2089,21 +1537,11 @@ fn run_scan_core(
             }
         });
 
-        if !state.flush_pending_dirty(cache_path, min_retention_ms).0 {
+        if !state.flush_pending_dirty(cache_path) {
             flush_ok = false;
         }
-    } else if pruned_oversized
-        && !state.pending_dirty_keys.is_empty()
-        && !state.flush_pending_dirty(cache_path, min_retention_ms).0
-    {
-        flush_ok = false;
     }
 
-    let prune_skip_owned: Option<HashSet<String>> = (!state.oversized_keys.is_empty()).then(|| {
-        let mut s = state.pending_dirty_keys.clone();
-        s.extend(state.oversized_keys.iter().cloned());
-        s
-    });
     let already_pruning = !state.initial_prune_done
         || state.last_pruned_day != today_day
         || state.last_pruned_retention_days != retention_days
@@ -2116,10 +1554,7 @@ fn run_scan_core(
                 .next_non_ag_expiry_ms
                 .is_none_or(|ts| ts < scan_since_ms))
     {
-        let prune_skip = prune_skip_owned
-            .as_ref()
-            .unwrap_or(&state.pending_dirty_keys);
-        entries_have_expired_non_ag(&state.entries, scan_since_ms, prune_skip)
+        entries_have_expired_non_ag(&state.entries, scan_since_ms, &state.pending_dirty_keys)
     } else {
         false
     };
@@ -2128,51 +1563,23 @@ fn run_scan_core(
         state.last_pruned_retention_days = None;
         state.pending_ag_prune = false;
     } else if already_pruning || has_expired_non_ag {
-        if !flush_ok
-            || !state.pending_purge_rowids.is_empty()
-            || state.check_cache_file_replaced(cache_path)
-        {
+        if !flush_ok {
             state.pending_ag_prune = true;
         } else if let Some(ref mut cache) = state.sql_cache {
-            let prune_skip = prune_skip_owned
-                .as_ref()
-                .unwrap_or(&state.pending_dirty_keys);
-            match cache.prune_expired_excluding(
+            match cache.prune_expired(
                 &mut state.entries,
                 retention_days,
                 now_ms,
-                prune_skip,
+                &mut state.oversized_keys,
             ) {
-                Ok(outcome) => {
-                    let repaired_set: HashSet<&str> =
-                        outcome.repaired_keys.iter().map(String::as_str).collect();
-                    state
-                        .known_disk_revs
-                        .retain(|k, _| state.entries.contains_key(k));
-                    for (k, e) in &state.entries {
-                        if state.pending_dirty_keys.contains(k) || state.oversized_keys.contains(k)
-                        {
-                            continue;
-                        }
-                        if repaired_set.contains(k.as_str()) {
-                            state.known_disk_revs.insert(k.clone(), None);
-                        } else {
-                            state.known_disk_revs.insert(k.clone(), Some(e.row_rev()));
-                        }
-                    }
-                    for k in outcome.repaired_keys {
-                        state.pending_dirty_keys.insert(k);
-                    }
+                Ok(_) => {
                     state.initial_prune_done = true;
                     state.pending_ag_prune = false;
                     state.last_pruned_day = today_day.clone();
                     state.last_pruned_retention_days = retention_days;
                 }
                 Err(err) if is_corrupt_sqlite_error(&err) => {
-                    state.recover_corrupt_cache(cache_path);
-                }
-                Err(err) if is_db_moved_error(&err) => {
-                    state.handle_cache_file_replaced();
+                    state.reset_cache(cache_path, false);
                     state.pending_ag_prune = true;
                 }
                 Err(_) => {
@@ -2840,7 +2247,9 @@ fn assemble_all_records(
         cap += entry.records.len();
         if entry.provider == UsageProviderKind::OpenCode && !entry.key.ends_with(".json") {
             for r in &entry.records {
-                if let Some(dk) = r.dedupe_key.as_deref()
+                if since_ms > 0
+                    && r.timestamp_ms < since_ms
+                    && let Some(dk) = r.dedupe_key.as_deref()
                     && let Some((_, aliases)) = dk.split_once('\x1f')
                 {
                     for alias in aliases.split('\x1f') {
@@ -4182,18 +3591,13 @@ mod tests {
         };
         let mut st = PersistentScannerState::new();
         let first = st.scan_isolated(&cache_path, &dirs, None, now_ms);
-        assert!(first.records.len() > 1);
+        assert_eq!(first.records.len(), 1);
         assert!(st.pending_dirty_keys.is_empty());
-        let has_corrupt_backup = fs::read_dir(&root)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
-        assert!(has_corrupt_backup);
 
         let live_key = canonical_key(&claude_path);
         st.entries.get_mut(&live_key).unwrap().oversized_lines = 1;
         st.pending_dirty_keys.insert(live_key.clone());
-        assert!(st.flush_pending_dirty(&cache_path, None).0);
+        assert!(st.flush_pending_dirty(&cache_path));
 
         let mut reopened = PersistentScannerState::new();
         let warm = reopened.scan_isolated(&cache_path, &dirs, None, now_ms + 1_000);
@@ -4207,40 +3611,6 @@ mod tests {
             .unwrap();
         assert_eq!(claude_status.state, ProviderSourceState::Partial);
         assert_eq!(claude_status.malformed_records, 1);
-
-        let deleted_key = "/nonexistent/memory-only-history.jsonl".to_string();
-        reopened.entries.insert(
-            deleted_key.clone(),
-            CachedFileEntry {
-                key: deleted_key.clone(),
-                provider: UsageProviderKind::Claude,
-                file_size: 50,
-                mtime_ms: recent_ms,
-                next_offset: 50,
-                scanned_since_ms: 0,
-                oversized_lines: 0,
-                guard_hash: None,
-                fingerprint: None,
-                codex_state: None,
-                pi_state: None,
-                ag_unit: None,
-                records: vec![warm.records[0].clone()],
-                updated_at_ms: now_ms,
-            },
-        );
-        let unopenable_dir = root.join("not-a-db-file");
-        fs::create_dir_all(&unopenable_dir).unwrap();
-        reopened.recover_corrupt_cache(&unopenable_dir);
-        assert!(reopened.sql_cache.is_none());
-        assert!(reopened.pending_dirty_keys.contains(&deleted_key));
-        let fresh_cache = root.join("recovered-after-retry.db");
-        let after_retry = reopened.scan_isolated(&fresh_cache, &dirs, None, now_ms + 2_000);
-        assert_eq!(after_retry.records.len(), first.records.len() + 1);
-        let persisted = UsageSqlCache::open_at(&fresh_cache)
-            .unwrap()
-            .load_all_entries()
-            .unwrap();
-        assert!(persisted.contains_key(&deleted_key));
 
         let mk_cx = |ts: i64, tok: u64, dk: Option<&str>, proj: Option<&str>| UsageRecord {
             provider: UsageProviderKind::Codex,
@@ -4384,134 +3754,6 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("scoped workers deadlocked on receiver panic");
         assert!(panicked);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pending_cache_reset_retries_same_corrupt_path_instead_of_reopening_corrupt_db() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = std::env::temp_dir().join(format!(
-            "ai_usage_pending_reset_retry_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let cache_dir = root.join("cache");
-        let claude_dir = root.join("claude").join("proj-a");
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::create_dir_all(&claude_dir).unwrap();
-
-        let now_ms = 1_795_200_000_000i64;
-        let recent_ms = now_ms - DAY_MS;
-        fs::write(
-            claude_dir.join("live.jsonl"),
-            format!(
-                "{{\"type\":\"assistant\",\"timestamp\":{recent_ms},\"sessionId\":\"c1\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":400,\"output_tokens\":80}}}}}}\n"
-            ),
-        )
-        .unwrap();
-
-        let cache_path = cache_dir.join("usage-cache.db");
-        {
-            let mut cache = UsageSqlCache::open_at(&cache_path).unwrap();
-            let mut batch = Vec::new();
-            for i in 0..40 {
-                let mut records = Vec::new();
-                for j in 0..8 {
-                    records.push(UsageRecord {
-                        provider: UsageProviderKind::Claude,
-                        timestamp_ms: recent_ms + (i * 100 + j) as i64,
-                        model: format!("claude-opus-5-5-pad-{i:02}-{j:02}").into(),
-                        rate_model: None,
-                        session_id: format!("session-{i:02}-padding-for-pending-reset").into(),
-                        project: Some(format!("/Users/dev/p-{i:02}/sub").into()),
-                        totals: UsageTokenTotals {
-                            uncached_input_tokens: 100 + i as u64,
-                            cached_input_tokens: 200,
-                            cache_creation_tokens: 0,
-                            output_tokens: 50,
-                            reasoning_tokens: 0,
-                        },
-                        cache_creation_1h_tokens: 0,
-                        reported_cost_usd: None,
-                        speed: UsageSpeed::Standard,
-                        dedupe_key: Some(format!("dk-pr-{i}-{j}").into()),
-                    });
-                }
-                batch.push(CachedFileEntry {
-                    key: format!("/nonexistent/pr-pad-{i:02}.jsonl"),
-                    provider: UsageProviderKind::Claude,
-                    file_size: 4096,
-                    mtime_ms: recent_ms,
-                    next_offset: 4096,
-                    scanned_since_ms: 0,
-                    oversized_lines: 0,
-                    guard_hash: None,
-                    fingerprint: None,
-                    codex_state: None,
-                    pi_state: None,
-                    ag_unit: None,
-                    records,
-                    updated_at_ms: now_ms,
-                });
-            }
-            cache.upsert_batch(&batch).unwrap();
-            drop(cache);
-            let conn = rusqlite::Connection::open(&cache_path).unwrap();
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
-                .unwrap();
-        }
-        let mut bytes = fs::read(&cache_path).unwrap();
-        assert!(bytes.len() >= 16_384);
-        let tail = bytes.len() - 4_096;
-        for b in &mut bytes[tail..] {
-            *b = 0xFF;
-        }
-        fs::write(&cache_path, &bytes).unwrap();
-
-        let dirs = ProviderDirs {
-            claude: vec![root.join("claude")],
-            ..Default::default()
-        };
-        struct RestorePerms(PathBuf, u32);
-        impl Drop for RestorePerms {
-            fn drop(&mut self) {
-                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
-            }
-        }
-        let mut st = PersistentScannerState::new();
-        st.sql_cache = Some(UsageSqlCache::open_at(&cache_path).unwrap());
-        let _ro_guard = RestorePerms(cache_dir.clone(), 0o755);
-        fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        if fs::File::create(cache_dir.join(".perm_probe")).is_ok() {
-            let _ = fs::remove_file(cache_dir.join(".perm_probe"));
-            drop(_ro_guard);
-            let _ = fs::remove_dir_all(&root);
-            return;
-        }
-        let first = st.scan_isolated(&cache_path, &dirs, None, now_ms);
-        assert!(st.pending_cache_reset);
-        assert!(st.sql_cache.is_none());
-        assert!(first.records.len() > 1);
-
-        drop(_ro_guard);
-        let second = st.scan_isolated(&cache_path, &dirs, None, now_ms + 1_000);
-        assert!(!st.pending_cache_reset);
-        assert!(st.sql_cache.is_some());
-        assert_eq!(second.records.len(), first.records.len());
-        let has_backup = fs::read_dir(&cache_dir)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
-        assert!(has_backup);
-
-        let verified = UsageSqlCache::open_at(&cache_path)
-            .unwrap()
-            .load_all_entries()
-            .unwrap();
-        assert_eq!(verified.len(), st.entries.len());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -5027,8 +4269,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_preserves_peer_updates_codex_same_file_unkeyed_and_inode_replace_and_partial_error()
-    {
+    fn codex_same_file_unkeyed_inode_replace_and_partial_error() {
         let root =
             std::env::temp_dir().join(format!("ai_usage_r11_scanner_e2e_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -5037,131 +4278,6 @@ mod tests {
 
         let now_ms = 1_795_200_000_000i64;
         let recent_ms = now_ms - DAY_MS;
-        let peer_key = "/nonexistent/peer-updated-session.jsonl".to_string();
-        let cache_path = root.join("usage-cache.db");
-
-        {
-            let mut seed = UsageSqlCache::open_at(&cache_path).unwrap();
-            let mut batch = Vec::new();
-            batch.push(CachedFileEntry {
-                key: peer_key.clone(),
-                provider: UsageProviderKind::Claude,
-                file_size: 100,
-                mtime_ms: recent_ms,
-                next_offset: 100,
-                scanned_since_ms: 0,
-                oversized_lines: 0,
-                guard_hash: None,
-                fingerprint: None,
-                codex_state: None,
-                pi_state: None,
-                ag_unit: None,
-                records: vec![UsageRecord {
-                    provider: UsageProviderKind::Claude,
-                    timestamp_ms: recent_ms,
-                    model: "claude-opus-5-5".into(),
-                    rate_model: None,
-                    session_id: "peer-s1".into(),
-                    project: None,
-                    totals: UsageTokenTotals {
-                        uncached_input_tokens: 100,
-                        cached_input_tokens: 0,
-                        cache_creation_tokens: 0,
-                        output_tokens: 20,
-                        reasoning_tokens: 0,
-                    },
-                    cache_creation_1h_tokens: 0,
-                    reported_cost_usd: None,
-                    speed: UsageSpeed::Standard,
-                    dedupe_key: Some("peer-m1".into()),
-                }],
-                updated_at_ms: recent_ms,
-            });
-            for i in 0..48 {
-                let mut recs = Vec::new();
-                for j in 0..8 {
-                    recs.push(UsageRecord {
-                        provider: UsageProviderKind::Claude,
-                        timestamp_ms: recent_ms + (i * 100 + j) as i64,
-                        model: format!("claude-opus-5-5-pad-{i:02}-{j:02}").into(),
-                        rate_model: None,
-                        session_id: format!("pad-session-{i:02}").into(),
-                        project: Some(format!("/Users/demo/dev/pad-{i:02}").into()),
-                        totals: UsageTokenTotals {
-                            uncached_input_tokens: 200 + i as u64,
-                            cached_input_tokens: 0,
-                            cache_creation_tokens: 0,
-                            output_tokens: 30,
-                            reasoning_tokens: 0,
-                        },
-                        cache_creation_1h_tokens: 0,
-                        reported_cost_usd: None,
-                        speed: UsageSpeed::Standard,
-                        dedupe_key: Some(format!("pad-dk-{i}-{j}").into()),
-                    });
-                }
-                batch.push(CachedFileEntry {
-                    key: format!("/nonexistent/r11-pad-{i:02}.jsonl"),
-                    provider: UsageProviderKind::Claude,
-                    file_size: 4096,
-                    mtime_ms: recent_ms,
-                    next_offset: 4096,
-                    scanned_since_ms: 0,
-                    oversized_lines: 0,
-                    guard_hash: None,
-                    fingerprint: None,
-                    codex_state: None,
-                    pi_state: None,
-                    ag_unit: None,
-                    records: recs,
-                    updated_at_ms: recent_ms,
-                });
-            }
-            seed.upsert_batch(&batch).unwrap();
-        }
-
-        let empty_dirs = ProviderDirs::default();
-        let mut proc_a = PersistentScannerState::new();
-        let _ = proc_a.scan_isolated(&cache_path, &empty_dirs, None, now_ms);
-        assert_eq!(proc_a.entries[&peer_key].records.len(), 1);
-        assert!(!proc_a.pending_dirty_keys.contains(&peer_key));
-
-        {
-            let mut proc_b = UsageSqlCache::open_at(&cache_path).unwrap();
-            let mut updated_v2 = proc_a.entries[&peer_key].clone();
-            updated_v2.file_size = 220;
-            updated_v2.mtime_ms = recent_ms + 5_000;
-            updated_v2.next_offset = 220;
-            updated_v2.updated_at_ms = recent_ms + 5_000;
-            let mut r2 = updated_v2.records[0].clone();
-            r2.timestamp_ms = recent_ms + 5_000;
-            r2.dedupe_key = Some("peer-m2".into());
-            updated_v2.records.push(r2);
-            proc_b.upsert_batch(&[updated_v2]).unwrap();
-            drop(proc_b);
-            let conn = rusqlite::Connection::open(&cache_path).unwrap();
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                .unwrap();
-        }
-
-        let mut bytes = fs::read(&cache_path).unwrap();
-        assert!(bytes.len() >= 24_576);
-        let tail = bytes.len() - 4096;
-        for b in &mut bytes[tail..] {
-            *b = 0xFF;
-        }
-        fs::write(&cache_path, &bytes).unwrap();
-
-        proc_a.recover_corrupt_cache(&cache_path);
-        assert!(proc_a.sql_cache.is_some());
-        assert_eq!(proc_a.entries[&peer_key].records.len(), 2);
-        assert_eq!(proc_a.entries[&peer_key].mtime_ms, recent_ms + 5_000);
-        let rebuilt_disk = UsageSqlCache::open_at(&cache_path)
-            .unwrap()
-            .load_all_entries()
-            .unwrap();
-        assert_eq!(rebuilt_disk[&peer_key].records.len(), 2);
-        assert_eq!(rebuilt_disk[&peer_key].mtime_ms, recent_ms + 5_000);
 
         let mk_cx = |dk: Option<&str>| UsageRecord {
             provider: UsageProviderKind::Codex,
@@ -5394,155 +4510,6 @@ mod tests {
             .sum();
         assert_eq!(fork_input, 1_500);
 
-        let cache_path = root.join("reopened-healthy.db");
-        let kept_key = "/nonexistent/peer-kept.jsonl".to_string();
-        let pruned_key = "/nonexistent/peer-pruned.jsonl".to_string();
-        {
-            let mut c = UsageSqlCache::open_at(&cache_path).unwrap();
-            c.upsert_batch(&[
-                CachedFileEntry {
-                    key: kept_key.clone(),
-                    provider: UsageProviderKind::Claude,
-                    file_size: 100,
-                    mtime_ms: recent_ms,
-                    next_offset: 100,
-                    scanned_since_ms: 0,
-                    oversized_lines: 0,
-                    guard_hash: None,
-                    fingerprint: None,
-                    codex_state: None,
-                    pi_state: None,
-                    ag_unit: None,
-                    records: vec![mk_cx("s-kept", 300, "k1")],
-                    updated_at_ms: recent_ms,
-                },
-                CachedFileEntry {
-                    key: pruned_key.clone(),
-                    provider: UsageProviderKind::Claude,
-                    file_size: 100,
-                    mtime_ms: recent_ms,
-                    next_offset: 100,
-                    scanned_since_ms: 0,
-                    oversized_lines: 0,
-                    guard_hash: None,
-                    fingerprint: None,
-                    codex_state: None,
-                    pi_state: None,
-                    ag_unit: None,
-                    records: vec![mk_cx("s-pruned", 100, "k2")],
-                    updated_at_ms: recent_ms,
-                },
-            ])
-            .unwrap();
-        }
-        let mut st_a = PersistentScannerState::new();
-        let empty_dirs = ProviderDirs::default();
-        let init_a = st_a.scan_isolated(&cache_path, &empty_dirs, None, now_ms);
-        assert_eq!(init_a.records.len(), 2);
-
-        let replacement = root.join("reopened-healthy-new.db");
-        {
-            let mut c2 = UsageSqlCache::open_at(&replacement).unwrap();
-            c2.upsert_batch(&[CachedFileEntry {
-                key: kept_key.clone(),
-                provider: UsageProviderKind::Claude,
-                file_size: 100,
-                mtime_ms: recent_ms,
-                next_offset: 100,
-                scanned_since_ms: 0,
-                oversized_lines: 0,
-                guard_hash: None,
-                fingerprint: None,
-                codex_state: None,
-                pi_state: None,
-                ag_unit: None,
-                records: vec![mk_cx("s-kept", 300, "k1")],
-                updated_at_ms: recent_ms,
-            }])
-            .unwrap();
-        }
-        {
-            let conn = rusqlite::Connection::open(&replacement).unwrap();
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
-                .unwrap();
-        }
-        fs::rename(&replacement, &cache_path).unwrap();
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut os = cache_path.as_os_str().to_os_string();
-            os.push(suffix);
-            let _ = fs::remove_file(PathBuf::from(os));
-        }
-        let after_replace = st_a.scan_isolated(&cache_path, &empty_dirs, None, now_ms + 1_000);
-        assert_eq!(after_replace.records.len(), 1);
-        assert!(!st_a.entries.contains_key(&pruned_key));
-        assert!(st_a.pending_dirty_keys.is_empty());
-
-        let corrupt_then_healthy = root.join("corrupt-then-healthy.db");
-        let corrupt_old = root.join("corrupt-old.db");
-        {
-            let mut c = UsageSqlCache::open_at(&corrupt_old).unwrap();
-            let mut batch = Vec::new();
-            for i in 0..32 {
-                batch.push(CachedFileEntry {
-                    key: format!("/nonexistent/cth-{i:02}.jsonl"),
-                    provider: UsageProviderKind::Claude,
-                    file_size: 4096,
-                    mtime_ms: recent_ms,
-                    next_offset: 4096,
-                    scanned_since_ms: 0,
-                    oversized_lines: 0,
-                    guard_hash: None,
-                    fingerprint: None,
-                    codex_state: None,
-                    pi_state: None,
-                    ag_unit: None,
-                    records: (0..8)
-                        .map(|j| mk_cx(&format!("s-{i}-{j}"), 100, &format!("dk-{i}-{j}")))
-                        .collect(),
-                    updated_at_ms: recent_ms,
-                });
-            }
-            c.upsert_batch(&batch).unwrap();
-            drop(c);
-            let conn = rusqlite::Connection::open(&corrupt_old).unwrap();
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
-                .unwrap();
-        }
-        let mut bad_bytes = fs::read(&corrupt_old).unwrap();
-        let bad_tail = bad_bytes.len() - 4096;
-        for b in &mut bad_bytes[bad_tail..] {
-            *b = 0xFF;
-        }
-        fs::write(&corrupt_old, &bad_bytes).unwrap();
-        let bad_handle = UsageSqlCache::open_at(&corrupt_old).unwrap();
-        {
-            let mut healthy_b = UsageSqlCache::open_at(&corrupt_then_healthy).unwrap();
-            healthy_b
-                .upsert_batch(&[CachedFileEntry {
-                    key: kept_key.clone(),
-                    provider: UsageProviderKind::Claude,
-                    file_size: 100,
-                    mtime_ms: recent_ms,
-                    next_offset: 100,
-                    scanned_since_ms: 0,
-                    oversized_lines: 0,
-                    guard_hash: None,
-                    fingerprint: None,
-                    codex_state: None,
-                    pi_state: None,
-                    ag_unit: None,
-                    records: vec![mk_cx("s-peer-repaired", 777, "peer-rep-1")],
-                    updated_at_ms: recent_ms,
-                }])
-                .unwrap();
-        }
-        let mut st_corrupt = PersistentScannerState::new();
-        st_corrupt.sql_cache = Some(bad_handle);
-        let reloaded = st_corrupt.scan_isolated(&corrupt_then_healthy, &empty_dirs, None, now_ms);
-        assert!(st_corrupt.cache_loaded);
-        assert_eq!(reloaded.records.len(), 1);
-        assert_eq!(reloaded.records[0].totals.uncached_input_tokens, 777);
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -5657,45 +4624,6 @@ mod tests {
     }
 
     #[test]
-    fn peer_write_for_deleted_source_is_picked_up_via_data_version() {
-        let root =
-            std::env::temp_dir().join(format!("ai_usage_peer_dv_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let claude_dir = root.join("claude").join("proj-a");
-        fs::create_dir_all(&claude_dir).unwrap();
-        let cache_path = root.join("cache.db");
-        let now_ms = 1_795_200_000_000i64;
-        let dirs = ProviderDirs {
-            claude: vec![root.join("claude")],
-            ..Default::default()
-        };
-
-        let mut proc_a = PersistentScannerState::new();
-        let s1 = proc_a.scan_isolated(&cache_path, &dirs, None, now_ms);
-        assert!(s1.records.is_empty());
-
-        let transcript = claude_dir.join("ephemeral.jsonl");
-        fs::write(
-            &transcript,
-            "{\"type\":\"assistant\",\"timestamp\":\"2026-11-18T10:00:00Z\",\"sessionId\":\"s-ephem\",\"cwd\":\"/Users/dev/app\",\"message\":{\"id\":\"m-ephem\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":777,\"output_tokens\":23}}}\n",
-        )
-        .unwrap();
-
-        let mut proc_b = PersistentScannerState::new();
-        let sb = proc_b.scan_isolated(&cache_path, &dirs, None, now_ms + 1_000);
-        assert_eq!(sb.records.len(), 1);
-        drop(proc_b);
-
-        fs::remove_file(&transcript).unwrap();
-
-        let s2 = proc_a.scan_isolated(&cache_path, &dirs, None, now_ms + 2_000);
-        assert_eq!(s2.records.len(), 1);
-        assert_eq!(s2.records[0].totals.uncached_input_tokens, 777);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn oversized_entry_prunes_in_memory_advances_horizon_and_persists_when_fitting() {
         let root = std::env::temp_dir().join(format!(
             "ai_usage_oversized_prune_test_{}",
@@ -5728,7 +4656,6 @@ mod tests {
             .unwrap()
             .delete_keys(std::slice::from_ref(&key))
             .unwrap();
-        st.known_disk_revs.remove(&key);
         st.oversized_keys.insert(key.clone());
 
         let s2 = st.scan_isolated(&cache_path, &dirs, Some(7), now_ms);
@@ -5738,7 +4665,7 @@ mod tests {
         assert!(st.entries[&key].scanned_since_ms > 0);
         assert!(
             st.sql_cache
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .load_all_entries()
                 .unwrap()
@@ -5864,79 +4791,11 @@ mod tests {
         assert!(!st.entries.contains_key(&ag_key));
         assert!(
             !st.sql_cache
-                .as_ref()
+                .as_mut()
                 .unwrap()
                 .load_all_entries()
                 .unwrap()
                 .contains_key(&ag_key)
-        );
-
-        let peer_key = root
-            .join("vanished_peer_newer.jsonl")
-            .to_string_lossy()
-            .into_owned();
-        let peer_disk_entry = CachedFileEntry {
-            key: peer_key.clone(),
-            provider: UsageProviderKind::Claude,
-            file_size: 200,
-            mtime_ms: now_ms - DAY_MS,
-            next_offset: 200,
-            scanned_since_ms: 0,
-            oversized_lines: 0,
-            guard_hash: None,
-            fingerprint: None,
-            codex_state: None,
-            pi_state: None,
-            ag_unit: None,
-            records: vec![UsageRecord {
-                provider: UsageProviderKind::Claude,
-                timestamp_ms: now_ms - DAY_MS,
-                model: "claude-sonnet-4-6".into(),
-                rate_model: None,
-                session_id: "peer-live".into(),
-                project: None,
-                totals: UsageTokenTotals {
-                    uncached_input_tokens: 999,
-                    cached_input_tokens: 0,
-                    cache_creation_tokens: 0,
-                    output_tokens: 99,
-                    reasoning_tokens: 0,
-                },
-                cache_creation_1h_tokens: 0,
-                reported_cost_usd: None,
-                speed: UsageSpeed::Standard,
-                dedupe_key: None,
-            }],
-            updated_at_ms: now_ms,
-        };
-        let stale_over_entry = CachedFileEntry {
-            records: vec![UsageRecord {
-                timestamp_ms: now_ms - 30 * DAY_MS,
-                ..peer_disk_entry.records[0].clone()
-            }],
-            updated_at_ms: now_ms - 30 * DAY_MS,
-            ..peer_disk_entry.clone()
-        };
-        let mut peer_conn = UsageSqlCache::open_at(&cache_path).unwrap();
-        peer_conn
-            .upsert_batch(std::slice::from_ref(&peer_disk_entry))
-            .unwrap();
-        drop(peer_conn);
-
-        st.entries.insert(peer_key.clone(), stale_over_entry);
-        st.known_disk_revs.insert(peer_key.clone(), None);
-        st.oversized_keys.insert(peer_key.clone());
-
-        let s3 = st.scan_isolated(&cache_path, &dirs, Some(7), now_ms);
-        assert_eq!(s3.records.len(), 1);
-        assert_eq!(s3.records[0].totals.uncached_input_tokens, 999);
-        assert!(
-            st.sql_cache
-                .as_ref()
-                .unwrap()
-                .load_all_entries()
-                .unwrap()
-                .contains_key(&peer_key)
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -6052,24 +4911,8 @@ mod tests {
     }
 
     #[test]
-    fn r17_scanner_pending_delete_codex_colon_opencode_cross_source_and_ag_ts_preservation() {
-        let root_guard = ScopedTempDir(
-            std::env::temp_dir().join(format!("ai_usage_r17_scanner_{}", std::process::id())),
-        );
-        let root = &root_guard.0;
-        let _ = fs::remove_dir_all(root);
-        fs::create_dir_all(root).unwrap();
-        let cache_path = root.join("usage-cache.db");
+    fn codex_colon_opencode_cross_source_and_ag_ts_preservation() {
         let now_ms = 1_795_200_000_000i64;
-
-        let del_key = root
-            .join("vanished_del.jsonl")
-            .to_string_lossy()
-            .into_owned();
-        let peer_upd_key = root
-            .join("vanished_peer_upd.jsonl")
-            .to_string_lossy()
-            .into_owned();
         let mk_entry = |k: &str, ts: i64, upd: i64, tok: u64| CachedFileEntry {
             key: k.to_string(),
             provider: UsageProviderKind::Claude,
@@ -6104,32 +4947,6 @@ mod tests {
             }],
             updated_at_ms: upd,
         };
-        let e_del = mk_entry(&del_key, now_ms - 20 * DAY_MS, now_ms - 20 * DAY_MS, 100);
-        let e_peer_old = mk_entry(
-            &peer_upd_key,
-            now_ms - 20 * DAY_MS,
-            now_ms - 20 * DAY_MS,
-            200,
-        );
-        let e_peer_new = mk_entry(&peer_upd_key, now_ms - DAY_MS, now_ms, 500);
-        {
-            let mut c = UsageSqlCache::open_at(&cache_path).unwrap();
-            c.upsert_batch(&[e_del.clone(), e_peer_new.clone()])
-                .unwrap();
-        }
-        let mut st = PersistentScannerState::new();
-        st.pending_delete_keys
-            .insert(del_key.clone(), Some(e_del.row_rev()));
-        st.pending_delete_keys
-            .insert(peer_upd_key.clone(), Some(e_peer_old.row_rev()));
-        let dirs = ProviderDirs::default();
-        let sum = st.scan_isolated(&cache_path, &dirs, Some(7), now_ms);
-        assert_eq!(sum.records.len(), 1);
-        assert_eq!(sum.records[0].totals.uncached_input_tokens, 500);
-        assert!(st.pending_delete_keys.is_empty());
-        let disk = st.sql_cache.as_ref().unwrap().load_all_entries().unwrap();
-        assert!(!disk.contains_key(&del_key));
-        assert!(disk.contains_key(&peer_upd_key));
 
         let mut codex_entries = HashMap::new();
         let parent_st = crate::usage::providers::codex::CodexScanState {
@@ -6279,11 +5096,24 @@ mod tests {
             },
         );
         let oc_assembled = assemble_all_records(&oc_entries, 0);
-        assert_eq!(oc_assembled.len(), 1);
-        assert_eq!(
-            oc_assembled[0].dedupe_key.as_deref(),
-            Some("opencode:m-parent\x1fm-child-copy")
+        assert_eq!(oc_assembled.len(), 3);
+        let rates = RateTable::built_in_fallback();
+        let mut resolver = ProjectRootResolver::pure();
+        let oc_win = make_window(WindowPreset::Days7, now_ms, None, None, None);
+        let oc_merged = merge_buckets(
+            &aggregate_records(
+                &oc_assembled,
+                &oc_win,
+                &rates,
+                None,
+                &HashMap::new(),
+                &mut resolver,
+            ),
+            &BTreeSet::new(),
+            |_| true,
         );
+        assert_eq!(oc_merged.records, 1);
+        assert!(assemble_all_records(&oc_entries, now_ms - 800).is_empty());
 
         let mut missing_resume_entries = HashMap::new();
         let resumed_orphan = WorkerOutcome {
