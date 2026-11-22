@@ -557,7 +557,7 @@ fn bridge_unreported(
     cumulative: CodexTokenUsage,
     last: CodexTokenUsage,
     pending: &mut std::collections::VecDeque<CodexUnreportedRequest>,
-) -> Option<Vec<CodexUnreportedRequest>> {
+) -> Option<(Vec<CodexUnreportedRequest>, Option<CodexUnreportedRequest>)> {
     if pending.is_empty() {
         return None;
     }
@@ -581,18 +581,23 @@ fn bridge_unreported(
                     out.push(req);
                 }
             }
-            if let Some(mut last_req) = pending.pop_front()
-                && (remainder.input_tokens > 0 || remainder.output_tokens > 0)
-            {
-                last_req.usage = remainder;
-                out.push(last_req);
-            }
-            return Some(out);
+            let matched_tail = if let Some(mut last_req) = pending.pop_front() {
+                if remainder.input_tokens > 0 || remainder.output_tokens > 0 {
+                    last_req.usage = remainder;
+                    out.push(last_req);
+                    None
+                } else {
+                    Some(last_req)
+                }
+            } else {
+                None
+            };
+            return Some((out, matched_tail));
         }
         if let Some(total) = sum.checked_add(&last)
             && matches_target(total)
         {
-            return Some(pending.drain(..).collect());
+            return Some((pending.drain(..).collect(), None));
         }
     }
     if pending.len() > 1 {
@@ -608,13 +613,23 @@ fn bridge_unreported(
                         out.push(req);
                     }
                 }
-                if let Some(mut tail_req) = pending.pop_front()
-                    && (remainder.input_tokens > 0 || remainder.output_tokens > 0)
-                {
-                    tail_req.usage = remainder;
-                    out.push(tail_req);
-                }
-                return Some(out);
+                let matched_tail = if let Some(mut tail_req) = pending.pop_front() {
+                    if remainder.input_tokens > 0 || remainder.output_tokens > 0 {
+                        tail_req.usage = remainder;
+                        out.push(tail_req);
+                        None
+                    } else {
+                        Some(tail_req)
+                    }
+                } else {
+                    None
+                };
+                return Some((out, matched_tail));
+            }
+            if let Some(total) = prefix_sum.checked_add(&last)
+                && matches_target(total)
+            {
+                return Some((pending.drain(..k).collect(), None));
             }
         }
     }
@@ -835,6 +850,7 @@ fn handle_token_count(
 
     let signature = last.signature();
     let mut unreported = Vec::new();
+    let mut matched_tail: Option<CodexUnreportedRequest> = None;
 
     if let Some(cum) = cumulative {
         let restarted = cum == last;
@@ -865,7 +881,7 @@ fn handle_token_count(
                     })
             }
         };
-        if ((reconciled && !rewound) || (previous.is_none() && restarted))
+        if ((reconciled && !rewound) || restarted)
             && pending.front().is_some_and(|r| r.usage == last)
             && let Some(front) = pending.pop_front()
         {
@@ -885,8 +901,9 @@ fn handle_token_count(
         }
         if !restarted && !reconciled {
             match bridge_unreported(previous, fork_copied, cum, last, pending) {
-                Some(bridged) => {
+                Some((bridged, tail)) => {
                     unreported = bridged;
+                    matched_tail = tail;
                 }
                 None if previous.is_none() && cum.checked_sub(&last).is_some() => {
                     let sum = sum_pending_usage(pending);
@@ -986,11 +1003,13 @@ fn handle_token_count(
                     }
                 }
             }
-        } else {
-            if (restarted || rewound) && !pending.is_empty() {
+        } else if restarted || rewound {
+            if !pending.is_empty() {
                 let reported = pending.back().is_some_and(|f| f.usage == last);
                 state.malformed_records += (pending.len() - usize::from(reported)) as u64;
             }
+            pending.clear();
+        } else if !pending.is_empty() && sum_pending_usage(pending) == Some(last) {
             pending.clear();
         }
         if restarted {
@@ -1018,6 +1037,9 @@ fn handle_token_count(
         if emit_len > 0 {
             unreported = pending.drain(..emit_len).collect();
         }
+        if skip_last_pending {
+            matched_tail = pending.pop_front();
+        }
         pending.clear();
         state.emitted_unreported_usage = None;
         state.fork_copied_usage = None;
@@ -1041,15 +1063,27 @@ fn handle_token_count(
             )
         })
         .collect();
-    out.push(codex_record(
-        &state.session_id,
-        state.cwd.as_deref().map(Arc::from),
-        timestamp_ms,
-        Arc::from(state.model.as_str()),
-        state.speed,
-        last,
-        None,
-    ));
+    if let Some(tail) = matched_tail {
+        out.push(codex_record(
+            &state.session_id,
+            tail.cwd,
+            tail.timestamp_ms,
+            tail.model,
+            tail.speed,
+            tail.usage,
+            None,
+        ));
+    } else {
+        out.push(codex_record(
+            &state.session_id,
+            state.cwd.as_deref().map(Arc::from),
+            timestamp_ms,
+            Arc::from(state.model.as_str()),
+            state.speed,
+            last,
+            None,
+        ));
+    }
     out
 }
 
@@ -2508,5 +2542,207 @@ mod tests {
         assert_eq!(r3[0].model.as_ref(), "model-a");
         assert!(st.unreported_requests.is_empty());
         assert_eq!(st.malformed_records, 0);
+    }
+
+    #[test]
+    fn r17_codex_prefix_plus_last_lagging_pending_and_chunked_parity() {
+        let mut st_pl = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-pl"}}"#,
+            &mut st_pl,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"model-1"}}"#,
+            &mut st_pl,
+        );
+        assert_eq!(
+            parse_codex_line(
+                r#"{"type":"event_msg","timestamp":1795000001000,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100},"total_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100}}}}"#,
+                &mut st_pl,
+            )
+            .len(),
+            1
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":1795000002000,"payload":{"usage":{"input_tokens":9,"cached_input_tokens":0,"output_tokens":1,"total_tokens":10}}}"#,
+                &mut st_pl,
+            )
+            .is_empty()
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":1795000003000,"payload":{"usage":{"input_tokens":36,"cached_input_tokens":0,"output_tokens":4,"total_tokens":40}}}"#,
+                &mut st_pl,
+            )
+            .is_empty()
+        );
+        let bridged = parse_codex_line(
+            r#"{"type":"event_msg","timestamp":1795000004000,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":18,"cached_input_tokens":0,"output_tokens":2,"total_tokens":20},"total_token_usage":{"input_tokens":117,"cached_input_tokens":0,"output_tokens":13,"total_tokens":130}}}}"#,
+            &mut st_pl,
+        );
+        assert_eq!(bridged.len(), 2);
+        assert_eq!(bridged[0].totals.total_tokens(), 10);
+        assert_eq!(bridged[1].totals.total_tokens(), 20);
+        assert_eq!(st_pl.unreported_requests.len(), 1);
+        assert_eq!(st_pl.unreported_requests[0].usage.total_tokens, 40);
+
+        let mut st_lag = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-lag"}}"#,
+            &mut st_lag,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"model-1"}}"#,
+            &mut st_lag,
+        );
+        assert_eq!(
+            parse_codex_line(
+                r#"{"type":"event_msg","timestamp":1795000001000,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100},"total_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100}}}}"#,
+                &mut st_lag,
+            )
+            .len(),
+            1
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":1795000002000,"payload":{"usage":{"input_tokens":45,"cached_input_tokens":0,"output_tokens":5,"total_tokens":50}}}"#,
+                &mut st_lag,
+            )
+            .is_empty()
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"event_msg","timestamp":1795000003000,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100},"total_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100}}}}"#,
+                &mut st_lag,
+            )
+            .is_empty()
+        );
+        assert_eq!(st_lag.unreported_requests.len(), 1);
+        assert_eq!(st_lag.unreported_requests[0].usage.total_tokens, 50);
+
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":1795000004000,"payload":{"usage":{"input_tokens":18,"cached_input_tokens":0,"output_tokens":2,"total_tokens":20}}}"#,
+                &mut st_lag,
+            )
+            .is_empty()
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":1795000005000,"payload":{"usage":{"input_tokens":27,"cached_input_tokens":0,"output_tokens":3,"total_tokens":30}}}"#,
+                &mut st_lag,
+            )
+            .is_empty()
+        );
+        st_lag.unreported_requests.pop_front();
+        let restarted_lag = parse_codex_line(
+            r#"{"type":"event_msg","timestamp":1795000006000,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":18,"cached_input_tokens":0,"output_tokens":2,"total_tokens":20},"total_token_usage":{"input_tokens":18,"cached_input_tokens":0,"output_tokens":2,"total_tokens":20}}}}"#,
+            &mut st_lag,
+        );
+        assert_eq!(restarted_lag.len(), 1);
+        assert_eq!(restarted_lag[0].totals.total_tokens(), 20);
+        assert_eq!(st_lag.unreported_requests.len(), 1);
+        assert_eq!(st_lag.unreported_requests[0].usage.total_tokens, 30);
+
+        let mut st_meta = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-meta"}}"#,
+            &mut st_meta,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"model-old"}}"#,
+            &mut st_meta,
+        );
+        assert_eq!(
+            parse_codex_line(
+                r#"{"type":"event_msg","timestamp":1795000001000,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100},"total_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100}}}}"#,
+                &mut st_meta,
+            )
+            .len(),
+            1
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":1795000002000,"payload":{"usage":{"input_tokens":9,"cached_input_tokens":0,"output_tokens":1,"total_tokens":10}}}"#,
+                &mut st_meta,
+            )
+            .is_empty()
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":1795000003000,"payload":{"usage":{"input_tokens":18,"cached_input_tokens":0,"output_tokens":2,"total_tokens":20}}}"#,
+                &mut st_meta,
+            )
+            .is_empty()
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:04Z","payload":{"model":"model-new"}}"#,
+            &mut st_meta,
+        );
+        let tail_meta = parse_codex_line(
+            r#"{"type":"event_msg","timestamp":1795000005000,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":18,"cached_input_tokens":0,"output_tokens":2,"total_tokens":20},"total_token_usage":{"input_tokens":117,"cached_input_tokens":0,"output_tokens":13,"total_tokens":130}}}}"#,
+            &mut st_meta,
+        );
+        assert_eq!(tail_meta.len(), 2);
+        assert_eq!(tail_meta[0].model.as_ref(), "model-old");
+        assert_eq!(tail_meta[1].model.as_ref(), "model-old");
+        assert_eq!(tail_meta[1].timestamp_ms, 1795000003000);
+
+        let lines = [
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-chunk"}}"#,
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            r#"{"type":"event_msg","timestamp":1795000001000,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100},"total_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100}}}}"#,
+            r#"{"type":"token_usage_record","timestamp":1795000002000,"payload":{"usage":{"input_tokens":45,"cached_input_tokens":0,"output_tokens":5,"total_tokens":50}}}"#,
+            r#"{"type":"event_msg","timestamp":1795000003000,"payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":45,"cached_input_tokens":0,"output_tokens":5,"total_tokens":50},"total_token_usage":{"input_tokens":135,"cached_input_tokens":0,"output_tokens":15,"total_tokens":150}}}}"#,
+        ];
+        let tmp =
+            std::env::temp_dir().join(format!("ai_usage_codex_chunk_{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let mut inc_state = CodexScanState::default();
+        let mut inc_recs = Vec::new();
+        let mut offset = 0u64;
+        let mut guard: Option<u64> = None;
+        let mut content = String::new();
+        for line in lines {
+            content.push_str(line);
+            content.push('\n');
+            std::fs::write(&tmp, &content).unwrap();
+            let res = crate::usage::transcript::read_transcript_file_stateful(
+                &tmp,
+                CODEX_MARKERS,
+                offset,
+                guard,
+                &mut inc_state,
+                |s| *s = CodexScanState::default(),
+                parse_codex_line,
+            )
+            .unwrap();
+            assert!(!res.reset_occurred);
+            offset = res.next_offset;
+            guard = res.guard_hash;
+            inc_recs.extend(res.records);
+        }
+        let mut full_state = CodexScanState::default();
+        let full_res = crate::usage::transcript::read_transcript_file_stateful(
+            &tmp,
+            CODEX_MARKERS,
+            0,
+            None,
+            &mut full_state,
+            |s| *s = CodexScanState::default(),
+            parse_codex_line,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(inc_recs.len(), full_res.records.len());
+        let inc_tot: u64 = inc_recs.iter().map(|r| r.totals.total_tokens()).sum();
+        let full_tot: u64 = full_res
+            .records
+            .iter()
+            .map(|r| r.totals.total_tokens())
+            .sum();
+        assert_eq!(inc_tot, full_tot);
+        assert_eq!(inc_tot, 150);
     }
 }

@@ -674,6 +674,45 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             preds.join(" AND ")
         );
 
+        const MAX_ABSORBED_FORK_IDS: usize = 64;
+        let absorb_opencode_key = |target: &mut UsageRecord, absorbed: Option<&str>| {
+            let Some(src) = absorbed else {
+                return;
+            };
+            let Some(dst_arc) = target.dedupe_key.as_ref() else {
+                return;
+            };
+            let mut dst = dst_arc.to_string();
+            let mut count = dst.split('\x1f').count().saturating_sub(1);
+            for (idx, part) in src.split('\x1f').enumerate() {
+                if count >= MAX_ABSORBED_FORK_IDS {
+                    break;
+                }
+                let id = if idx == 0 {
+                    part.strip_prefix("opencode:").unwrap_or(part)
+                } else {
+                    part
+                };
+                if id.is_empty() {
+                    continue;
+                }
+                let already = dst.split('\x1f').enumerate().any(|(i, p)| {
+                    let p_id = if i == 0 {
+                        p.strip_prefix("opencode:").unwrap_or(p)
+                    } else {
+                        p
+                    };
+                    p_id == id
+                });
+                if !already {
+                    dst.push('\x1f');
+                    dst.push_str(id);
+                    count += 1;
+                }
+            }
+            target.dedupe_key = Some(dst.into());
+        };
+
         let mut stmt = tx.prepare(&query)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(sql_params.iter()))?;
         while let Some(row) = rows.next()? {
@@ -721,19 +760,25 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
                         if out[existing_idx].project.is_none() && rec.project.is_some() {
                             out[existing_idx].project = rec.project;
                         }
+                        absorb_opencode_key(&mut out[existing_idx], rec.dedupe_key.as_deref());
                         continue;
                     }
                     if let Some((existing_idx, existing_hops)) = fallback_originals.get_mut(&fb_key)
                     {
                         if hops < *existing_hops {
                             let fallback_proj = out[*existing_idx].project.clone();
+                            let prev_dk = out[*existing_idx].dedupe_key.clone();
                             if rec.project.is_none() {
                                 rec.project = fallback_proj;
                             }
+                            absorb_opencode_key(&mut rec, prev_dk.as_deref());
                             out[*existing_idx] = rec;
                             *existing_hops = hops;
-                        } else if out[*existing_idx].project.is_none() && rec.project.is_some() {
-                            out[*existing_idx].project = rec.project;
+                        } else {
+                            if out[*existing_idx].project.is_none() && rec.project.is_some() {
+                                out[*existing_idx].project = rec.project;
+                            }
+                            absorb_opencode_key(&mut out[*existing_idx], rec.dedupe_key.as_deref());
                         }
                         continue;
                     }
@@ -742,28 +787,38 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
                     if let Some((existing_idx, existing_hops)) = originals.get_mut(&copy_of) {
                         if hops < *existing_hops {
                             let fallback_proj = out[*existing_idx].project.clone();
+                            let prev_dk = out[*existing_idx].dedupe_key.clone();
                             if rec.project.is_none() {
                                 rec.project = fallback_proj;
                             }
+                            absorb_opencode_key(&mut rec, prev_dk.as_deref());
                             out[*existing_idx] = rec;
                             *existing_hops = hops;
-                        } else if out[*existing_idx].project.is_none() && rec.project.is_some() {
-                            out[*existing_idx].project = rec.project;
+                        } else {
+                            if out[*existing_idx].project.is_none() && rec.project.is_some() {
+                                out[*existing_idx].project = rec.project;
+                            }
+                            absorb_opencode_key(&mut out[*existing_idx], rec.dedupe_key.as_deref());
                         }
                         continue;
                     }
                     if let Some(&(existing_idx, existing_hops)) = fallback_originals.get(&fb_key) {
                         if hops <= existing_hops {
                             let fallback_proj = out[existing_idx].project.clone();
+                            let prev_dk = out[existing_idx].dedupe_key.clone();
                             if rec.project.is_none() {
                                 rec.project = fallback_proj;
                             }
+                            absorb_opencode_key(&mut rec, prev_dk.as_deref());
                             out[existing_idx] = rec;
                             fallback_originals.insert(fb_key, (existing_idx, hops));
-                        } else if out[existing_idx].project.is_none() && rec.project.is_some() {
-                            out[existing_idx].project = rec.project;
+                        } else {
+                            if out[existing_idx].project.is_none() && rec.project.is_some() {
+                                out[existing_idx].project = rec.project;
+                            }
+                            absorb_opencode_key(&mut out[existing_idx], rec.dedupe_key.as_deref());
                         }
-                        originals.insert(copy_of, (existing_idx, hops));
+                        originals.insert(copy_of, (existing_idx, hops.min(existing_hops)));
                         continue;
                     }
                     originals.insert(copy_of, (out.len(), hops));
@@ -1258,6 +1313,57 @@ mod tests {
             Some("opencode_go/claude-sonnet-4-6")
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r17_opencode_fork_absorbs_child_keys_for_cross_source_dedupe() {
+        let dir =
+            std::env::temp_dir().join(format!("ai_usage_oc_fork_alias_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("opencode.db");
+        let base_sec = 1_795_000_000i64;
+        let msg_json = r#"{"role":"assistant","model":{"id":"claude-sonnet-4-6"},"tokens":{"input":100,"output":20}}"#;
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, fork_session_id TEXT, time_created INTEGER, fork_boundary TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE session_message (id TEXT, session_id TEXT, seq INTEGER, time_created INTEGER, type TEXT, data TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 VALUES ('parent-1', '/Users/alice/dev/p', NULL, ?1, NULL)",
+                [base_sec],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 VALUES ('child-1', '/Users/alice/dev/p', 'parent-1', ?1, '{\"type\":\"through\",\"messageID\":\"m-parent\"}')",
+                [base_sec + 50],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message VALUES ('m-parent', 'parent-1', 1, ?1, 'assistant', ?2)",
+                rusqlite::params![base_sec + 10, msg_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message VALUES ('m-child-copy', 'child-1', 1, ?1, 'assistant', ?2)",
+                rusqlite::params![base_sec + 10, msg_json],
+            )
+            .unwrap();
+        }
+        let recs = read_opencode_db_records(&db_path, 0).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            recs[0].dedupe_key.as_deref(),
+            Some("opencode:m-parent\x1fm-child-copy")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

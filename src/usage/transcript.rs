@@ -414,8 +414,10 @@ where
             }
             decompressed_bytes = decompressed_bytes.saturating_add(n as u64);
             if decompressed_bytes > MAX_ZST_DECOMPRESSED_BYTES {
-                oversized_lines += 1;
-                break;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "compressed transcript exceeds decompressed size limit",
+                ));
             }
             if truncated {
                 oversized_lines += 1;

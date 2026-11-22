@@ -294,6 +294,7 @@ impl RateTable {
     /// Embedded baseline rates for popular models so first-launch offline mode still produces accurate estimates.
     pub fn built_in_fallback() -> Self {
         let mut entries = HashMap::new();
+        #[allow(clippy::too_many_arguments)]
         fn insert_rate(
             entries: &mut HashMap<String, ModelRate>,
             names: &[&str],
@@ -302,6 +303,7 @@ impl RateTable {
             cache_read: f64,
             cache_write: f64,
             tier_200k: Option<(f64, f64, f64, f64)>,
+            fast_mult: Option<f64>,
         ) {
             let standard = TokenRates {
                 input_cost_per_token: input / 1_000_000.0,
@@ -310,27 +312,32 @@ impl RateTable {
                 cache_creation_cost_per_token: cache_write / 1_000_000.0,
                 cache_creation_1h_cost_per_token: (cache_write * 1.6) / 1_000_000.0,
             };
+            let fast = fast_mult.and_then(|m| scale_token_rates(standard, m));
             let context_tiers = match tier_200k {
-                Some((ti, to, tcr, tcw)) => vec![ContextTier {
-                    threshold_tokens: 200_000,
-                    rate: SpeedRates {
-                        standard: TokenRates {
-                            input_cost_per_token: ti / 1_000_000.0,
-                            output_cost_per_token: to / 1_000_000.0,
-                            cache_read_cost_per_token: tcr / 1_000_000.0,
-                            cache_creation_cost_per_token: tcw / 1_000_000.0,
-                            cache_creation_1h_cost_per_token: (tcw * 1.6) / 1_000_000.0,
+                Some((ti, to, tcr, tcw)) => {
+                    let tier_std = TokenRates {
+                        input_cost_per_token: ti / 1_000_000.0,
+                        output_cost_per_token: to / 1_000_000.0,
+                        cache_read_cost_per_token: tcr / 1_000_000.0,
+                        cache_creation_cost_per_token: tcw / 1_000_000.0,
+                        cache_creation_1h_cost_per_token: (tcw * 1.6) / 1_000_000.0,
+                    };
+                    let tier_fast = fast_mult.and_then(|m| scale_token_rates(tier_std, m));
+                    vec![ContextTier {
+                        threshold_tokens: 200_000,
+                        rate: SpeedRates {
+                            standard: tier_std,
+                            fast: tier_fast,
+                            ultrafast: None,
                         },
-                        fast: None,
-                        ultrafast: None,
-                    },
-                }],
+                    }]
+                }
                 None => Vec::new(),
             };
             let rate = ModelRate {
                 speeds: SpeedRates {
                     standard,
-                    fast: None,
+                    fast,
                     ultrafast: None,
                 },
                 context_tiers,
@@ -348,6 +355,7 @@ impl RateTable {
             0.5,
             6.25,
             Some((10.0, 37.5, 1.0, 12.5)),
+            Some(6.0),
         );
         insert_rate(
             &mut entries,
@@ -360,6 +368,7 @@ impl RateTable {
             25.0,
             0.5,
             6.25,
+            None,
             None,
         );
         insert_rate(
@@ -374,6 +383,7 @@ impl RateTable {
             75.0,
             1.5,
             18.75,
+            None,
             None,
         );
         insert_rate(
@@ -390,6 +400,7 @@ impl RateTable {
             0.3,
             3.75,
             Some((6.0, 22.5, 0.6, 7.5)),
+            None,
         );
         insert_rate(
             &mut entries,
@@ -403,6 +414,7 @@ impl RateTable {
             0.3,
             3.75,
             None,
+            None,
         );
         insert_rate(
             &mut entries,
@@ -412,6 +424,7 @@ impl RateTable {
             0.1,
             1.25,
             None,
+            None,
         );
         insert_rate(
             &mut entries,
@@ -420,6 +433,7 @@ impl RateTable {
             4.0,
             0.08,
             1.0,
+            None,
             None,
         );
 
@@ -441,6 +455,7 @@ impl RateTable {
             0.125,
             1.25,
             None,
+            None,
         );
         insert_rate(
             &mut entries,
@@ -450,11 +465,30 @@ impl RateTable {
             0.025,
             0.25,
             None,
+            None,
         );
-        insert_rate(&mut entries, &["gpt-5-nano"], 0.05, 0.4, 0.005, 0.05, None);
-        insert_rate(&mut entries, &["gpt-4.1"], 2.0, 8.0, 0.5, 2.0, None);
-        insert_rate(&mut entries, &["gpt-4.1-mini"], 0.4, 1.6, 0.1, 0.4, None);
-        insert_rate(&mut entries, &["gpt-4o"], 2.5, 10.0, 1.25, 2.5, None);
+        insert_rate(
+            &mut entries,
+            &["gpt-5-nano"],
+            0.05,
+            0.4,
+            0.005,
+            0.05,
+            None,
+            None,
+        );
+        insert_rate(&mut entries, &["gpt-4.1"], 2.0, 8.0, 0.5, 2.0, None, None);
+        insert_rate(
+            &mut entries,
+            &["gpt-4.1-mini"],
+            0.4,
+            1.6,
+            0.1,
+            0.4,
+            None,
+            None,
+        );
+        insert_rate(&mut entries, &["gpt-4o"], 2.5, 10.0, 1.25, 2.5, None, None);
         insert_rate(
             &mut entries,
             &["o3", "o3-2025-04-16"],
@@ -462,6 +496,7 @@ impl RateTable {
             8.0,
             0.5,
             2.0,
+            None,
             None,
         );
         insert_rate(
@@ -471,6 +506,7 @@ impl RateTable {
             4.4,
             0.275,
             1.1,
+            None,
             None,
         );
 
@@ -488,6 +524,7 @@ impl RateTable {
             0.125,
             1.25,
             Some((2.5, 15.0, 0.25, 2.5)),
+            None,
         );
         insert_rate(
             &mut entries,
@@ -502,6 +539,7 @@ impl RateTable {
             0.03,
             0.3,
             None,
+            None,
         );
         insert_rate(
             &mut entries,
@@ -510,6 +548,7 @@ impl RateTable {
             0.4,
             0.01,
             0.1,
+            None,
             None,
         );
 
@@ -522,6 +561,7 @@ impl RateTable {
             0.02,
             0.2,
             None,
+            None,
         );
         insert_rate(
             &mut entries,
@@ -530,6 +570,7 @@ impl RateTable {
             15.0,
             0.75,
             3.0,
+            None,
             None,
         );
 
@@ -1900,5 +1941,46 @@ mod tests {
             .expect("null and 0k tiers should not drop bare alias");
         assert_eq!(alias_rate.context_tiers.len(), 1);
         assert_eq!(alias_rate.context_tiers[0].threshold_tokens, 128_000);
+    }
+
+    #[test]
+    fn built_in_fallback_prices_fast_opus_and_200k_tier_boundary() {
+        let table = RateTable::built_in_fallback();
+        let mk = |prompt_tokens: u64, speed: UsageSpeed| UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: 1_795_000_000_000,
+            model: "claude-opus-4-6".into(),
+            rate_model: None,
+            session_id: "s-opus".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: prompt_tokens,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100_000,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed,
+            dedupe_key: None,
+        };
+
+        let std_at_200k = price_usage(&table, &mk(200_000, UsageSpeed::Standard), None);
+        let fast_at_200k = price_usage(&table, &mk(200_000, UsageSpeed::Fast), None);
+        assert!((std_at_200k.cost_usd - 3.5).abs() < 1e-6);
+        assert!((fast_at_200k.cost_usd - 21.0).abs() < 1e-6);
+        assert!((fast_at_200k.speed_premium_usd - 17.5).abs() < 1e-6);
+
+        let std_above_200k = price_usage(&table, &mk(200_001, UsageSpeed::Standard), None);
+        let fast_above_200k = price_usage(&table, &mk(200_001, UsageSpeed::Fast), None);
+        assert!(std_above_200k.cost_usd > std_at_200k.cost_usd + 2.0);
+        assert!((fast_above_200k.cost_usd - std_above_200k.cost_usd * 6.0).abs() < 1e-6);
+        assert!(
+            (fast_above_200k.speed_premium_usd
+                - (fast_above_200k.cost_usd - std_above_200k.cost_usd))
+                .abs()
+                < 1e-6
+        );
     }
 }

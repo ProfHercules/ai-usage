@@ -498,7 +498,7 @@ impl AppSettings {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(file),

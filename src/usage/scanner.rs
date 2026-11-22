@@ -103,6 +103,7 @@ pub enum WorkerMsg {
         records: Arc<Vec<UsageRecord>>,
         statuses: Vec<ProviderSourceStatus>,
         scanned_at_ms: i64,
+        clock_now_ms: i64,
         silent: bool,
     },
 }
@@ -210,13 +211,19 @@ fn spawn_compute_worker_with(
                         records: recs,
                         statuses,
                         scanned_at_ms,
+                        clock_now_ms,
                         silent,
                     } => {
                         records = recs;
                         records_changed = true;
                         need_recompute = true;
-                        if scanned_at_ms > 0 {
-                            now_ms_override = Some(scanned_at_ms);
+                        let view_clock = if clock_now_ms > 0 {
+                            clock_now_ms
+                        } else {
+                            scanned_at_ms
+                        };
+                        if view_clock > 0 {
+                            now_ms_override = Some(view_clock);
                         }
                         completed_meta = Some(merge_completed_meta(
                             completed_meta.take(),
@@ -561,9 +568,11 @@ pub struct PersistentScannerState {
     pending_dirty_keys: HashSet<String>,
     pending_delete_keys: HashMap<String, Option<CacheRowRev>>,
     oversized_keys: HashSet<String>,
+    failed_file_fingerprints: HashMap<String, (u64, i64, Option<String>)>,
     pending_purge_rowids: Vec<i64>,
     last_statuses: Vec<ProviderSourceStatus>,
     cache_loaded: bool,
+    pending_incremental_reload: bool,
     pending_cache_reset: bool,
     initial_prune_done: bool,
     pending_ag_prune: bool,
@@ -580,6 +589,8 @@ pub struct PersistentScannerState {
     last_rates_success_ms: Arc<AtomicI64>,
     last_recovery_failure_at: Option<Instant>,
     recovery_backoff_secs: u64,
+    last_open_failure_at: Option<Instant>,
+    open_backoff_secs: u64,
 }
 
 impl PersistentScannerState {
@@ -592,6 +603,27 @@ impl PersistentScannerState {
             && self
                 .last_recovery_failure_at
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(self.recovery_backoff_secs))
+    }
+
+    fn open_backed_off(&self) -> bool {
+        self.open_backoff_secs > 0
+            && self
+                .last_open_failure_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(self.open_backoff_secs))
+    }
+
+    fn record_open_failure(&mut self) {
+        self.last_open_failure_at = Some(Instant::now());
+        self.open_backoff_secs = if self.open_backoff_secs == 0 {
+            30
+        } else {
+            (self.open_backoff_secs * 2).min(300)
+        };
+    }
+
+    fn clear_open_backoff(&mut self) {
+        self.last_open_failure_at = None;
+        self.open_backoff_secs = 0;
     }
 
     pub fn scan_isolated(
@@ -607,6 +639,7 @@ impl PersistentScannerState {
     fn handle_cache_file_replaced(&mut self) {
         self.sql_cache = None;
         self.cache_loaded = false;
+        self.pending_incremental_reload = false;
         self.known_disk_revs.clear();
     }
 
@@ -623,13 +656,15 @@ impl PersistentScannerState {
     fn recover_corrupt_cache(&mut self, cache_path: &Path) {
         self.sql_cache = None;
         self.pending_cache_reset = true;
+        self.pending_incremental_reload = false;
         self.pending_purge_rowids.clear();
         let snapshot: Vec<CachedFileEntry> = self.entries.values().cloned().collect();
-        match UsageSqlCache::reset_and_open_with_entries_checked(
+        match UsageSqlCache::reset_and_open_with_entries_checked_with_deletes(
             cache_path,
             &snapshot,
             &self.pending_dirty_keys,
             &self.known_disk_revs,
+            &self.pending_delete_keys,
             true,
         ) {
             RecoveryOutcome::Published(rebuilt, merged, oversized) => {
@@ -638,7 +673,9 @@ impl PersistentScannerState {
                 self.pending_cache_reset = false;
                 self.last_recovery_failure_at = None;
                 self.recovery_backoff_secs = 0;
+                self.clear_open_backoff();
                 self.pending_dirty_keys.clear();
+                self.pending_delete_keys.clear();
                 self.oversized_keys = oversized.into_iter().collect();
                 self.entries.clear();
                 self.known_disk_revs.clear();
@@ -655,6 +692,7 @@ impl PersistentScannerState {
                 self.last_recovery_failure_at = None;
                 self.recovery_backoff_secs = 0;
                 self.pending_dirty_keys.clear();
+                self.pending_delete_keys.clear();
                 self.known_disk_revs.clear();
                 self.cache_loaded = false;
             }
@@ -663,6 +701,7 @@ impl PersistentScannerState {
                 self.pending_cache_reset = false;
                 self.last_recovery_failure_at = None;
                 self.recovery_backoff_secs = 0;
+                self.clear_open_backoff();
                 self.known_disk_revs.clear();
                 self.cache_loaded = false;
             }
@@ -724,9 +763,14 @@ impl PersistentScannerState {
                 match cache.delete_keys_if_rev_matches(&targets) {
                     Ok(peer_rows) => {
                         self.pending_delete_keys.clear();
-                        for (k, fresh, rev) in peer_rows {
+                        for (k, fresh, rev, is_repaired) in peer_rows {
                             self.oversized_keys.remove(&k);
-                            self.known_disk_revs.insert(k.clone(), Some(rev));
+                            if is_repaired {
+                                self.known_disk_revs.insert(k.clone(), None);
+                                self.pending_dirty_keys.insert(k.clone());
+                            } else {
+                                self.known_disk_revs.insert(k.clone(), Some(rev));
+                            }
                             self.entries.insert(k, fresh);
                             refreshed_any = true;
                         }
@@ -757,6 +801,10 @@ impl PersistentScannerState {
                 Ok(res) => {
                     let deferred: HashSet<String> = res.deferred_keys.into_iter().collect();
                     let oversized: HashSet<String> = res.oversized_keys.into_iter().collect();
+                    let had_peer_deletes = !res.deleted_keys.is_empty();
+                    for k in &res.deleted_keys {
+                        self.oversized_keys.remove(k);
+                    }
                     for k in &keys {
                         if !deferred.contains(k) && !oversized.contains(k) {
                             self.oversized_keys.remove(k);
@@ -764,7 +812,10 @@ impl PersistentScannerState {
                     }
                     self.oversized_keys.extend(oversized);
                     self.pending_dirty_keys = deferred;
-                    (true, refreshed_any || !res.refreshed_keys.is_empty())
+                    (
+                        true,
+                        refreshed_any || !res.refreshed_keys.is_empty() || had_peer_deletes,
+                    )
                 }
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     self.recover_corrupt_cache(cache_path);
@@ -1179,7 +1230,11 @@ fn run_scan_core(
     {
         match cache.peer_wrote_since_last_sync() {
             Ok(true) => {
-                state.cache_loaded = false;
+                if state.known_disk_revs.is_empty() {
+                    state.cache_loaded = false;
+                } else {
+                    state.pending_incremental_reload = true;
+                }
                 entries_refreshed_from_disk = true;
             }
             Ok(false) => {}
@@ -1203,27 +1258,109 @@ fn run_scan_core(
             entries_refreshed_from_disk = true;
         }
     } else if state.sql_cache.is_none() {
-        match UsageSqlCache::open_with_recovery_salvaged(cache_path) {
-            Ok(OpenRecoveryOutcome::Opened(cache)) => {
-                state.sql_cache = Some(cache);
-            }
-            Ok(OpenRecoveryOutcome::OpenedWithOversized(cache, unpersisted, oversized)) => {
-                state.sql_cache = Some(cache);
-                for entry in unpersisted {
-                    state.entries.entry(entry.key.clone()).or_insert(entry);
+        let silent_backed_off =
+            live.as_ref().is_some_and(|ctx| ctx.silent) && state.open_backed_off();
+        if !silent_backed_off {
+            match UsageSqlCache::open_with_recovery_salvaged(cache_path) {
+                Ok(OpenRecoveryOutcome::Opened(cache)) => {
+                    state.clear_open_backoff();
+                    state.sql_cache = Some(cache);
                 }
-                state.oversized_keys.extend(oversized);
+                Ok(OpenRecoveryOutcome::OpenedWithOversized(cache, unpersisted, oversized)) => {
+                    state.clear_open_backoff();
+                    state.sql_cache = Some(cache);
+                    for entry in unpersisted {
+                        if !state.pending_delete_keys.contains_key(&entry.key) {
+                            state.entries.entry(entry.key.clone()).or_insert(entry);
+                        }
+                    }
+                    state.oversized_keys.extend(oversized);
+                    entries_refreshed_from_disk = true;
+                }
+                Ok(OpenRecoveryOutcome::FailedWithSalvaged(salvaged)) => {
+                    state.record_open_failure();
+                    for entry in salvaged {
+                        if !state.pending_delete_keys.contains_key(&entry.key) {
+                            state.pending_dirty_keys.insert(entry.key.clone());
+                            state.entries.entry(entry.key.clone()).or_insert(entry);
+                        }
+                    }
+                    state.cache_loaded = true;
+                    state.pending_cache_reset = true;
+                }
+                Err(_) => {
+                    state.record_open_failure();
+                }
+            }
+        }
+    }
+
+    if state.cache_loaded && state.pending_incremental_reload && state.sql_cache.is_some() {
+        let inc_res = state
+            .sql_cache
+            .as_mut()
+            .map(|cache| cache.load_changed_entries_and_purge_corrupt(&state.known_disk_revs));
+        match inc_res {
+            Some(Ok(result)) => {
+                state.pending_incremental_reload = false;
+                let repaired_set: HashSet<&str> =
+                    result.repaired_keys.iter().map(String::as_str).collect();
+                if !result.corrupt_needs_recovery {
+                    let prev_len = state.entries.len();
+                    state.entries.retain(|k, _| {
+                        result.present_keys.contains(k)
+                            || state.pending_dirty_keys.contains(k)
+                            || state.oversized_keys.contains(k)
+                    });
+                    if state.entries.len() != prev_len {
+                        state
+                            .known_disk_revs
+                            .retain(|k, _| state.entries.contains_key(k));
+                        entries_refreshed_from_disk = true;
+                    }
+                }
+                for (k, v) in result.changed_entries {
+                    if state.pending_delete_keys.contains_key(&k) {
+                        continue;
+                    }
+                    let is_repaired = repaired_set.contains(k.as_str());
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        state.entries.entry(k.clone())
+                    {
+                        let rev = (!is_repaired).then(|| v.row_rev());
+                        state.known_disk_revs.insert(k, rev);
+                        slot.insert(v);
+                        entries_refreshed_from_disk = true;
+                    } else if !state.pending_dirty_keys.contains(&k)
+                        && !state.oversized_keys.contains(&k)
+                    {
+                        let rev = (!is_repaired).then(|| v.row_rev());
+                        state.known_disk_revs.insert(k.clone(), rev);
+                        state.entries.insert(k, v);
+                        entries_refreshed_from_disk = true;
+                    }
+                }
+                for k in result.repaired_keys {
+                    if !state.pending_delete_keys.contains_key(&k) {
+                        state.pending_dirty_keys.insert(k);
+                    }
+                }
+                if result.corrupt_needs_recovery {
+                    state.recover_corrupt_cache(cache_path);
+                    entries_refreshed_from_disk = true;
+                } else if !result.pending_purge_rowids.is_empty() {
+                    state.pending_purge_rowids = result.pending_purge_rowids;
+                }
+            }
+            Some(Err(err)) if is_corrupt_sqlite_error(&err) => {
+                state.recover_corrupt_cache(cache_path);
                 entries_refreshed_from_disk = true;
             }
-            Ok(OpenRecoveryOutcome::FailedWithSalvaged(salvaged)) => {
-                for entry in salvaged {
-                    state.pending_dirty_keys.insert(entry.key.clone());
-                    state.entries.entry(entry.key.clone()).or_insert(entry);
-                }
-                state.cache_loaded = true;
-                state.pending_cache_reset = true;
+            Some(Err(err)) if is_db_moved_error(&err) => {
+                state.handle_cache_file_replaced();
+                entries_refreshed_from_disk = true;
             }
-            Err(_) => {}
+            Some(Err(_)) | None => {}
         }
     }
 
@@ -1255,6 +1392,9 @@ fn run_scan_core(
                         }
                     }
                     for (k, v) in result.entries {
+                        if state.pending_delete_keys.contains_key(&k) {
+                            continue;
+                        }
                         let is_repaired = repaired_set.contains(k.as_str());
                         if let std::collections::hash_map::Entry::Vacant(slot) =
                             state.entries.entry(k.clone())
@@ -1273,7 +1413,9 @@ fn run_scan_core(
                         }
                     }
                     for k in result.repaired_keys {
-                        state.pending_dirty_keys.insert(k);
+                        if !state.pending_delete_keys.contains_key(&k) {
+                            state.pending_dirty_keys.insert(k);
+                        }
                     }
                     state.cache_loaded = true;
                     if result.corrupt_needs_recovery {
@@ -1353,6 +1495,12 @@ fn run_scan_core(
     let mut cached_hits = 0usize;
     let mut batched_deferred_appends = 0usize;
 
+    if !state.failed_file_fingerprints.is_empty() {
+        state
+            .failed_file_fingerprints
+            .retain(|k, _| Path::new(k).exists());
+    }
+
     let silent_large_batch = live.as_ref().is_some_and(|ctx| ctx.silent);
     plan_transcript_provider(
         TaskKind::Claude,
@@ -1361,6 +1509,7 @@ fn run_scan_core(
         silent_large_batch,
         now_ms,
         &state.entries,
+        &state.failed_file_fingerprints,
         &mut tracks,
         &mut work_items,
         &mut cached_hits,
@@ -1373,6 +1522,7 @@ fn run_scan_core(
         silent_large_batch,
         now_ms,
         &state.entries,
+        &state.failed_file_fingerprints,
         &mut tracks,
         &mut work_items,
         &mut cached_hits,
@@ -1385,6 +1535,7 @@ fn run_scan_core(
         silent_large_batch,
         now_ms,
         &state.entries,
+        &state.failed_file_fingerprints,
         &mut tracks,
         &mut work_items,
         &mut cached_hits,
@@ -1397,6 +1548,7 @@ fn run_scan_core(
         silent_large_batch,
         now_ms,
         &state.entries,
+        &state.failed_file_fingerprints,
         &mut tracks,
         &mut work_items,
         &mut cached_hits,
@@ -1409,6 +1561,7 @@ fn run_scan_core(
         silent_large_batch,
         now_ms,
         &state.entries,
+        &state.failed_file_fingerprints,
         &mut tracks,
         &mut work_items,
         &mut cached_hits,
@@ -1435,6 +1588,13 @@ fn run_scan_core(
             });
             if unchanged {
                 cached_hits += 1;
+            } else if silent_large_batch
+                && state
+                    .failed_file_fingerprints
+                    .get(&key)
+                    .is_some_and(|(fs, fm, ffp)| *fs == size && *fm == mtime && *ffp == fp)
+            {
+                track.had_error = true;
             } else {
                 work_items.push(WorkItem {
                     kind: TaskKind::AntigravityDb,
@@ -1476,6 +1636,13 @@ fn run_scan_core(
             });
             if unchanged {
                 cached_hits += 1;
+            } else if silent_large_batch
+                && state
+                    .failed_file_fingerprints
+                    .get(&key)
+                    .is_some_and(|(fs, fm, ffp)| *fs == size && *fm == mtime && *ffp == fp)
+            {
+                track.had_error = true;
             } else {
                 work_items.push(WorkItem {
                     kind: TaskKind::OpenCodeDb,
@@ -1510,6 +1677,13 @@ fn run_scan_core(
             });
             if unchanged {
                 cached_hits += 1;
+            } else if silent_large_batch
+                && state
+                    .failed_file_fingerprints
+                    .get(&key)
+                    .is_some_and(|(fs, fm, ffp)| *fs == size && *fm == mtime && *ffp == fp)
+            {
+                track.had_error = true;
             } else {
                 work_items.push(WorkItem {
                     kind: TaskKind::OpenCodeJson,
@@ -1649,13 +1823,21 @@ fn run_scan_core(
             if let Some(ref mut cache) = state.sql_cache {
                 match cache.delete_keys_if_rev_matches(&deleted_over_targets) {
                     Ok(peer_rows) => {
-                        for (k, fresh, rev) in peer_rows {
+                        for (k, fresh, rev, is_repaired) in peer_rows {
                             state.oversized_keys.remove(&k);
-                            state.known_disk_revs.insert(k.clone(), Some(rev));
+                            if is_repaired {
+                                state.known_disk_revs.insert(k.clone(), None);
+                                state.pending_dirty_keys.insert(k.clone());
+                            } else {
+                                state.known_disk_revs.insert(k.clone(), Some(rev));
+                            }
                             state.entries.insert(k, fresh);
                         }
                     }
                     Err(err) if is_corrupt_sqlite_error(&err) => {
+                        for (k, rev) in deleted_over_targets {
+                            state.pending_delete_keys.insert(k, rev);
+                        }
                         state.recover_corrupt_cache(cache_path);
                     }
                     Err(err) if is_db_moved_error(&err) => {
@@ -1683,21 +1865,28 @@ fn run_scan_core(
 
     let clock_rolled =
         state.last_emitted_day != today_day || state.last_emitted_minute_bucket != minute_bucket;
-    let fast_skip_owned: Option<HashSet<String>> = (!state.oversized_keys.is_empty()).then(|| {
-        let mut s = state.pending_dirty_keys.clone();
-        s.extend(state.oversized_keys.iter().cloned());
-        s
-    });
-    let fast_skip = fast_skip_owned
-        .as_ref()
-        .unwrap_or(&state.pending_dirty_keys);
-    let non_ag_expired = entries_have_expired_non_ag(&state.entries, scan_since_ms, fast_skip);
     let ag_aged_out =
         scan_since_ms > 0 && state.next_ag_expiry_ms.is_some_and(|ts| ts < scan_since_ms);
     let non_ag_aged_out = scan_since_ms > 0
         && state
             .next_non_ag_expiry_ms
             .is_some_and(|ts| ts < scan_since_ms);
+    let non_ag_expired = scan_since_ms > 0
+        && (state.next_non_ag_expiry_ms.is_none()
+            || non_ag_aged_out
+            || entries_refreshed_from_disk)
+        && {
+            let fast_skip_owned: Option<HashSet<String>> =
+                (!state.oversized_keys.is_empty()).then(|| {
+                    let mut s = state.pending_dirty_keys.clone();
+                    s.extend(state.oversized_keys.iter().cloned());
+                    s
+                });
+            let fast_skip = fast_skip_owned
+                .as_ref()
+                .unwrap_or(&state.pending_dirty_keys);
+            entries_have_expired_non_ag(&state.entries, scan_since_ms, fast_skip)
+        };
     if ag_aged_out && retention_days.is_some() {
         state.pending_ag_prune = true;
     }
@@ -1787,11 +1976,21 @@ fn run_scan_core(
             let provider = outcome.kind.provider();
             let track = tracks.entry(provider).or_default();
             if outcome.vanished {
+                state.failed_file_fingerprints.remove(&outcome.key);
                 track.files_scanned = track.files_scanned.saturating_sub(1);
             } else if outcome.had_error {
+                state.failed_file_fingerprints.insert(
+                    outcome.key.clone(),
+                    (
+                        outcome.file_size,
+                        outcome.mtime_ms,
+                        outcome.fingerprint.clone(),
+                    ),
+                );
                 track.had_error = true;
                 error_files += 1;
             } else {
+                state.failed_file_fingerprints.remove(&outcome.key);
                 if let Some(ref st) = outcome.codex_state {
                     track.malformed_records += st.malformed_records;
                 }
@@ -1869,22 +2068,30 @@ fn run_scan_core(
         s.extend(state.oversized_keys.iter().cloned());
         s
     });
-    let has_expired_non_ag = {
+    let already_pruning = !state.initial_prune_done
+        || state.last_pruned_day != today_day
+        || state.last_pruned_retention_days != retention_days
+        || state.pending_ag_prune;
+    let has_expired_non_ag = if retention_days.is_some()
+        && !already_pruning
+        && (work_items_executed > 0
+            || non_ag_expired
+            || state
+                .next_non_ag_expiry_ms
+                .is_none_or(|ts| ts < scan_since_ms))
+    {
         let prune_skip = prune_skip_owned
             .as_ref()
             .unwrap_or(&state.pending_dirty_keys);
         entries_have_expired_non_ag(&state.entries, scan_since_ms, prune_skip)
+    } else {
+        false
     };
 
     if retention_days.is_none() {
         state.last_pruned_retention_days = None;
         state.pending_ag_prune = false;
-    } else if !state.initial_prune_done
-        || state.last_pruned_day != today_day
-        || state.last_pruned_retention_days != retention_days
-        || state.pending_ag_prune
-        || has_expired_non_ag
-    {
+    } else if already_pruning || has_expired_non_ag {
         if !flush_ok
             || !state.pending_purge_rowids.is_empty()
             || state.check_cache_file_replaced(cache_path)
@@ -1945,12 +2152,17 @@ fn run_scan_core(
     let mut next_ag: Option<i64> = None;
     let mut next_non_ag: Option<i64> = None;
     for r in &all_records {
-        let slot = if r.provider == UsageProviderKind::Antigravity {
-            &mut next_ag
-        } else {
-            &mut next_non_ag
-        };
-        *slot = Some(slot.map_or(r.timestamp_ms, |m| m.min(r.timestamp_ms)));
+        if r.provider == UsageProviderKind::Antigravity {
+            next_ag = Some(next_ag.map_or(r.timestamp_ms, |m| m.min(r.timestamp_ms)));
+        }
+    }
+    for entry in state.entries.values() {
+        if entry.provider == UsageProviderKind::Antigravity {
+            continue;
+        }
+        for r in &entry.records {
+            next_non_ag = Some(next_non_ag.map_or(r.timestamp_ms, |m| m.min(r.timestamp_ms)));
+        }
     }
     state.next_ag_expiry_ms = next_ag;
     state.next_non_ag_expiry_ms = next_non_ag;
@@ -1982,6 +2194,7 @@ fn run_scan_core(
             records: Arc::new(all_records),
             statuses,
             scanned_at_ms: reported_at_ms,
+            clock_now_ms: done_ms,
             silent: ctx.silent,
         });
         return ScanCycleSummary {
@@ -2065,6 +2278,7 @@ fn plan_transcript_provider(
     silent_large_batch: bool,
     now_ms: i64,
     entries: &HashMap<String, CachedFileEntry>,
+    failed_fps: &HashMap<String, (u64, i64, Option<String>)>,
     tracks: &mut HashMap<UsageProviderKind, ProviderTrack>,
     work_items: &mut Vec<WorkItem>,
     cached_hits: &mut usize,
@@ -2127,7 +2341,17 @@ fn plan_transcript_provider(
             continue;
         }
 
-        let resume_source = existing.filter(|c| can_reuse_checkpoint && size > c.next_offset);
+        if silent_large_batch
+            && failed_fps
+                .get(&key)
+                .is_some_and(|(fs, fm, ffp)| *fs == size && *fm == mtime && *ffp == fp)
+        {
+            track.had_error = true;
+            continue;
+        }
+
+        let resume_source =
+            existing.filter(|c| can_reuse_checkpoint && c.next_offset > 0 && size >= c.next_offset);
         let resume_offset = resume_source.map_or(0, |c| c.next_offset);
         let resume_guard = resume_source.and_then(|c| c.guard_hash);
         let codex_state = resume_source.and_then(|c| c.codex_state.clone());
@@ -2477,11 +2701,9 @@ fn apply_outcome(
         existing.file_size = file_size;
         existing.mtime_ms = outcome.mtime_ms;
         existing.next_offset = outcome.next_offset;
-        existing.scanned_since_ms = if dropped_delta {
-            existing.scanned_since_ms.max(scanned_since_ms)
-        } else {
-            existing.scanned_since_ms.min(scanned_since_ms)
-        };
+        if dropped_delta {
+            existing.scanned_since_ms = existing.scanned_since_ms.max(scanned_since_ms);
+        }
         existing.oversized_lines = existing
             .oversized_lines
             .saturating_add(outcome.oversized_lines);
@@ -2494,6 +2716,36 @@ fn apply_outcome(
         existing.updated_at_ms = updated_at_ms;
         let total_oversized = existing.oversized_lines;
         return Some((key, total_oversized));
+    }
+
+    if provider == UsageProviderKind::Antigravity
+        && let Some(ref mut new_unit) = outcome.ag_unit
+        && let Some(old_unit) = entries.get(&key).and_then(|e| e.ag_unit.as_ref())
+    {
+        let mut earliest_by_key: HashMap<&str, i64> = HashMap::new();
+        for cand in &old_unit.candidates {
+            if cand.timestamp_quality == 0 {
+                for ck in &cand.keys {
+                    earliest_by_key
+                        .entry(ck.as_str())
+                        .and_modify(|ts| *ts = (*ts).min(cand.record.timestamp_ms))
+                        .or_insert(cand.record.timestamp_ms);
+                }
+            }
+        }
+        if !earliest_by_key.is_empty() {
+            for cand in &mut new_unit.candidates {
+                if cand.timestamp_quality == 0 {
+                    let mut best = cand.record.timestamp_ms;
+                    for ck in &cand.keys {
+                        if let Some(&prev_ts) = earliest_by_key.get(ck.as_str()) {
+                            best = best.min(prev_ts);
+                        }
+                    }
+                    cand.record.timestamp_ms = best;
+                }
+            }
+        }
     }
 
     let total_oversized = outcome.oversized_lines;
@@ -2517,6 +2769,18 @@ fn apply_outcome(
     Some((key, total_oversized))
 }
 
+fn codex_response_id_from_dedupe<'a>(dedupe_key: &'a str, session_id: &str) -> Option<&'a str> {
+    let rest = dedupe_key.strip_prefix("codex:")?;
+    if !session_id.is_empty()
+        && let Some(after_sid) = rest.strip_prefix(session_id)
+        && let Some(rid) = after_sid.strip_prefix(':')
+    {
+        return (!rid.is_empty()).then_some(rid);
+    }
+    let (_, rid) = rest.split_once(':')?;
+    (!rid.is_empty()).then_some(rid)
+}
+
 fn assemble_all_records(
     entries: &HashMap<String, CachedFileEntry>,
     since_ms: i64,
@@ -2524,8 +2788,22 @@ fn assemble_all_records(
     let mut cap = 0usize;
     let mut codex_session_files: HashMap<&str, usize> = HashMap::new();
     let mut codex_parent_by_session: HashMap<&str, &str> = HashMap::new();
+    let mut oc_suppressed_ids: HashSet<&str> = HashSet::new();
     for entry in entries.values() {
         cap += entry.records.len();
+        if entry.provider == UsageProviderKind::OpenCode && !entry.key.ends_with(".json") {
+            for r in &entry.records {
+                if let Some(dk) = r.dedupe_key.as_deref()
+                    && let Some((_, aliases)) = dk.split_once('\x1f')
+                {
+                    for alias in aliases.split('\x1f') {
+                        if !alias.is_empty() {
+                            oc_suppressed_ids.insert(alias);
+                        }
+                    }
+                }
+            }
+        }
         if entry.provider == UsageProviderKind::Codex {
             if let Some(ref st) = entry.codex_state
                 && let Some(ref parent) = st.parent_session_id
@@ -2570,9 +2848,7 @@ fn assemble_all_records(
             for r in &entry.records {
                 if ancestors.contains(r.session_id.as_ref())
                     && let Some(dk) = r.dedupe_key.as_deref()
-                    && let Some(rest) = dk.strip_prefix("codex:")
-                    && let Some((_, rid)) = rest.split_once(':')
-                    && !rid.is_empty()
+                    && let Some(rid) = codex_response_id_from_dedupe(dk, r.session_id.as_ref())
                 {
                     codex_resp_by_session
                         .entry(r.session_id.as_ref())
@@ -2618,9 +2894,8 @@ fn assemble_all_records(
                     }
                     if !codex_resp_by_session.is_empty()
                         && let Some(dk) = rec.dedupe_key.as_deref()
-                        && let Some(rest) = dk.strip_prefix("codex:")
-                        && let Some((_, rid)) = rest.split_once(':')
-                        && !rid.is_empty()
+                        && let Some(rid) =
+                            codex_response_id_from_dedupe(dk, rec.session_id.as_ref())
                     {
                         let mut cur = codex_parent_by_session
                             .get(rec.session_id.as_ref())
@@ -2704,6 +2979,32 @@ fn assemble_all_records(
             UsageProviderKind::Antigravity => {
                 if let Some(ref unit) = entry.ag_unit {
                     ag_units.push(unit);
+                }
+            }
+            UsageProviderKind::OpenCode => {
+                let is_json = entry.key.ends_with(".json");
+                for rec in &entry.records {
+                    if since_ms > 0 && rec.timestamp_ms < since_ms {
+                        continue;
+                    }
+                    if is_json
+                        && !oc_suppressed_ids.is_empty()
+                        && let Some(dk) = rec.dedupe_key.as_deref()
+                        && let Some(msg_id) = dk.strip_prefix("opencode:")
+                        && oc_suppressed_ids.contains(msg_id)
+                    {
+                        continue;
+                    }
+                    if !is_json
+                        && let Some(dk) = rec.dedupe_key.as_deref()
+                        && let Some((canon, _)) = dk.split_once('\x1f')
+                    {
+                        let mut cleaned = rec.clone();
+                        cleaned.dedupe_key = Some(Arc::from(canon));
+                        all_records.push(cleaned);
+                    } else {
+                        all_records.push(rec.clone());
+                    }
                 }
             }
             _ => {
@@ -2871,6 +3172,7 @@ mod tests {
                 message: None,
             }],
             scanned_at_ms: now_ms,
+            clock_now_ms: now_ms,
             silent: false,
         });
 
@@ -3427,6 +3729,7 @@ mod tests {
             records: Arc::new(Vec::new()),
             statuses: Vec::new(),
             scanned_at_ms: now_ms,
+            clock_now_ms: now_ms,
             silent: false,
         });
         let _ = tx.send(WorkerMsg::ScanCompleted {
@@ -3434,6 +3737,7 @@ mod tests {
             records: Arc::new(Vec::new()),
             statuses: Vec::new(),
             scanned_at_ms: now_ms + 50,
+            clock_now_ms: now_ms + 50,
             silent: true,
         });
 
@@ -5601,11 +5905,20 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    struct ScopedTempDir(PathBuf);
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn large_active_transcript_batches_silent_polls_but_scans_on_manual_refresh() {
-        let root =
-            std::env::temp_dir().join(format!("ai_usage_large_batch_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root_guard = ScopedTempDir(
+            std::env::temp_dir().join(format!("ai_usage_large_batch_test_{}", std::process::id())),
+        );
+        let root = &root_guard.0;
+        let _ = fs::remove_dir_all(root);
         let claude_dir = root.join("claude").join("proj-big");
         fs::create_dir_all(&claude_dir).unwrap();
         let cache_path = root.join("cache.db");
@@ -5699,7 +6012,276 @@ mod tests {
             }
         }
         assert!(saw_two);
+    }
 
-        let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn r17_scanner_pending_delete_codex_colon_opencode_cross_source_and_ag_ts_preservation() {
+        let root_guard = ScopedTempDir(
+            std::env::temp_dir().join(format!("ai_usage_r17_scanner_{}", std::process::id())),
+        );
+        let root = &root_guard.0;
+        let _ = fs::remove_dir_all(root);
+        fs::create_dir_all(root).unwrap();
+        let cache_path = root.join("usage-cache.db");
+        let now_ms = 1_795_200_000_000i64;
+
+        let del_key = root
+            .join("vanished_del.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let peer_upd_key = root
+            .join("vanished_peer_upd.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let mk_entry = |k: &str, ts: i64, upd: i64, tok: u64| CachedFileEntry {
+            key: k.to_string(),
+            provider: UsageProviderKind::Claude,
+            file_size: 100,
+            mtime_ms: ts,
+            next_offset: 100,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: vec![UsageRecord {
+                provider: UsageProviderKind::Claude,
+                timestamp_ms: ts,
+                model: "claude-sonnet-4-6".into(),
+                rate_model: None,
+                session_id: "s".into(),
+                project: None,
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: tok,
+                    cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    output_tokens: 10,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: None,
+                speed: UsageSpeed::Standard,
+                dedupe_key: None,
+            }],
+            updated_at_ms: upd,
+        };
+        let e_del = mk_entry(&del_key, now_ms - 20 * DAY_MS, now_ms - 20 * DAY_MS, 100);
+        let e_peer_old = mk_entry(
+            &peer_upd_key,
+            now_ms - 20 * DAY_MS,
+            now_ms - 20 * DAY_MS,
+            200,
+        );
+        let e_peer_new = mk_entry(&peer_upd_key, now_ms - DAY_MS, now_ms, 500);
+        {
+            let mut c = UsageSqlCache::open_at(&cache_path).unwrap();
+            c.upsert_batch(&[e_del.clone(), e_peer_new.clone()])
+                .unwrap();
+        }
+        let mut st = PersistentScannerState::new();
+        st.pending_delete_keys
+            .insert(del_key.clone(), Some(e_del.row_rev()));
+        st.pending_delete_keys
+            .insert(peer_upd_key.clone(), Some(e_peer_old.row_rev()));
+        let dirs = ProviderDirs::default();
+        let sum = st.scan_isolated(&cache_path, &dirs, Some(7), now_ms);
+        assert_eq!(sum.records.len(), 1);
+        assert_eq!(sum.records[0].totals.uncached_input_tokens, 500);
+        assert!(st.pending_delete_keys.is_empty());
+        let disk = st.sql_cache.as_ref().unwrap().load_all_entries().unwrap();
+        assert!(!disk.contains_key(&del_key));
+        assert!(disk.contains_key(&peer_upd_key));
+
+        let mut codex_entries = HashMap::new();
+        let parent_st = crate::usage::providers::codex::CodexScanState {
+            session_id: "org:parent:1".into(),
+            ..Default::default()
+        };
+        let child_st = crate::usage::providers::codex::CodexScanState {
+            session_id: "org:child:2".into(),
+            parent_session_id: Some("org:parent:1".into()),
+            ..Default::default()
+        };
+        codex_entries.insert(
+            "/p.jsonl".to_string(),
+            CachedFileEntry {
+                provider: UsageProviderKind::Codex,
+                codex_state: Some(parent_st),
+                records: vec![UsageRecord {
+                    provider: UsageProviderKind::Codex,
+                    timestamp_ms: now_ms - 1000,
+                    model: "gpt-5.3-codex".into(),
+                    rate_model: None,
+                    session_id: "org:parent:1".into(),
+                    project: None,
+                    totals: UsageTokenTotals {
+                        uncached_input_tokens: 100,
+                        cached_input_tokens: 0,
+                        cache_creation_tokens: 0,
+                        output_tokens: 10,
+                        reasoning_tokens: 0,
+                    },
+                    cache_creation_1h_tokens: 0,
+                    reported_cost_usd: None,
+                    speed: UsageSpeed::Standard,
+                    dedupe_key: Some("codex:org:parent:1:resp-9".into()),
+                }],
+                ..mk_entry("/p.jsonl", now_ms, now_ms, 0)
+            },
+        );
+        codex_entries.insert(
+            "/c.jsonl".to_string(),
+            CachedFileEntry {
+                provider: UsageProviderKind::Codex,
+                codex_state: Some(child_st),
+                records: vec![UsageRecord {
+                    provider: UsageProviderKind::Codex,
+                    timestamp_ms: now_ms - 500,
+                    model: "gpt-5.3-codex".into(),
+                    rate_model: None,
+                    session_id: "org:child:2".into(),
+                    project: None,
+                    totals: UsageTokenTotals {
+                        uncached_input_tokens: 100,
+                        cached_input_tokens: 0,
+                        cache_creation_tokens: 0,
+                        output_tokens: 10,
+                        reasoning_tokens: 0,
+                    },
+                    cache_creation_1h_tokens: 0,
+                    reported_cost_usd: None,
+                    speed: UsageSpeed::Standard,
+                    dedupe_key: Some("codex:org:child:2:resp-9".into()),
+                }],
+                ..mk_entry("/c.jsonl", now_ms, now_ms, 0)
+            },
+        );
+        let codex_assembled = assemble_all_records(&codex_entries, 0);
+        assert_eq!(codex_assembled.len(), 1);
+        assert_eq!(codex_assembled[0].session_id.as_ref(), "org:parent:1");
+
+        let mut oc_entries = HashMap::new();
+        oc_entries.insert(
+            "/oc/opencode.db".to_string(),
+            CachedFileEntry {
+                provider: UsageProviderKind::OpenCode,
+                records: vec![UsageRecord {
+                    provider: UsageProviderKind::OpenCode,
+                    timestamp_ms: now_ms - 1000,
+                    model: "claude-sonnet-4-6".into(),
+                    rate_model: None,
+                    session_id: "parent-1".into(),
+                    project: None,
+                    totals: UsageTokenTotals {
+                        uncached_input_tokens: 100,
+                        cached_input_tokens: 0,
+                        cache_creation_tokens: 0,
+                        output_tokens: 20,
+                        reasoning_tokens: 0,
+                    },
+                    cache_creation_1h_tokens: 0,
+                    reported_cost_usd: None,
+                    speed: UsageSpeed::Standard,
+                    dedupe_key: Some("opencode:m-parent\x1fm-child-copy".into()),
+                }],
+                ..mk_entry("/oc/opencode.db", now_ms, now_ms, 0)
+            },
+        );
+        oc_entries.insert(
+            "/oc/storage/message/m-child-copy.json".to_string(),
+            CachedFileEntry {
+                provider: UsageProviderKind::OpenCode,
+                records: vec![UsageRecord {
+                    provider: UsageProviderKind::OpenCode,
+                    timestamp_ms: now_ms - 500,
+                    model: "claude-sonnet-4-6".into(),
+                    rate_model: None,
+                    session_id: "child-1".into(),
+                    project: None,
+                    totals: UsageTokenTotals {
+                        uncached_input_tokens: 100,
+                        cached_input_tokens: 0,
+                        cache_creation_tokens: 0,
+                        output_tokens: 20,
+                        reasoning_tokens: 0,
+                    },
+                    cache_creation_1h_tokens: 0,
+                    reported_cost_usd: None,
+                    speed: UsageSpeed::Standard,
+                    dedupe_key: Some("opencode:m-child-copy".into()),
+                }],
+                ..mk_entry("/oc/storage/message/m-child-copy.json", now_ms, now_ms, 0)
+            },
+        );
+        let oc_assembled = assemble_all_records(&oc_entries, 0);
+        assert_eq!(oc_assembled.len(), 1);
+        assert_eq!(
+            oc_assembled[0].dedupe_key.as_deref(),
+            Some("opencode:m-parent")
+        );
+
+        let mut ag_entries = HashMap::new();
+        let ag_key = "/ag/db.vscdb".to_string();
+        let mk_ag_outcome = |ts: i64| WorkerOutcome {
+            kind: TaskKind::AntigravityDb,
+            key: ag_key.clone(),
+            file_size: 100,
+            mtime_ms: ts,
+            resume_offset: 0,
+            next_offset: 100,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: Some(AntigravityDbCacheUnit {
+                candidates: vec![crate::usage::providers::antigravity::AntigravityCandidate {
+                    record: UsageRecord {
+                        provider: UsageProviderKind::Antigravity,
+                        timestamp_ms: ts,
+                        model: "gemini-3.5-flash".into(),
+                        rate_model: None,
+                        session_id: "ag-1".into(),
+                        project: None,
+                        totals: UsageTokenTotals {
+                            uncached_input_tokens: 50,
+                            cached_input_tokens: 0,
+                            cache_creation_tokens: 0,
+                            output_tokens: 10,
+                            reasoning_tokens: 0,
+                        },
+                        cache_creation_1h_tokens: 0,
+                        reported_cost_usd: None,
+                        speed: UsageSpeed::Standard,
+                        dedupe_key: None,
+                    },
+                    model_id: 1,
+                    model_quality: 2,
+                    keys: vec!["k-fallback".into()],
+                    timestamp_quality: 0,
+                }],
+                models: HashMap::new(),
+                project: None,
+            }),
+            delta_records: Vec::new(),
+            oversized_lines: 0,
+            reset_occurred: true,
+            had_error: false,
+            vanished: false,
+        };
+        apply_outcome(
+            &mut ag_entries,
+            mk_ag_outcome(now_ms - 5 * DAY_MS),
+            0,
+            now_ms,
+        );
+        apply_outcome(&mut ag_entries, mk_ag_outcome(now_ms), 0, now_ms + 1000);
+        assert_eq!(
+            ag_entries[&ag_key].ag_unit.as_ref().unwrap().candidates[0]
+                .record
+                .timestamp_ms,
+            now_ms - 5 * DAY_MS
+        );
     }
 }

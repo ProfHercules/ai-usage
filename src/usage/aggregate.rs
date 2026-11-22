@@ -1,5 +1,6 @@
 use chrono::{Duration, TimeZone, Utc};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -309,31 +310,34 @@ pub fn aggregate_records(
     };
 
     let has_bounds = coarse_min_ms != i64::MIN || coarse_max_ms != i64::MAX;
-    let dedupe_min_ms = if coarse_min_ms == i64::MIN {
-        i64::MIN
-    } else {
-        coarse_min_ms.saturating_sub(super::format::DAY_MS)
-    };
-    let dedupe_max_ms = if coarse_max_ms == i64::MAX {
-        i64::MAX
-    } else {
-        coarse_max_ms.saturating_add(super::format::DAY_MS)
-    };
+    let mut oc_alias_to_canon: FxHashMap<&str, &str> = FxHashMap::default();
     let mut in_win_total = 0usize;
     let mut in_win_dedupe = 0usize;
-    let mut in_win_oc_dedupe = 0usize;
-    let mut any_out_of_win_oc_keyed = false;
+    let mut in_win_keyed_mask = 0u8;
+    let mut out_of_win_keyed_mask = 0u8;
     for raw in records {
+        if raw.provider == UsageProviderKind::OpenCode
+            && let Some(ref key) = raw.dedupe_key
+            && key.contains('\x1f')
+        {
+            let mut parts = key.split('\x1f');
+            if let Some(canon) = parts.next() {
+                for alias_id in parts {
+                    if !alias_id.is_empty() {
+                        oc_alias_to_canon.entry(alias_id).or_insert(canon);
+                    }
+                }
+            }
+        }
         let in_coarse = raw.timestamp_ms >= coarse_min_ms && raw.timestamp_ms < coarse_max_ms;
         if raw.dedupe_key.is_some() {
+            let pbit = 1u8 << (raw.provider as u8);
             if in_coarse {
                 in_win_total += 1;
                 in_win_dedupe += 1;
-                if raw.provider == UsageProviderKind::OpenCode {
-                    in_win_oc_dedupe += 1;
-                }
-            } else if raw.provider == UsageProviderKind::OpenCode {
-                any_out_of_win_oc_keyed = true;
+                in_win_keyed_mask |= pbit;
+            } else {
+                out_of_win_keyed_mask |= pbit;
             }
         } else if in_coarse {
             in_win_total += 1;
@@ -343,22 +347,35 @@ pub fn aggregate_records(
         return Vec::new();
     }
 
-    let in_window_oc_keys: Option<FxHashSet<&str>> =
-        if has_bounds && any_out_of_win_oc_keyed && in_win_oc_dedupe > 0 {
-            let mut set = FxHashSet::with_capacity_and_hasher(in_win_oc_dedupe, Default::default());
-            for raw in records {
-                if raw.provider == UsageProviderKind::OpenCode
-                    && raw.timestamp_ms >= coarse_min_ms
-                    && raw.timestamp_ms < coarse_max_ms
-                    && let Some(ref key) = raw.dedupe_key
-                {
-                    set.insert(key.as_ref());
-                }
+    fn resolve_dedupe_key<'a>(
+        prov: UsageProviderKind,
+        raw_key: &'a str,
+        aliases: &FxHashMap<&'a str, &'a str>,
+    ) -> &'a str {
+        if prov == UsageProviderKind::OpenCode {
+            let base = raw_key.split('\x1f').next().unwrap_or(raw_key);
+            if !aliases.is_empty()
+                && let Some(id) = base.strip_prefix("opencode:")
+                && let Some(&canon) = aliases.get(id)
+            {
+                return canon;
             }
-            Some(set)
+            base
         } else {
-            None
-        };
+            raw_key
+        }
+    }
+    let normalize_dedupe_key =
+        |prov: UsageProviderKind, raw_key| resolve_dedupe_key(prov, raw_key, &oc_alias_to_canon);
+
+    let overlap_mask = if has_bounds {
+        in_win_keyed_mask & out_of_win_keyed_mask
+    } else {
+        0
+    };
+    const BLOOM_WORDS: usize = 2048;
+    const BLOOM_MASK: usize = (BLOOM_WORDS * 64) - 1;
+    let mut bloom = [0u64; BLOOM_WORDS];
 
     let mut buckets: FxHashMap<BucketKey, MutableBucket> = FxHashMap::with_capacity_and_hasher(
         (in_win_total / 8).clamp(16, 16384),
@@ -444,23 +461,191 @@ pub fn aggregate_records(
         }
     };
 
-    for raw in records {
-        let non_dedup_period = if let Some(ref key) = raw.dedupe_key {
-            if in_win_dedupe == 0 {
-                continue;
+    #[allow(clippy::too_many_arguments)]
+    fn merge_deduped_record(
+        provider: UsageProviderKind,
+        held_proj: &mut u32,
+        held: &mut CompactRecord,
+        project_idx: u32,
+        compact: CompactRecord,
+        model_pool: &StringPool,
+        proj_pool: &StringPool,
+        sess_pool: &BorrowedPool<'_>,
+    ) {
+        let a = held.totals;
+        let b = compact.totals;
+        if provider == UsageProviderKind::Grok {
+            if *held_proj == NONE_IDX && project_idx != NONE_IDX {
+                *held_proj = project_idx;
             }
-            if raw.provider == UsageProviderKind::OpenCode {
-                if raw.timestamp_ms < coarse_min_ms || raw.timestamp_ms >= coarse_max_ms {
-                    let Some(ref oc_keys) = in_window_oc_keys else {
-                        continue;
-                    };
-                    if !oc_keys.contains(key.as_ref()) {
-                        continue;
-                    }
+            if held.raw_model_idx == NONE_IDX
+                && compact.raw_model_idx != NONE_IDX
+                && compact.model_idx == held.model_idx
+            {
+                held.raw_model_idx = compact.raw_model_idx;
+            }
+            if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
+                held.session_idx = compact.session_idx;
+            }
+            held.timestamp_ms = held.timestamp_ms.max(compact.timestamp_ms);
+            held.reported_cost_usd = match (
+                valid_reported_cost(held.reported_cost_usd),
+                valid_reported_cost(compact.reported_cost_usd),
+            ) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+            held.totals = UsageTokenTotals {
+                uncached_input_tokens: a.uncached_input_tokens.min(b.uncached_input_tokens),
+                cached_input_tokens: a.cached_input_tokens.min(b.cached_input_tokens),
+                cache_creation_tokens: a.cache_creation_tokens.min(b.cache_creation_tokens),
+                output_tokens: a.output_tokens.min(b.output_tokens),
+                reasoning_tokens: a.reasoning_tokens.min(b.reasoning_tokens),
+            };
+        } else if provider == UsageProviderKind::OpenCode {
+            let a_tot = a.total_tokens();
+            let b_tot = b.total_tokens();
+            let a_cost = valid_reported_cost(held.reported_cost_usd);
+            let b_cost = valid_reported_cost(compact.reported_cost_usd);
+            let same_pricing_inputs = a == b
+                && held.model_idx == compact.model_idx
+                && held.rate_model_idx == compact.rate_model_idx
+                && held.speed == compact.speed
+                && held.cache_creation_1h_tokens == compact.cache_creation_1h_tokens;
+            let prefer_b = match b_tot.cmp(&a_tot) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => match compact.timestamp_ms.cmp(&held.timestamp_ms) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => match (a_cost, b_cost) {
+                        (Some(ac), Some(bc)) if ac.total_cmp(&bc).is_ne() => {
+                            bc.total_cmp(&ac).is_gt()
+                        }
+                        (None, Some(_)) => true,
+                        (Some(_), None) => false,
+                        _ => {
+                            let a_key = (
+                                model_pool.get(held.model_idx),
+                                if held.rate_model_idx == NONE_IDX {
+                                    ""
+                                } else {
+                                    model_pool.get(held.rate_model_idx)
+                                },
+                                if held.session_idx == NONE_IDX {
+                                    ""
+                                } else {
+                                    sess_pool.get(held.session_idx)
+                                },
+                                if *held_proj == NONE_IDX {
+                                    ""
+                                } else {
+                                    proj_pool.get(*held_proj)
+                                },
+                                a.uncached_input_tokens,
+                                a.cached_input_tokens,
+                                a.cache_creation_tokens,
+                                a.output_tokens,
+                                a.reasoning_tokens,
+                                held.cache_creation_1h_tokens,
+                                speed_rank(held.speed),
+                            );
+                            let b_key = (
+                                model_pool.get(compact.model_idx),
+                                if compact.rate_model_idx == NONE_IDX {
+                                    ""
+                                } else {
+                                    model_pool.get(compact.rate_model_idx)
+                                },
+                                if compact.session_idx == NONE_IDX {
+                                    ""
+                                } else {
+                                    sess_pool.get(compact.session_idx)
+                                },
+                                if project_idx == NONE_IDX {
+                                    ""
+                                } else {
+                                    proj_pool.get(project_idx)
+                                },
+                                b.uncached_input_tokens,
+                                b.cached_input_tokens,
+                                b.cache_creation_tokens,
+                                b.output_tokens,
+                                b.reasoning_tokens,
+                                compact.cache_creation_1h_tokens,
+                                speed_rank(compact.speed),
+                            );
+                            b_key > a_key
+                        }
+                    },
+                },
+            };
+            if prefer_b {
+                let fallback_sess = held.session_idx;
+                let fallback_cost = a_cost;
+                *held = compact;
+                if held.session_idx == NONE_IDX {
+                    held.session_idx = fallback_sess;
                 }
-            } else if raw.timestamp_ms < dedupe_min_ms || raw.timestamp_ms >= dedupe_max_ms {
-                continue;
+                if same_pricing_inputs && b_cost.is_none() {
+                    held.reported_cost_usd = fallback_cost;
+                }
+                if project_idx != NONE_IDX {
+                    *held_proj = project_idx;
+                }
+            } else {
+                if *held_proj == NONE_IDX && project_idx != NONE_IDX {
+                    *held_proj = project_idx;
+                }
+                if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
+                    held.session_idx = compact.session_idx;
+                }
+                if same_pricing_inputs && a_cost.is_none() {
+                    held.reported_cost_usd = b_cost;
+                }
             }
+        } else {
+            if *held_proj == NONE_IDX && project_idx != NONE_IDX {
+                *held_proj = project_idx;
+            }
+            if held.raw_model_idx == NONE_IDX
+                && compact.raw_model_idx != NONE_IDX
+                && compact.model_idx == held.model_idx
+            {
+                held.raw_model_idx = compact.raw_model_idx;
+            }
+            if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
+                held.session_idx = compact.session_idx;
+            }
+            held.timestamp_ms = held.timestamp_ms.max(compact.timestamp_ms);
+            if speed_rank(compact.speed) > speed_rank(held.speed) {
+                held.speed = compact.speed;
+            }
+            held.reported_cost_usd = match (
+                valid_reported_cost(held.reported_cost_usd),
+                valid_reported_cost(compact.reported_cost_usd),
+            ) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (x, y) => x.or(y),
+            };
+            held.cache_creation_1h_tokens = held
+                .cache_creation_1h_tokens
+                .max(compact.cache_creation_1h_tokens);
+            held.totals = UsageTokenTotals {
+                uncached_input_tokens: a.uncached_input_tokens.max(b.uncached_input_tokens),
+                cached_input_tokens: a.cached_input_tokens.max(b.cached_input_tokens),
+                cache_creation_tokens: a.cache_creation_tokens.max(b.cache_creation_tokens),
+                output_tokens: a.output_tokens.max(b.output_tokens),
+                reasoning_tokens: a.reasoning_tokens.max(b.reasoning_tokens),
+            };
+        }
+    }
+
+    for raw in records {
+        if raw.timestamp_ms < coarse_min_ms || raw.timestamp_ms >= coarse_max_ms {
+            continue;
+        }
+        let non_dedup_period = if raw.dedupe_key.is_some() {
             None
         } else {
             match classify_period(raw.timestamp_ms) {
@@ -549,154 +734,27 @@ pub fn aggregate_records(
         };
 
         if let Some(ref key) = raw.dedupe_key {
-            if let Some((held_proj, held)) = seen.get_mut(&(raw.provider, key.as_ref())) {
-                let a = held.totals;
-                let b = compact.totals;
-                if raw.provider == UsageProviderKind::Grok {
-                    if *held_proj == NONE_IDX && project_idx != NONE_IDX {
-                        *held_proj = project_idx;
-                    }
-                    if held.raw_model_idx == NONE_IDX
-                        && compact.raw_model_idx != NONE_IDX
-                        && compact.model_idx == held.model_idx
-                    {
-                        held.raw_model_idx = compact.raw_model_idx;
-                    }
-                    if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
-                        held.session_idx = compact.session_idx;
-                    }
-                    held.timestamp_ms = held.timestamp_ms.max(compact.timestamp_ms);
-                    held.reported_cost_usd = match (
-                        valid_reported_cost(held.reported_cost_usd),
-                        valid_reported_cost(compact.reported_cost_usd),
-                    ) {
-                        (Some(x), Some(y)) => Some(x.min(y)),
-                        (x, y) => x.or(y),
-                    };
-                    held.totals = UsageTokenTotals {
-                        uncached_input_tokens: a.uncached_input_tokens.min(b.uncached_input_tokens),
-                        cached_input_tokens: a.cached_input_tokens.min(b.cached_input_tokens),
-                        cache_creation_tokens: a.cache_creation_tokens.min(b.cache_creation_tokens),
-                        output_tokens: a.output_tokens.min(b.output_tokens),
-                        reasoning_tokens: a.reasoning_tokens.min(b.reasoning_tokens),
-                    };
-                } else if raw.provider == UsageProviderKind::OpenCode {
-                    let a_tot = a.total_tokens();
-                    let b_tot = b.total_tokens();
-                    let a_cost = valid_reported_cost(held.reported_cost_usd);
-                    let b_cost = valid_reported_cost(compact.reported_cost_usd);
-                    let same_pricing_inputs = a == b
-                        && held.model_idx == compact.model_idx
-                        && held.rate_model_idx == compact.rate_model_idx
-                        && held.speed == compact.speed
-                        && held.cache_creation_1h_tokens == compact.cache_creation_1h_tokens;
-                    let prefer_b = match b_tot.cmp(&a_tot) {
-                        std::cmp::Ordering::Greater => true,
-                        std::cmp::Ordering::Less => false,
-                        std::cmp::Ordering::Equal => {
-                            match compact.timestamp_ms.cmp(&held.timestamp_ms) {
-                                std::cmp::Ordering::Greater => true,
-                                std::cmp::Ordering::Less => false,
-                                std::cmp::Ordering::Equal => match (a_cost, b_cost) {
-                                    (Some(ac), Some(bc)) if ac.total_cmp(&bc).is_ne() => {
-                                        bc.total_cmp(&ac).is_gt()
-                                    }
-                                    (None, Some(_)) => true,
-                                    (Some(_), None) => false,
-                                    _ => {
-                                        let a_key = (
-                                            model_pool.get(held.model_idx),
-                                            if held.session_idx == NONE_IDX {
-                                                ""
-                                            } else {
-                                                sess_pool.get(held.session_idx)
-                                            },
-                                            if *held_proj == NONE_IDX {
-                                                ""
-                                            } else {
-                                                proj_pool.get(*held_proj)
-                                            },
-                                        );
-                                        let b_key = (
-                                            model_pool.get(compact.model_idx),
-                                            if compact.session_idx == NONE_IDX {
-                                                ""
-                                            } else {
-                                                sess_pool.get(compact.session_idx)
-                                            },
-                                            if project_idx == NONE_IDX {
-                                                ""
-                                            } else {
-                                                proj_pool.get(project_idx)
-                                            },
-                                        );
-                                        b_key > a_key
-                                    }
-                                },
-                            }
-                        }
-                    };
-                    if prefer_b {
-                        let fallback_sess = held.session_idx;
-                        let fallback_cost = a_cost;
-                        *held = compact;
-                        if held.session_idx == NONE_IDX {
-                            held.session_idx = fallback_sess;
-                        }
-                        if same_pricing_inputs && b_cost.is_none() {
-                            held.reported_cost_usd = fallback_cost;
-                        }
-                        if project_idx != NONE_IDX {
-                            *held_proj = project_idx;
-                        }
-                    } else {
-                        if *held_proj == NONE_IDX && project_idx != NONE_IDX {
-                            *held_proj = project_idx;
-                        }
-                        if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
-                            held.session_idx = compact.session_idx;
-                        }
-                        if same_pricing_inputs && a_cost.is_none() {
-                            held.reported_cost_usd = b_cost;
-                        }
-                    }
-                } else {
-                    if *held_proj == NONE_IDX && project_idx != NONE_IDX {
-                        *held_proj = project_idx;
-                    }
-                    if held.raw_model_idx == NONE_IDX
-                        && compact.raw_model_idx != NONE_IDX
-                        && compact.model_idx == held.model_idx
-                    {
-                        held.raw_model_idx = compact.raw_model_idx;
-                    }
-                    if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
-                        held.session_idx = compact.session_idx;
-                    }
-                    held.timestamp_ms = held.timestamp_ms.max(compact.timestamp_ms);
-                    if speed_rank(compact.speed) > speed_rank(held.speed) {
-                        held.speed = compact.speed;
-                    }
-                    held.reported_cost_usd = match (
-                        valid_reported_cost(held.reported_cost_usd),
-                        valid_reported_cost(compact.reported_cost_usd),
-                    ) {
-                        (Some(x), Some(y)) => Some(x.max(y)),
-                        (x, y) => x.or(y),
-                    };
-                    held.cache_creation_1h_tokens = held
-                        .cache_creation_1h_tokens
-                        .max(compact.cache_creation_1h_tokens);
-                    held.totals = UsageTokenTotals {
-                        uncached_input_tokens: a.uncached_input_tokens.max(b.uncached_input_tokens),
-                        cached_input_tokens: a.cached_input_tokens.max(b.cached_input_tokens),
-                        cache_creation_tokens: a.cache_creation_tokens.max(b.cache_creation_tokens),
-                        output_tokens: a.output_tokens.max(b.output_tokens),
-                        reasoning_tokens: a.reasoning_tokens.max(b.reasoning_tokens),
-                    };
-                }
+            let norm_key = normalize_dedupe_key(raw.provider, key.as_ref());
+            if let Some((held_proj, held)) = seen.get_mut(&(raw.provider, norm_key)) {
+                merge_deduped_record(
+                    raw.provider,
+                    held_proj,
+                    held,
+                    project_idx,
+                    compact,
+                    &model_pool,
+                    &proj_pool,
+                    &sess_pool,
+                );
             } else {
-                seen.insert((raw.provider, key.as_ref()), (project_idx, compact));
+                if ((1u8 << (raw.provider as u8)) & overlap_mask) != 0 {
+                    let h = seen.hasher().hash_one((raw.provider, norm_key));
+                    let b1 = (h as usize) & BLOOM_MASK;
+                    let b2 = ((h >> 17) as usize) & BLOOM_MASK;
+                    bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+                    bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+                }
+                seen.insert((raw.provider, norm_key), (project_idx, compact));
             }
         } else if let Some((period_idx, hour_start_ms)) = non_dedup_period {
             let bkey = BucketKey {
@@ -715,6 +773,120 @@ pub fn aggregate_records(
                 overrides,
                 &mut rate_memo,
             );
+        }
+    }
+
+    if overlap_mask != 0 && !seen.is_empty() {
+        for raw in records {
+            if raw.timestamp_ms >= coarse_min_ms && raw.timestamp_ms < coarse_max_ms {
+                continue;
+            }
+            if ((1u8 << (raw.provider as u8)) & overlap_mask) == 0 {
+                continue;
+            }
+            let Some(ref key) = raw.dedupe_key else {
+                continue;
+            };
+            let norm_key = normalize_dedupe_key(raw.provider, key.as_ref());
+            let h = seen.hasher().hash_one((raw.provider, norm_key));
+            let b1 = (h as usize) & BLOOM_MASK;
+            let b2 = ((h >> 17) as usize) & BLOOM_MASK;
+            if (bloom[b1 >> 6] & (1u64 << (b1 & 63))) == 0
+                || (bloom[b2 >> 6] & (1u64 << (b2 & 63))) == 0
+            {
+                continue;
+            }
+            if !seen.contains_key(&(raw.provider, norm_key)) {
+                continue;
+            }
+
+            let project_idx = match raw.project.as_deref() {
+                Some(raw_p) => {
+                    if let Some((prev_p, prev_id)) = last_raw_proj
+                        && prev_p == raw_p
+                    {
+                        prev_id
+                    } else {
+                        let trimmed = fast_trim(raw_p);
+                        let id = if trimmed.is_empty() {
+                            NONE_IDX
+                        } else if let Some(&id) = raw_proj_map.get(trimmed) {
+                            id
+                        } else {
+                            let resolved = project_resolver.resolve(trimmed);
+                            let id = if resolved.is_empty() {
+                                NONE_IDX
+                            } else {
+                                proj_pool.intern(&resolved)
+                            };
+                            raw_proj_map.insert(trimmed, id);
+                            id
+                        };
+                        last_raw_proj = Some((raw_p, id));
+                        id
+                    }
+                }
+                None => NONE_IDX,
+            };
+            let alias_hit = if has_aliases {
+                let trimmed = fast_trim(&raw.model);
+                if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+                    alias_lookup_buf.clear();
+                    alias_lookup_buf.push_str(trimmed);
+                    alias_lookup_buf.make_ascii_lowercase();
+                    alias_targets.get(alias_lookup_buf.as_str()).copied()
+                } else {
+                    alias_targets.get(trimmed).copied()
+                }
+            } else {
+                None
+            };
+            let (model_idx, rate_model_idx, raw_model_idx) =
+                if let Some((dst_idx, ag_rm, pi_rm)) = alias_hit {
+                    let rm_idx = match raw.provider {
+                        UsageProviderKind::Antigravity => ag_rm,
+                        UsageProviderKind::Pi => pi_rm,
+                        _ => NONE_IDX,
+                    };
+                    (dst_idx, rm_idx, model_pool.intern(&raw.model))
+                } else {
+                    let m_idx = model_pool.intern(&raw.model);
+                    let rm_idx = raw
+                        .rate_model
+                        .as_deref()
+                        .map(|rm| model_pool.intern(rm))
+                        .unwrap_or(NONE_IDX);
+                    (m_idx, rm_idx, NONE_IDX)
+                };
+            let session_idx = if raw.session_id.is_empty() {
+                NONE_IDX
+            } else {
+                sess_pool.intern(&raw.session_id)
+            };
+            let compact = CompactRecord {
+                provider: raw.provider,
+                timestamp_ms: raw.timestamp_ms,
+                model_idx,
+                rate_model_idx,
+                raw_model_idx,
+                session_idx,
+                totals: raw.totals,
+                cache_creation_1h_tokens: raw.cache_creation_1h_tokens,
+                reported_cost_usd: raw.reported_cost_usd,
+                speed: raw.speed,
+            };
+            if let Some((held_proj, held)) = seen.get_mut(&(raw.provider, norm_key)) {
+                merge_deduped_record(
+                    raw.provider,
+                    held_proj,
+                    held,
+                    project_idx,
+                    compact,
+                    &model_pool,
+                    &proj_pool,
+                    &sess_pool,
+                );
+            }
         }
     }
 
