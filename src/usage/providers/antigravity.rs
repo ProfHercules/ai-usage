@@ -1549,20 +1549,19 @@ mod tests {
                 .set_modified(old_t)
                 .unwrap();
             let wal_sidecar = PathBuf::from(format!("{}-wal", wal_db.display()));
-            if wal_sidecar.exists() && fs::metadata(&wal_sidecar).unwrap().len() > 0 {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(&wal_sidecar)
-                    .unwrap()
-                    .set_modified(new_t)
-                    .unwrap();
-                let wal_unit = read_antigravity_db_unit(&wal_db).expect("read wal db");
-                assert_eq!(wal_unit.candidates.len(), 1);
-                assert_eq!(
-                    wal_unit.candidates[0].record.timestamp_ms,
-                    1_794_000_000_000
-                );
-            }
+            assert!(wal_sidecar.exists() && fs::metadata(&wal_sidecar).unwrap().len() > 0);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&wal_sidecar)
+                .unwrap()
+                .set_modified(new_t)
+                .unwrap();
+            let wal_unit = read_antigravity_db_unit(&wal_db).expect("read wal db");
+            assert_eq!(wal_unit.candidates.len(), 1);
+            assert_eq!(
+                wal_unit.candidates[0].record.timestamp_ms,
+                1_794_000_000_000
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);

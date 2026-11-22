@@ -421,6 +421,9 @@ where
             }
             if truncated {
                 oversized_lines += 1;
+                if line_buf.capacity() > 256 * 1024 {
+                    line_buf = Vec::with_capacity(8192);
+                }
                 continue;
             }
             if let Ok(line) = std::str::from_utf8(&line_buf) {
@@ -434,11 +437,16 @@ where
                 if !trimmed.is_empty() && has_any_marker(trimmed, markers) {
                     let parsed = parse_line(trimmed, state);
                     if parsed.is_empty() {
-                        oversized_lines += 1;
+                        if serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_err() {
+                            oversized_lines += 1;
+                        }
                     } else {
                         records.extend(parsed);
                     }
                 }
+            }
+            if line_buf.capacity() > 256 * 1024 {
+                line_buf = Vec::with_capacity(8192);
             }
         }
         next_offset = file_len;
@@ -473,6 +481,9 @@ where
             oversized_lines += 1;
             next_offset += n as u64;
             streaming_hasher = line_hasher;
+            if line_buf.capacity() > 256 * 1024 {
+                line_buf = Vec::with_capacity(8192);
+            }
             continue;
         }
         let parsed = std::str::from_utf8(&line_buf).ok().map(str::trim);
@@ -485,13 +496,18 @@ where
             if !lossy_trimmed.is_empty() && has_any_marker(lossy_trimmed, markers) {
                 let recs = parse_line(lossy_trimmed, state);
                 if recs.is_empty() {
-                    oversized_lines += 1;
+                    if serde_json::from_str::<serde::de::IgnoredAny>(lossy_trimmed).is_err() {
+                        oversized_lines += 1;
+                    }
                 } else {
                     records.extend(recs);
                 }
             }
             next_offset += n as u64;
             streaming_hasher = line_hasher;
+            if line_buf.capacity() > 256 * 1024 {
+                line_buf = Vec::with_capacity(8192);
+            }
             continue;
         };
         if trimmed.is_empty() {
@@ -507,6 +523,9 @@ where
         }
         next_offset += n as u64;
         streaming_hasher = line_hasher;
+        if line_buf.capacity() > 256 * 1024 {
+            line_buf = Vec::with_capacity(8192);
+        }
     }
 
     let guard_hash = (next_offset > 0).then(|| streaming_hasher.finish());

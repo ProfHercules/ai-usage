@@ -13,7 +13,7 @@ use super::settings::app_data_dir;
 use super::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
 use super::{FxHashMap, FxHashSet};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 12;
+pub const CACHE_SCHEMA_VERSION: u32 = 13;
 const RECORDS_BIN_VERSION: u8 = 1;
 const AG_UNIT_BIN_VERSION: u8 = 1;
 const MAX_DECODE_ITEMS: usize = 5_000_000;
@@ -560,6 +560,41 @@ pub struct CachedFileEntry {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedFileMeta {
+    pub key: String,
+    pub provider: UsageProviderKind,
+    pub file_size: u64,
+    pub mtime_ms: i64,
+    pub next_offset: u64,
+    pub scanned_since_ms: i64,
+    pub oversized_lines: u64,
+    pub guard_hash: Option<u64>,
+    pub fingerprint: Option<String>,
+    pub codex_malformed_records: u64,
+    pub has_ag_unit: bool,
+    pub updated_at_ms: i64,
+}
+
+impl CachedFileEntry {
+    pub fn meta(&self) -> CachedFileMeta {
+        CachedFileMeta {
+            key: self.key.clone(),
+            provider: self.provider,
+            file_size: self.file_size,
+            mtime_ms: self.mtime_ms,
+            next_offset: self.next_offset,
+            scanned_since_ms: self.scanned_since_ms,
+            oversized_lines: self.oversized_lines,
+            guard_hash: self.guard_hash,
+            fingerprint: self.fingerprint.clone(),
+            codex_malformed_records: self.codex_state.as_ref().map_or(0, |s| s.malformed_records),
+            has_ag_unit: self.ag_unit.is_some(),
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+}
+
 pub fn usage_cache_db_path() -> PathBuf {
     app_data_dir().join("usage-cache.db")
 }
@@ -594,6 +629,8 @@ const CREATE_LATEST_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS cached_files (
     oversized_lines INTEGER NOT NULL DEFAULT 0,
     guard_hash INTEGER,
     fingerprint TEXT,
+    codex_malformed_records INTEGER NOT NULL DEFAULT 0,
+    has_ag_unit INTEGER NOT NULL DEFAULT 0,
     codex_state_json TEXT,
     pi_state_json TEXT,
     ag_unit_blob BLOB,
@@ -603,9 +640,9 @@ const CREATE_LATEST_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS cached_files (
 
 const UPSERT_CACHED_FILE_SQL: &str = "INSERT INTO cached_files (
     key, provider, file_size, mtime_ms, next_offset, scanned_since_ms,
-    oversized_lines, guard_hash, fingerprint, codex_state_json, pi_state_json,
-    ag_unit_blob, records_blob, updated_at_ms
- ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+    oversized_lines, guard_hash, fingerprint, codex_malformed_records, has_ag_unit,
+    codex_state_json, pi_state_json, ag_unit_blob, records_blob, updated_at_ms
+ ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
  ON CONFLICT(key) DO UPDATE SET
     provider = excluded.provider,
     file_size = excluded.file_size,
@@ -615,6 +652,8 @@ const UPSERT_CACHED_FILE_SQL: &str = "INSERT INTO cached_files (
     oversized_lines = excluded.oversized_lines,
     guard_hash = excluded.guard_hash,
     fingerprint = excluded.fingerprint,
+    codex_malformed_records = excluded.codex_malformed_records,
+    has_ag_unit = excluded.has_ag_unit,
     codex_state_json = excluded.codex_state_json,
     pi_state_json = excluded.pi_state_json,
     ag_unit_blob = excluded.ag_unit_blob,
@@ -631,6 +670,11 @@ fn execute_upsert(
             Some("cache entry exceeds maximum binary record count".to_string()),
         )
     })?;
+    let codex_malformed = entry
+        .codex_state
+        .as_ref()
+        .map_or(0u64, |s| s.malformed_records);
+    let has_ag_unit = i64::from(entry.ag_unit.is_some());
     let codex_state_json = entry
         .codex_state
         .as_ref()
@@ -658,6 +702,8 @@ fn execute_upsert(
         entry.oversized_lines.min(i64::MAX as u64) as i64,
         entry.guard_hash.map(|v| v as i64),
         entry.fingerprint,
+        codex_malformed.min(i64::MAX as u64) as i64,
+        has_ag_unit,
         codex_state_json,
         pi_state_json,
         ag_unit_blob,
@@ -665,6 +711,39 @@ fn execute_upsert(
         entry.updated_at_ms,
     ])?;
     Ok(())
+}
+
+fn decode_cached_file_meta_row(row: &rusqlite::Row<'_>) -> Option<CachedFileMeta> {
+    let key: String = row.get(1).ok()?;
+    let provider_raw: String = row.get(2).ok()?;
+    let provider = UsageProviderKind::from_id(&provider_raw)?;
+    let file_size: i64 = row.get(3).ok()?;
+    let mtime_ms: i64 = row.get(4).ok()?;
+    let next_offset: i64 = row.get(5).ok()?;
+    let scanned_since_ms: i64 = row.get(6).ok()?;
+    let oversized_lines: i64 = row.get(7).ok()?;
+    let codex_malformed: i64 = row.get(10).ok()?;
+    if file_size < 0 || next_offset < 0 || oversized_lines < 0 || codex_malformed < 0 {
+        return None;
+    }
+    let guard_hash: Option<i64> = row.get(8).ok()?;
+    let fingerprint: Option<String> = row.get(9).ok()?;
+    let has_ag_unit: i64 = row.get(11).ok()?;
+    let updated_at_ms: i64 = row.get(12).ok()?;
+    Some(CachedFileMeta {
+        key,
+        provider,
+        file_size: file_size as u64,
+        mtime_ms,
+        next_offset: next_offset as u64,
+        scanned_since_ms,
+        oversized_lines: oversized_lines as u64,
+        guard_hash: guard_hash.map(|v| v as u64),
+        fingerprint,
+        codex_malformed_records: codex_malformed as u64,
+        has_ag_unit: has_ag_unit != 0,
+        updated_at_ms,
+    })
 }
 
 fn decode_cached_file_row(
@@ -767,11 +846,11 @@ impl UsageSqlCache {
         )?;
 
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current_ver: u32 = tx
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+        let current_ver: i64 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .optional()?
             .unwrap_or(0);
-        if current_ver != CACHE_SCHEMA_VERSION {
+        if current_ver != i64::from(CACHE_SCHEMA_VERSION) {
             tx.execute_batch(&format!(
                 "DROP TABLE IF EXISTS cached_files;
                  {CREATE_LATEST_TABLE_SQL}
@@ -798,8 +877,109 @@ impl UsageSqlCache {
         Self::open_at(path)
     }
 
-    pub fn load_all_entries(&mut self) -> rusqlite::Result<HashMap<String, CachedFileEntry>> {
+    pub fn shrink_memory(&mut self) {
+        if let Some(ref conn) = self.conn {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+    }
+
+    pub fn load_file_metas(&mut self) -> rusqlite::Result<HashMap<String, CachedFileMeta>> {
         let mut map = HashMap::new();
+        let mut bad_rowids = Vec::new();
+        {
+            let mut stmt = self.conn_mut().prepare(
+                "SELECT rowid, key, provider, file_size, mtime_ms, next_offset, scanned_since_ms,
+                        oversized_lines, guard_hash, fingerprint, codex_malformed_records,
+                        has_ag_unit, updated_at_ms
+                 FROM cached_files",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let rowid = row.get::<_, i64>(0).ok();
+                if let Some(meta) = decode_cached_file_meta_row(row) {
+                    map.insert(meta.key.clone(), meta);
+                } else if let Some(id) = rowid {
+                    bad_rowids.push(id);
+                }
+            }
+        }
+        self.delete_rowids(&bad_rowids)?;
+        Ok(map)
+    }
+
+    pub fn load_entry(&mut self, key: &str) -> rusqlite::Result<Option<CachedFileEntry>> {
+        let mut str_pool: FxHashSet<Arc<str>> = FxHashSet::default();
+        let mut bad_rowid = None;
+        let found = {
+            let mut stmt = self.conn_mut().prepare(
+                "SELECT rowid, key, provider, file_size, mtime_ms, next_offset, scanned_since_ms,
+                        oversized_lines, guard_hash, fingerprint, codex_state_json, pi_state_json,
+                        ag_unit_blob, records_blob, updated_at_ms
+                 FROM cached_files
+                 WHERE key = ?1",
+            )?;
+            let mut rows = stmt.query(params![key])?;
+            if let Some(row) = rows.next()? {
+                let rowid = row.get::<_, i64>(0).ok();
+                if let Some(entry) = decode_cached_file_row(row, &mut str_pool) {
+                    Some(entry)
+                } else {
+                    bad_rowid = rowid;
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(id) = bad_rowid {
+            self.delete_rowids(&[id])?;
+        }
+        Ok(found)
+    }
+
+    pub fn load_resume_states(
+        &mut self,
+        key: &str,
+    ) -> rusqlite::Result<(Option<CodexScanState>, Option<PiScanState>)> {
+        let mut stmt = self
+            .conn_mut()
+            .prepare("SELECT codex_state_json, pi_state_json FROM cached_files WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        let Some(row) = rows.next()? else {
+            return Ok((None, None));
+        };
+        let codex_json: Option<String> = row.get(0).ok().flatten();
+        let pi_json: Option<String> = row.get(1).ok().flatten();
+        let codex = codex_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<CodexScanState>(s).ok());
+        let pi = pi_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<PiScanState>(s).ok());
+        Ok((codex, pi))
+    }
+
+    fn delete_rowids(&mut self, rowids: &[i64]) -> rusqlite::Result<()> {
+        if rowids.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut del = tx.prepare("DELETE FROM cached_files WHERE rowid = ?1")?;
+            for &id in rowids {
+                del.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn stream_entries_ordered(
+        &mut self,
+        mut visit: impl FnMut(CachedFileEntry),
+    ) -> rusqlite::Result<()> {
         let mut bad_rowids = Vec::new();
         let mut str_pool: FxHashSet<Arc<str>> = FxHashSet::default();
         {
@@ -807,63 +987,27 @@ impl UsageSqlCache {
                 "SELECT rowid, key, provider, file_size, mtime_ms, next_offset, scanned_since_ms,
                         oversized_lines, guard_hash, fingerprint, codex_state_json, pi_state_json,
                         ag_unit_blob, records_blob, updated_at_ms
-                 FROM cached_files",
+                 FROM cached_files
+                 ORDER BY key ASC",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let rowid = row.get::<_, i64>(0).ok();
                 if let Some(entry) = decode_cached_file_row(row, &mut str_pool) {
-                    map.insert(entry.key.clone(), entry);
+                    visit(entry);
                 } else if let Some(id) = rowid {
                     bad_rowids.push(id);
                 }
-            }
-        }
-        if !bad_rowids.is_empty() {
-            let tx = self
-                .conn_mut()
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            {
-                let mut del = tx.prepare("DELETE FROM cached_files WHERE rowid = ?1")?;
-                for id in bad_rowids {
-                    del.execute(params![id])?;
-                }
-            }
-            tx.commit()?;
-        }
-        Ok(map)
-    }
-
-    pub fn upsert_keys(
-        &mut self,
-        keys: &[String],
-        entries: &HashMap<String, CachedFileEntry>,
-    ) -> rusqlite::Result<Vec<String>> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut oversized = Vec::new();
-        let tx = self
-            .conn_mut()
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut stmt = tx.prepare(UPSERT_CACHED_FILE_SQL)?;
-            for key in keys {
-                if let Some(entry) = entries.get(key) {
-                    match execute_upsert(&mut stmt, entry) {
-                        Ok(()) => {}
-                        Err(err) if is_too_big_error(&err) => oversized.push(key.clone()),
-                        Err(err) => return Err(err),
-                    }
+                if str_pool.len() > 8192 {
+                    str_pool.clear();
                 }
             }
         }
-        tx.commit()?;
-        Ok(oversized)
+        self.delete_rowids(&bad_rowids)?;
+        Ok(())
     }
 
-    #[cfg(test)]
-    pub fn upsert_batch(&mut self, entries: &[CachedFileEntry]) -> rusqlite::Result<Vec<String>> {
+    pub fn upsert_entries(&mut self, entries: &[CachedFileEntry]) -> rusqlite::Result<Vec<String>> {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -885,6 +1029,223 @@ impl UsageSqlCache {
         Ok(oversized)
     }
 
+    pub fn prune_expired_disk(
+        &mut self,
+        file_metas: &mut HashMap<String, CachedFileMeta>,
+        retention_days: Option<u32>,
+        now_ms: i64,
+        memory_only: &mut HashMap<String, CachedFileEntry>,
+    ) -> rusqlite::Result<bool> {
+        let Some(cutoff) = retention_cutoff_ms(retention_days, now_ms) else {
+            return Ok(false);
+        };
+
+        let mut deleted_keys: Vec<String> = Vec::new();
+        let mut updated_entries: Vec<CachedFileEntry> = Vec::new();
+        let mut ag_entries: HashMap<String, CachedFileEntry> = HashMap::new();
+
+        for (k, e) in memory_only.iter() {
+            if e.provider == UsageProviderKind::Antigravity {
+                ag_entries.insert(k.clone(), e.clone());
+            } else {
+                let has_expired = e.records.iter().any(|r| r.timestamp_ms < cutoff);
+                if has_expired {
+                    let mut next = e.clone();
+                    next.records.retain(|r| r.timestamp_ms >= cutoff);
+                    if next.records.is_empty() && !Path::new(k).exists() {
+                        deleted_keys.push(k.clone());
+                    } else {
+                        next.scanned_since_ms = next.scanned_since_ms.max(cutoff);
+                        updated_entries.push(next);
+                    }
+                } else if e.records.is_empty() && !Path::new(k).exists() {
+                    deleted_keys.push(k.clone());
+                }
+            }
+        }
+
+        let mut bad_rowids = Vec::new();
+        {
+            let mut str_pool: FxHashSet<Arc<str>> = FxHashSet::default();
+            let mut stmt = self.conn_mut().prepare(
+                "SELECT rowid, key, provider, file_size, mtime_ms, next_offset, scanned_since_ms,
+                        oversized_lines, guard_hash, fingerprint, codex_state_json, pi_state_json,
+                        ag_unit_blob, records_blob, updated_at_ms
+                 FROM cached_files",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let rowid = row.get::<_, i64>(0).ok();
+                let Some(entry) = decode_cached_file_row(row, &mut str_pool) else {
+                    if let Some(id) = rowid {
+                        bad_rowids.push(id);
+                    }
+                    continue;
+                };
+                if str_pool.len() > 8192 {
+                    str_pool.clear();
+                }
+                if memory_only.contains_key(&entry.key) {
+                    continue;
+                }
+                if entry.provider == UsageProviderKind::Antigravity {
+                    ag_entries.insert(entry.key.clone(), entry);
+                    continue;
+                }
+                let has_expired = entry.records.iter().any(|r| r.timestamp_ms < cutoff);
+                if !has_expired {
+                    if entry.records.is_empty() && !Path::new(&entry.key).exists() {
+                        deleted_keys.push(entry.key);
+                    }
+                    continue;
+                }
+                let mut next = entry;
+                next.records.retain(|r| r.timestamp_ms >= cutoff);
+                if next.records.is_empty() && !Path::new(&next.key).exists() {
+                    deleted_keys.push(next.key);
+                } else {
+                    next.scanned_since_ms = next.scanned_since_ms.max(cutoff);
+                    updated_entries.push(next);
+                }
+            }
+        }
+
+        if !ag_entries.is_empty() {
+            let mut ag_ordered: Vec<(&str, bool, &AntigravityDbCacheUnit)> = ag_entries
+                .iter()
+                .filter_map(|(k, e)| {
+                    e.ag_unit
+                        .as_ref()
+                        .map(|u| (k.as_str(), Path::new(k).exists(), u))
+                })
+                .collect();
+            ag_ordered.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let ag_refs: Vec<(&AntigravityDbCacheUnit, bool)> = ag_ordered
+                .iter()
+                .map(|(_, exists, u)| (*u, *exists))
+                .collect();
+            let ag_resolved =
+                super::providers::antigravity::resolve_antigravity_candidate_timestamps(&ag_refs);
+            let ag_info_by_key: HashMap<String, (bool, Vec<(i64, bool)>)> = ag_ordered
+                .into_iter()
+                .map(|(k, exists, _)| (k.to_string(), exists))
+                .zip(ag_resolved)
+                .map(|((k, exists), info)| (k, (exists, info)))
+                .collect();
+
+            for (key, entry) in ag_entries {
+                let exists = ag_info_by_key
+                    .get(&key)
+                    .map(|(ex, _)| *ex)
+                    .unwrap_or_else(|| Path::new(&key).exists());
+                if exists {
+                    continue;
+                }
+                let Some(ag_unit) = entry.ag_unit.as_ref() else {
+                    deleted_keys.push(key);
+                    continue;
+                };
+                if ag_unit.candidates.is_empty() {
+                    deleted_keys.push(key);
+                    continue;
+                }
+                let Some((_, info_list)) = ag_info_by_key.get(&key) else {
+                    deleted_keys.push(key);
+                    continue;
+                };
+                let any_dropped = (0..ag_unit.candidates.len()).any(|idx| {
+                    let (resolved, in_live_group) =
+                        info_list.get(idx).copied().unwrap_or((i64::MAX, false));
+                    resolved < cutoff && !in_live_group
+                });
+                if !any_dropped {
+                    continue;
+                }
+                let mut next = entry;
+                if let Some(u) = next.ag_unit.as_mut() {
+                    let mut idx = 0usize;
+                    u.candidates.retain(|_| {
+                        let (resolved, in_live_group) =
+                            info_list.get(idx).copied().unwrap_or((i64::MAX, false));
+                        idx += 1;
+                        resolved >= cutoff || in_live_group
+                    });
+                    if u.candidates.is_empty() {
+                        deleted_keys.push(key);
+                    } else {
+                        next.scanned_since_ms = next.scanned_since_ms.max(cutoff);
+                        updated_entries.push(next);
+                    }
+                }
+            }
+        }
+
+        if deleted_keys.is_empty() && updated_entries.is_empty() && bad_rowids.is_empty() {
+            return Ok(false);
+        }
+
+        let mut new_oversized: HashSet<String> = HashSet::new();
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            if !bad_rowids.is_empty() {
+                let mut del_rid = tx.prepare("DELETE FROM cached_files WHERE rowid = ?1")?;
+                for id in &bad_rowids {
+                    del_rid.execute(params![id])?;
+                }
+            }
+            if !deleted_keys.is_empty() {
+                let mut del = tx.prepare("DELETE FROM cached_files WHERE key = ?1")?;
+                for key in &deleted_keys {
+                    del.execute(params![key])?;
+                }
+            }
+            if !updated_entries.is_empty() {
+                let mut ins = tx.prepare(UPSERT_CACHED_FILE_SQL)?;
+                for entry in &updated_entries {
+                    match execute_upsert(&mut ins, entry) {
+                        Ok(()) => {}
+                        Err(err) if is_too_big_error(&err) => {
+                            new_oversized.insert(entry.key.clone());
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+
+        for key in &deleted_keys {
+            file_metas.remove(key);
+            memory_only.remove(key);
+        }
+        for entry in updated_entries {
+            let meta = entry.meta();
+            file_metas.insert(entry.key.clone(), meta);
+            if new_oversized.contains(&entry.key) {
+                memory_only.insert(entry.key.clone(), entry);
+            } else {
+                memory_only.remove(&entry.key);
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub fn load_all_entries(&mut self) -> rusqlite::Result<HashMap<String, CachedFileEntry>> {
+        let mut map = HashMap::new();
+        self.stream_entries_ordered(|entry| {
+            map.insert(entry.key.clone(), entry);
+        })?;
+        Ok(map)
+    }
+
+    #[cfg(test)]
+    pub fn upsert_batch(&mut self, entries: &[CachedFileEntry]) -> rusqlite::Result<Vec<String>> {
+        self.upsert_entries(entries)
+    }
+
     #[cfg(test)]
     pub fn delete_keys(&mut self, keys: &[String]) -> rusqlite::Result<()> {
         if keys.is_empty() {
@@ -901,160 +1262,6 @@ impl UsageSqlCache {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    pub fn prune_expired(
-        &mut self,
-        entries: &mut HashMap<String, CachedFileEntry>,
-        retention_days: Option<u32>,
-        now_ms: i64,
-        oversized_keys: &mut HashSet<String>,
-    ) -> rusqlite::Result<bool> {
-        let Some(cutoff) = retention_cutoff_ms(retention_days, now_ms) else {
-            return Ok(false);
-        };
-
-        let mut deleted_keys: Vec<String> = Vec::new();
-        let mut updated_entries: Vec<(String, CachedFileEntry)> = Vec::new();
-
-        let has_ag = entries
-            .values()
-            .any(|e| e.provider == UsageProviderKind::Antigravity);
-        let ag_info_by_key: HashMap<String, (bool, Vec<(i64, bool)>)> = if has_ag {
-            let mut ag_ordered: Vec<(&str, bool, &AntigravityDbCacheUnit)> = entries
-                .iter()
-                .filter(|(_, e)| e.provider == UsageProviderKind::Antigravity)
-                .filter_map(|(k, e)| {
-                    e.ag_unit
-                        .as_ref()
-                        .map(|u| (k.as_str(), Path::new(k).exists(), u))
-                })
-                .collect();
-            ag_ordered.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            let ag_refs: Vec<(&AntigravityDbCacheUnit, bool)> = ag_ordered
-                .iter()
-                .map(|(_, exists, u)| (*u, *exists))
-                .collect();
-            let ag_resolved =
-                super::providers::antigravity::resolve_antigravity_candidate_timestamps(&ag_refs);
-            ag_ordered
-                .into_iter()
-                .map(|(k, exists, _)| (k.to_string(), exists))
-                .zip(ag_resolved)
-                .map(|((k, exists), info)| (k, (exists, info)))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-
-        for (key, entry) in entries.iter() {
-            if entry.provider == UsageProviderKind::Antigravity {
-                let exists = ag_info_by_key
-                    .get(key)
-                    .map(|(ex, _)| *ex)
-                    .unwrap_or_else(|| Path::new(key).exists());
-                if exists {
-                    continue;
-                }
-                let Some(ag_unit) = entry.ag_unit.as_ref() else {
-                    deleted_keys.push(key.clone());
-                    continue;
-                };
-                if ag_unit.candidates.is_empty() {
-                    deleted_keys.push(key.clone());
-                    continue;
-                }
-                let Some((_, info_list)) = ag_info_by_key.get(key) else {
-                    deleted_keys.push(key.clone());
-                    continue;
-                };
-                let any_dropped = (0..ag_unit.candidates.len()).any(|idx| {
-                    let (resolved, in_live_group) =
-                        info_list.get(idx).copied().unwrap_or((i64::MAX, false));
-                    resolved < cutoff && !in_live_group
-                });
-                if !any_dropped {
-                    continue;
-                }
-                let mut next = entry.clone();
-                if let Some(u) = next.ag_unit.as_mut() {
-                    let mut idx = 0usize;
-                    u.candidates.retain(|_| {
-                        let (resolved, in_live_group) =
-                            info_list.get(idx).copied().unwrap_or((i64::MAX, false));
-                        idx += 1;
-                        resolved >= cutoff || in_live_group
-                    });
-                    if u.candidates.is_empty() {
-                        deleted_keys.push(key.clone());
-                    } else {
-                        next.scanned_since_ms = next.scanned_since_ms.max(cutoff);
-                        updated_entries.push((key.clone(), next));
-                    }
-                }
-                continue;
-            }
-
-            let has_expired = entry.records.iter().any(|r| r.timestamp_ms < cutoff);
-            if !has_expired {
-                if entry.records.is_empty() && !Path::new(key).exists() {
-                    deleted_keys.push(key.clone());
-                }
-                continue;
-            }
-            let mut next = entry.clone();
-            next.records.retain(|r| r.timestamp_ms >= cutoff);
-            if next.records.is_empty() && !Path::new(key).exists() {
-                deleted_keys.push(key.clone());
-            } else {
-                next.scanned_since_ms = next.scanned_since_ms.max(cutoff);
-                updated_entries.push((key.clone(), next));
-            }
-        }
-
-        if deleted_keys.is_empty() && updated_entries.is_empty() {
-            return Ok(false);
-        }
-
-        let mut new_oversized: HashSet<String> = HashSet::new();
-        let tx = self
-            .conn_mut()
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            if !deleted_keys.is_empty() {
-                let mut del = tx.prepare("DELETE FROM cached_files WHERE key = ?1")?;
-                for key in &deleted_keys {
-                    del.execute(params![key])?;
-                }
-            }
-            if !updated_entries.is_empty() {
-                let mut ins = tx.prepare(UPSERT_CACHED_FILE_SQL)?;
-                for (key, entry) in &updated_entries {
-                    match execute_upsert(&mut ins, entry) {
-                        Ok(()) => {}
-                        Err(err) if is_too_big_error(&err) => {
-                            new_oversized.insert(key.clone());
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-        }
-        tx.commit()?;
-
-        for key in &deleted_keys {
-            entries.remove(key);
-            oversized_keys.remove(key);
-        }
-        for (key, entry) in updated_entries {
-            if new_oversized.contains(&key) {
-                oversized_keys.insert(key.clone());
-            } else {
-                oversized_keys.remove(&key);
-            }
-            entries.insert(key, entry);
-        }
-        Ok(true)
     }
 }
 
@@ -1171,7 +1378,7 @@ mod tests {
             conn.execute_batch(
                 "CREATE TABLE cached_files (key TEXT PRIMARY KEY, old_col TEXT);
                  INSERT INTO cached_files VALUES ('old', 'x');
-                 PRAGMA user_version = 3;",
+                 PRAGMA user_version = -1;",
             )
             .unwrap();
         }
@@ -1277,21 +1484,21 @@ mod tests {
                 ag_live_entry.clone(),
             ])
             .unwrap();
-        let mut entries = HashMap::from([
-            (live_key.clone(), live_entry),
-            (vanished_key.clone(), vanished_entry),
-            (ag_arch_key.clone(), ag_arch),
-            (ag_live_key.clone(), ag_live_entry),
+        let mut metas = HashMap::from([
+            (live_key.clone(), live_entry.meta()),
+            (vanished_key.clone(), vanished_entry.meta()),
+            (ag_arch_key.clone(), ag_arch.meta()),
+            (ag_live_key.clone(), ag_live_entry.meta()),
         ]);
-        let mut oversized = HashSet::new();
+        let mut memory_only = HashMap::new();
         assert!(
             cache
-                .prune_expired(&mut entries, Some(7), now_ms, &mut oversized)
+                .prune_expired_disk(&mut metas, Some(7), now_ms, &mut memory_only)
                 .unwrap()
         );
-        assert!(!entries.contains_key(&vanished_key));
-        assert_eq!(entries[&live_key].records.len(), 1);
-        assert!(entries.contains_key(&ag_arch_key));
+        assert!(!metas.contains_key(&vanished_key));
+        assert!(metas.contains_key(&live_key));
+        assert!(metas.contains_key(&ag_arch_key));
 
         let disk = cache.load_all_entries().unwrap();
         assert!(!disk.contains_key(&vanished_key));

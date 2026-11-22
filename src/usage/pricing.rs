@@ -652,22 +652,22 @@ impl RateTable {
                             fb_tier.rate.standard,
                             dst_base_std,
                         );
-                        let tier_fast = fb_tier
-                            .rate
+                        let tier_fast = dst
+                            .speeds
                             .fast
-                            .map(|f| scale_override_token_rates(fb_tier.rate.standard, f, tier_std))
+                            .map(|df| scale_override_token_rates(dst_base_std, df, tier_std))
                             .or_else(|| {
-                                dst.speeds.fast.map(|df| {
-                                    scale_override_token_rates(dst_base_std, df, tier_std)
+                                fb_tier.rate.fast.map(|f| {
+                                    scale_override_token_rates(fb_tier.rate.standard, f, tier_std)
                                 })
                             });
-                        let tier_uf = fb_tier
-                            .rate
+                        let tier_uf = dst
+                            .speeds
                             .ultrafast
-                            .map(|u| scale_override_token_rates(fb_tier.rate.standard, u, tier_std))
+                            .map(|du| scale_override_token_rates(dst_base_std, du, tier_std))
                             .or_else(|| {
-                                dst.speeds.ultrafast.map(|du| {
-                                    scale_override_token_rates(dst_base_std, du, tier_std)
+                                fb_tier.rate.ultrafast.map(|u| {
+                                    scale_override_token_rates(fb_tier.rate.standard, u, tier_std)
                                 })
                             });
                         dst.context_tiers.push(ContextTier {
@@ -1076,8 +1076,7 @@ fn strip_variant_suffix(key: &str) -> &str {
     }
 }
 
-fn rates_at(rate: &ModelRate, speed: UsageSpeed, totals: UsageTokenTotals) -> TokenRates {
-    let prompt = totals.prompt_tokens();
+fn rates_at_prompt(rate: &ModelRate, speed: UsageSpeed, prompt: u64) -> TokenRates {
     let tier = rate
         .context_tiers
         .iter()
@@ -1138,6 +1137,26 @@ pub(crate) fn price_and_savings_with_rate(
     reported_cost_usd: Option<f64>,
     speed: UsageSpeed,
 ) -> (PricedUsage, f64) {
+    price_and_savings_with_prompt_and_rate(
+        rate,
+        is_override,
+        totals,
+        totals.prompt_tokens(),
+        cache_creation_1h_tokens,
+        reported_cost_usd,
+        speed,
+    )
+}
+
+pub(crate) fn price_and_savings_with_prompt_and_rate(
+    rate: Option<&ModelRate>,
+    is_override: bool,
+    totals: UsageTokenTotals,
+    prompt_tokens_for_tier: u64,
+    cache_creation_1h_tokens: u64,
+    reported_cost_usd: Option<f64>,
+    speed: UsageSpeed,
+) -> (PricedUsage, f64) {
     let reported = if !is_override {
         reported_cost_usd.filter(|v| v.is_finite() && (0.0..=MAX_REPORTED_COST_USD).contains(v))
     } else {
@@ -1159,7 +1178,7 @@ pub(crate) fn price_and_savings_with_rate(
         return (priced, 0.0);
     };
 
-    let active_rates = rates_at(rate, speed, totals);
+    let active_rates = rates_at_prompt(rate, speed, prompt_tokens_for_tier);
     let raw_savings = totals.cached_input_tokens as f64
         * (active_rates.input_cost_per_token - active_rates.cache_read_cost_per_token).max(0.0);
     let savings = if raw_savings.is_finite() {
@@ -1200,7 +1219,7 @@ pub(crate) fn price_and_savings_with_rate(
         let std_cost = sum_categories(cost_by_category_parts(
             totals,
             cache_creation_1h_tokens,
-            rates_at(rate, UsageSpeed::Standard, totals),
+            rates_at_prompt(rate, UsageSpeed::Standard, prompt_tokens_for_tier),
         ));
         let diff = (list_cost_usd - std_cost).max(0.0);
         if diff.is_finite() { diff } else { 0.0 }
@@ -2124,5 +2143,22 @@ mod tests {
         let nt_fast_201 = price_usage(&merged_no_tiers, &mk(200_001, UsageSpeed::Fast), None);
         assert!(nt_std_201.cost_usd > nt_std_200.cost_usd + 2.0);
         assert!((nt_fast_201.cost_usd - nt_std_201.cost_usd * 6.0).abs() < 1e-6);
+
+        let catalog_2x_fast = json!({
+            "claude-opus-4-6": {
+                "input_cost_per_token": 0.000005,
+                "output_cost_per_token": 0.000025,
+                "cache_read_input_token_cost": 0.0000005,
+                "cache_creation_input_token_cost": 0.00000625,
+                "provider_specific_entry": {
+                    "fast": 2.0
+                }
+            }
+        });
+        let merged_2x = RateTable::parse_litellm_json(&catalog_2x_fast)
+            .merge_fallback(RateTable::built_in_fallback());
+        let two_std_201 = price_usage(&merged_2x, &mk(200_001, UsageSpeed::Standard), None);
+        let two_fast_201 = price_usage(&merged_2x, &mk(200_001, UsageSpeed::Fast), None);
+        assert!((two_fast_201.cost_usd - two_std_201.cost_usd * 2.0).abs() < 1e-6);
     }
 }

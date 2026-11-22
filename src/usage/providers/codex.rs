@@ -1207,15 +1207,6 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                 return Vec::new();
             }
             let pending = std::mem::take(&mut state.unreported_requests);
-            let latest_cum_at = state.latest_cumulative_at_ms;
-            let mut live_pending = Vec::with_capacity(pending.len());
-            for req in pending {
-                if latest_cum_at.is_some_and(|t| req.timestamp_ms < t) {
-                    state.malformed_records += 1;
-                } else {
-                    live_pending.push(req);
-                }
-            }
             state.suppressing_fork_copies = false;
             state.last_usage_signature = None;
             state.request_ledger_active = true;
@@ -1225,12 +1216,12 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
             if let Some(eu) = state.emitted_unreported_usage.take() {
                 state.last_cumulative_usage = advance_usage(state.last_cumulative_usage, eu);
             }
-            for req in &live_pending {
+            for req in &pending {
                 state.last_cumulative_usage = advance_usage(state.last_cumulative_usage, req.usage);
             }
             state.last_cumulative_usage = advance_usage(state.last_cumulative_usage, usage);
             date_baseline(state, timestamp_ms);
-            let mut out: Vec<UsageRecord> = live_pending
+            let mut out: Vec<UsageRecord> = pending
                 .into_iter()
                 .map(|req| {
                     codex_record(
@@ -1267,24 +1258,17 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         if state.unreported_requests.len() >= MAX_UNREPORTED_REQUESTS
             && let Some(evicted) = state.unreported_requests.pop_front()
         {
-            if state
-                .latest_cumulative_at_ms
-                .is_some_and(|t| evicted.timestamp_ms < t)
-            {
-                state.malformed_records += 1;
-            } else {
-                state.emitted_unreported_usage =
-                    advance_usage(state.emitted_unreported_usage, evicted.usage);
-                evicted_out.push(codex_record(
-                    &state.session_id,
-                    evicted.cwd,
-                    evicted.timestamp_ms,
-                    evicted.model,
-                    evicted.speed,
-                    evicted.usage,
-                    None,
-                ));
-            }
+            state.emitted_unreported_usage =
+                advance_usage(state.emitted_unreported_usage, evicted.usage);
+            evicted_out.push(codex_record(
+                &state.session_id,
+                evicted.cwd,
+                evicted.timestamp_ms,
+                evicted.model,
+                evicted.speed,
+                evicted.usage,
+                None,
+            ));
         }
         let model = state
             .unreported_requests
@@ -2912,17 +2896,18 @@ mod tests {
         assert_eq!(st_rec.unreported_requests.len(), 1);
         assert_eq!(st_rec.unreported_requests[0].usage.total_tokens, 40);
 
-        let keyed_after_stale = parse_codex_line(
+        let keyed_after_queued = parse_codex_line(
             r#"{"type":"token_usage_record","timestamp":1795000009000,"payload":{"response_id":"resp-keyed-1","usage":{"input_tokens":15,"cached_input_tokens":0,"output_tokens":0,"total_tokens":15}}}"#,
             &mut st_rec,
         );
-        assert_eq!(keyed_after_stale.len(), 1);
-        assert_eq!(keyed_after_stale[0].totals.total_tokens(), 15);
+        assert_eq!(keyed_after_queued.len(), 2);
+        assert_eq!(keyed_after_queued[0].totals.total_tokens(), 40);
+        assert_eq!(keyed_after_queued[1].totals.total_tokens(), 15);
         assert!(st_rec.unreported_requests.is_empty());
-        assert_eq!(st_rec.malformed_records, 1);
+        assert_eq!(st_rec.malformed_records, 0);
         assert_eq!(
             st_rec.last_cumulative_usage.map(|u| u.total_tokens),
-            Some(170)
+            Some(210)
         );
 
         let mut st_rst = CodexScanState::default();

@@ -378,6 +378,10 @@ impl LocalDayCache {
     pub fn month_str(&self, month_idx: u32) -> &str {
         &self.months[month_idx as usize]
     }
+
+    pub fn into_days(self) -> Vec<String> {
+        self.days
+    }
 }
 
 pub fn local_today(now_ms: i64) -> NaiveDate {

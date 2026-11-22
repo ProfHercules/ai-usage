@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 
 use super::format::{HOUR_MS, LocalDayCache, parse_ymd, shorten_home_path};
 use super::pricing::{
-    CostSource, ModelRate, RateTable, price_and_savings_with_rate, resolve_effective_rate,
+    CostSource, ModelRate, RateTable, price_and_savings_with_prompt_and_rate,
+    price_and_savings_with_rate, resolve_effective_rate,
 };
 use super::project::ProjectRootResolver;
 use super::providers::antigravity::antigravity_rate_model;
@@ -1386,6 +1387,839 @@ where
         cost_quality,
         category_cost,
         speed_cost,
+    }
+}
+
+pub const PROMPT_TIER_CAPS: &[u64] = &[
+    32_000, 64_000, 100_000, 128_000, 200_000, 256_000, 272_000, 500_000, 1_000_000, 2_000_000,
+];
+
+#[inline]
+pub fn prompt_tier_band(prompt_tokens: u64) -> u8 {
+    PROMPT_TIER_CAPS.partition_point(|&cap| prompt_tokens > cap) as u8
+}
+
+#[inline]
+pub fn prompt_band_representative(band: u8) -> u64 {
+    if band == 0 {
+        0
+    } else {
+        PROMPT_TIER_CAPS
+            .get((band - 1) as usize)
+            .copied()
+            .unwrap_or(2_000_000)
+            .saturating_add(1)
+    }
+}
+
+#[inline]
+fn hash_session_id(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+pub(crate) fn merge_usage_records(
+    provider: UsageProviderKind,
+    held: &mut UsageRecord,
+    incoming: UsageRecord,
+) {
+    let a = held.totals;
+    let b = incoming.totals;
+    if provider == UsageProviderKind::Grok {
+        if held.project.is_none() && incoming.project.is_some() {
+            held.project = incoming.project;
+        }
+        if held.session_id.is_empty() && !incoming.session_id.is_empty() {
+            held.session_id = incoming.session_id;
+        }
+        held.timestamp_ms = held.timestamp_ms.max(incoming.timestamp_ms);
+        held.reported_cost_usd = match (
+            valid_reported_cost(held.reported_cost_usd),
+            valid_reported_cost(incoming.reported_cost_usd),
+        ) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+        held.totals = UsageTokenTotals {
+            uncached_input_tokens: a.uncached_input_tokens.min(b.uncached_input_tokens),
+            cached_input_tokens: a.cached_input_tokens.min(b.cached_input_tokens),
+            cache_creation_tokens: a.cache_creation_tokens.min(b.cache_creation_tokens),
+            output_tokens: a.output_tokens.min(b.output_tokens),
+            reasoning_tokens: a.reasoning_tokens.min(b.reasoning_tokens),
+        };
+    } else if provider == UsageProviderKind::OpenCode {
+        let merged_dk = match (held.dedupe_key.as_deref(), incoming.dedupe_key.as_deref()) {
+            (Some(ak), Some(bk)) if ak != bk => {
+                let mut parts: Vec<&str> = Vec::new();
+                for s in [ak, bk] {
+                    for p in s.split('\x1f') {
+                        if !p.is_empty() && !parts.contains(&p) {
+                            parts.push(p);
+                        }
+                    }
+                }
+                Some(std::sync::Arc::from(parts.join("\x1f")))
+            }
+            (Some(_), _) => held.dedupe_key.clone(),
+            (None, Some(_)) => incoming.dedupe_key.clone(),
+            (None, None) => None,
+        };
+        let a_tot = a.total_tokens();
+        let b_tot = b.total_tokens();
+        let a_cost = valid_reported_cost(held.reported_cost_usd);
+        let b_cost = valid_reported_cost(incoming.reported_cost_usd);
+        let same_pricing_inputs = a == b
+            && held.model == incoming.model
+            && held.rate_model == incoming.rate_model
+            && held.speed == incoming.speed
+            && held.cache_creation_1h_tokens == incoming.cache_creation_1h_tokens;
+        let prefer_b = match b_tot.cmp(&a_tot) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => match incoming.timestamp_ms.cmp(&held.timestamp_ms) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => match (a_cost, b_cost) {
+                    (Some(ac), Some(bc)) if ac.total_cmp(&bc).is_ne() => bc.total_cmp(&ac).is_gt(),
+                    (None, Some(_)) => true,
+                    (Some(_), None) => false,
+                    _ => {
+                        let a_key = (
+                            held.model.as_ref(),
+                            held.rate_model.as_deref().unwrap_or(""),
+                            held.session_id.as_ref(),
+                            held.project.as_deref().unwrap_or(""),
+                            a.uncached_input_tokens,
+                            a.cached_input_tokens,
+                            a.cache_creation_tokens,
+                            a.output_tokens,
+                            a.reasoning_tokens,
+                            held.cache_creation_1h_tokens,
+                            speed_rank(held.speed),
+                        );
+                        let b_key = (
+                            incoming.model.as_ref(),
+                            incoming.rate_model.as_deref().unwrap_or(""),
+                            incoming.session_id.as_ref(),
+                            incoming.project.as_deref().unwrap_or(""),
+                            b.uncached_input_tokens,
+                            b.cached_input_tokens,
+                            b.cache_creation_tokens,
+                            b.output_tokens,
+                            b.reasoning_tokens,
+                            incoming.cache_creation_1h_tokens,
+                            speed_rank(incoming.speed),
+                        );
+                        b_key > a_key
+                    }
+                },
+            },
+        };
+        if prefer_b {
+            let fallback_proj = held.project.clone();
+            let fallback_sess = held.session_id.clone();
+            *held = incoming;
+            if held.project.is_none() {
+                held.project = fallback_proj;
+            }
+            if held.session_id.is_empty() {
+                held.session_id = fallback_sess;
+            }
+            if same_pricing_inputs && b_cost.is_none() {
+                held.reported_cost_usd = a_cost;
+            }
+        } else {
+            if held.project.is_none() && incoming.project.is_some() {
+                held.project = incoming.project;
+            }
+            if held.session_id.is_empty() && !incoming.session_id.is_empty() {
+                held.session_id = incoming.session_id;
+            }
+            if same_pricing_inputs && a_cost.is_none() {
+                held.reported_cost_usd = b_cost;
+            }
+        }
+        held.dedupe_key = merged_dk;
+    } else {
+        if held.project.is_none() && incoming.project.is_some() {
+            held.project = incoming.project;
+        }
+        if held.session_id.is_empty() && !incoming.session_id.is_empty() {
+            held.session_id = incoming.session_id;
+        }
+        held.timestamp_ms = held.timestamp_ms.max(incoming.timestamp_ms);
+        if speed_rank(incoming.speed) > speed_rank(held.speed) {
+            held.speed = incoming.speed;
+        }
+        held.reported_cost_usd = match (
+            valid_reported_cost(held.reported_cost_usd),
+            valid_reported_cost(incoming.reported_cost_usd),
+        ) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        };
+        held.cache_creation_1h_tokens = held
+            .cache_creation_1h_tokens
+            .max(incoming.cache_creation_1h_tokens);
+        held.totals = UsageTokenTotals {
+            uncached_input_tokens: a.uncached_input_tokens.max(b.uncached_input_tokens),
+            cached_input_tokens: a.cached_input_tokens.max(b.cached_input_tokens),
+            cache_creation_tokens: a.cache_creation_tokens.max(b.cache_creation_tokens),
+            output_tokens: a.output_tokens.max(b.output_tokens),
+            reasoning_tokens: a.reasoning_tokens.max(b.reasoning_tokens),
+        };
+    }
+}
+
+pub(crate) fn dedupe_file_records(provider: UsageProviderKind, records: &mut Vec<UsageRecord>) {
+    if records.len() < 2 || provider == UsageProviderKind::OpenCode {
+        return;
+    }
+    let has_any_key = records.iter().any(|r| r.dedupe_key.is_some());
+    if !has_any_key {
+        return;
+    }
+    let input = std::mem::take(records);
+    let mut out: Vec<UsageRecord> = Vec::with_capacity(input.len());
+    let mut idx_by_key: FxHashMap<std::sync::Arc<str>, usize> = FxHashMap::default();
+    for rec in input {
+        if let Some(ref dk) = rec.dedupe_key {
+            if let Some(&pos) = idx_by_key.get(dk) {
+                merge_usage_records(provider, &mut out[pos], rec);
+            } else {
+                let pos = out.len();
+                idx_by_key.insert(std::sync::Arc::clone(dk), pos);
+                out.push(rec);
+            }
+        } else {
+            out.push(rec);
+        }
+    }
+    out.shrink_to_fit();
+    *records = out;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RollupCellKey {
+    time_key: i64,
+    provider: UsageProviderKind,
+    speed: UsageSpeed,
+    prompt_band: u8,
+    reported_mode: u8,
+    model_idx: u32,
+    rate_model_idx: u32,
+    project_idx: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RollupCell {
+    pub time_key: i64,
+    pub provider: UsageProviderKind,
+    pub speed: UsageSpeed,
+    pub prompt_band: u8,
+    pub reported_mode: u8,
+    pub model_idx: u32,
+    pub rate_model_idx: u32,
+    pub project_idx: u32,
+    pub records: u64,
+    pub totals: UsageTokenTotals,
+    pub cache_creation_1h_tokens: u64,
+    pub reported_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionTag {
+    pub time_key: i64,
+    pub provider: UsageProviderKind,
+    pub project_idx: u32,
+    pub session_hash: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UsageRollup {
+    pub models: Vec<String>,
+    pub projects: Vec<String>,
+    pub days: Vec<String>,
+    pub daily_cells: Vec<RollupCell>,
+    pub daily_sessions: Vec<SessionTag>,
+    pub recent_since_ms: i64,
+    pub recent_cells: Vec<RollupCell>,
+    pub recent_sessions: Vec<SessionTag>,
+    pub earliest_record_ms: Option<i64>,
+    pub providers_with_data: BTreeSet<UsageProviderKind>,
+    pub total_records: u64,
+}
+
+pub struct RollupBuilder {
+    models: StringPool,
+    projects: StringPool,
+    day_cache: LocalDayCache,
+    daily_idx: FxHashMap<RollupCellKey, usize>,
+    daily_cells: Vec<RollupCell>,
+    daily_sessions: FxHashSet<SessionTag>,
+    recent_since_ms: i64,
+    recent_idx: FxHashMap<RollupCellKey, usize>,
+    recent_cells: Vec<RollupCell>,
+    recent_sessions: FxHashSet<SessionTag>,
+    earliest_record_ms: Option<i64>,
+    providers_with_data: BTreeSet<UsageProviderKind>,
+    total_records: u64,
+}
+
+impl RollupBuilder {
+    pub fn new(now_ms: i64) -> Self {
+        Self {
+            models: StringPool::default(),
+            projects: StringPool::default(),
+            day_cache: LocalDayCache::default(),
+            daily_idx: FxHashMap::default(),
+            daily_cells: Vec::new(),
+            daily_sessions: FxHashSet::default(),
+            recent_since_ms: now_ms.saturating_sub(48 * HOUR_MS),
+            recent_idx: FxHashMap::default(),
+            recent_cells: Vec::new(),
+            recent_sessions: FxHashSet::default(),
+            earliest_record_ms: None,
+            providers_with_data: BTreeSet::new(),
+            total_records: 0,
+        }
+    }
+
+    pub fn push_record(&mut self, rec: &UsageRecord) {
+        self.earliest_record_ms = Some(
+            self.earliest_record_ms
+                .map_or(rec.timestamp_ms, |m| m.min(rec.timestamp_ms)),
+        );
+        self.providers_with_data.insert(rec.provider);
+        self.total_records += 1;
+
+        let model_idx = self.models.intern(&rec.model);
+        let rate_model_idx = rec
+            .rate_model
+            .as_deref()
+            .map(|rm| self.models.intern(rm))
+            .unwrap_or(NONE_IDX);
+        let project_idx = rec
+            .project
+            .as_deref()
+            .map(fast_trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| self.projects.intern(p))
+            .unwrap_or(NONE_IDX);
+
+        let day_idx = i64::from(self.day_cache.day_idx_for_ms(rec.timestamp_ms));
+        let prompt_band = prompt_tier_band(rec.totals.prompt_tokens());
+        let valid_cost = valid_reported_cost(rec.reported_cost_usd);
+        let reported_mode = match valid_cost {
+            None => 0u8,
+            Some(_) if rec.totals.total_tokens() > 0 => 1u8,
+            Some(_) => 2u8,
+        };
+        let rep_cost = valid_cost.unwrap_or(0.0);
+        let cc_1h = rec
+            .cache_creation_1h_tokens
+            .min(rec.totals.cache_creation_tokens);
+
+        let dkey = RollupCellKey {
+            time_key: day_idx,
+            provider: rec.provider,
+            speed: rec.speed,
+            prompt_band,
+            reported_mode,
+            model_idx,
+            rate_model_idx,
+            project_idx,
+        };
+        if let Some(&pos) = self.daily_idx.get(&dkey) {
+            let cell = &mut self.daily_cells[pos];
+            cell.records += 1;
+            cell.totals.add_assign(rec.totals);
+            cell.cache_creation_1h_tokens = cell.cache_creation_1h_tokens.saturating_add(cc_1h);
+            saturating_add_f64(&mut cell.reported_cost_usd, rep_cost);
+        } else {
+            let pos = self.daily_cells.len();
+            self.daily_idx.insert(dkey, pos);
+            self.daily_cells.push(RollupCell {
+                time_key: day_idx,
+                provider: rec.provider,
+                speed: rec.speed,
+                prompt_band,
+                reported_mode,
+                model_idx,
+                rate_model_idx,
+                project_idx,
+                records: 1,
+                totals: rec.totals,
+                cache_creation_1h_tokens: cc_1h,
+                reported_cost_usd: rep_cost,
+            });
+        }
+
+        let sess_hash = (!rec.session_id.is_empty()).then(|| hash_session_id(&rec.session_id));
+        if let Some(sh) = sess_hash {
+            self.daily_sessions.insert(SessionTag {
+                time_key: day_idx,
+                provider: rec.provider,
+                project_idx,
+                session_hash: sh,
+            });
+        }
+
+        if rec.timestamp_ms >= self.recent_since_ms {
+            let minute_ms = rec.timestamp_ms.div_euclid(60_000) * 60_000;
+            let rkey = RollupCellKey {
+                time_key: minute_ms,
+                ..dkey
+            };
+            if let Some(&pos) = self.recent_idx.get(&rkey) {
+                let cell = &mut self.recent_cells[pos];
+                cell.records += 1;
+                cell.totals.add_assign(rec.totals);
+                cell.cache_creation_1h_tokens = cell.cache_creation_1h_tokens.saturating_add(cc_1h);
+                saturating_add_f64(&mut cell.reported_cost_usd, rep_cost);
+            } else {
+                let pos = self.recent_cells.len();
+                self.recent_idx.insert(rkey, pos);
+                self.recent_cells.push(RollupCell {
+                    time_key: minute_ms,
+                    provider: rec.provider,
+                    speed: rec.speed,
+                    prompt_band,
+                    reported_mode,
+                    model_idx,
+                    rate_model_idx,
+                    project_idx,
+                    records: 1,
+                    totals: rec.totals,
+                    cache_creation_1h_tokens: cc_1h,
+                    reported_cost_usd: rep_cost,
+                });
+            }
+            if let Some(sh) = sess_hash {
+                self.recent_sessions.insert(SessionTag {
+                    time_key: minute_ms,
+                    provider: rec.provider,
+                    project_idx,
+                    session_hash: sh,
+                });
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> UsageRollup {
+        let mut models = self.models.values;
+        models.shrink_to_fit();
+        let mut projects = self.projects.values;
+        projects.shrink_to_fit();
+        let mut days = self.day_cache.into_days();
+        days.shrink_to_fit();
+        self.daily_cells.shrink_to_fit();
+        let mut daily_sessions: Vec<SessionTag> = self.daily_sessions.into_iter().collect();
+        daily_sessions.shrink_to_fit();
+        self.recent_cells.shrink_to_fit();
+        let mut recent_sessions: Vec<SessionTag> = self.recent_sessions.into_iter().collect();
+        recent_sessions.shrink_to_fit();
+        UsageRollup {
+            models,
+            projects,
+            days,
+            daily_cells: self.daily_cells,
+            daily_sessions,
+            recent_since_ms: self.recent_since_ms,
+            recent_cells: self.recent_cells,
+            recent_sessions,
+            earliest_record_ms: self.earliest_record_ms,
+            providers_with_data: self.providers_with_data,
+            total_records: self.total_records,
+        }
+    }
+}
+
+pub fn aggregate_rollup(
+    rollup: &UsageRollup,
+    window: &UsageWindow,
+    rates: &RateTable,
+    overrides: Option<&RateTable>,
+    aliases: &HashMap<String, String>,
+    project_resolver: &mut ProjectRootResolver,
+) -> Vec<UsageBucket> {
+    if rollup.total_records == 0 {
+        return Vec::new();
+    }
+
+    let hourly_bounds = match (window.since_time_ms, window.until_time_ms) {
+        (Some(s), Some(u)) if window.resolution == ChartResolution::Hour => Some((s, u)),
+        _ => None,
+    };
+
+    let mut proj_pool = StringPool::default();
+    let mut resolved_projects: Vec<u32> = Vec::with_capacity(rollup.projects.len());
+    for raw_p in &rollup.projects {
+        let resolved = project_resolver.resolve(raw_p);
+        let id = if resolved.is_empty() {
+            NONE_IDX
+        } else {
+            proj_pool.intern(&resolved)
+        };
+        resolved_projects.push(id);
+    }
+
+    let mut model_pool = StringPool::default();
+    let mut base_model_ids: Vec<u32> = Vec::with_capacity(rollup.models.len());
+    for m in &rollup.models {
+        base_model_ids.push(model_pool.intern(m));
+    }
+
+    let mut alias_targets: FxHashMap<String, (u32, u32, u32)> = FxHashMap::default();
+    for (src, dst) in aliases {
+        let dst_idx = model_pool.intern(dst);
+        let ag_rm = {
+            let rm = antigravity_rate_model(dst);
+            if rm != *dst {
+                model_pool.intern(&rm)
+            } else {
+                NONE_IDX
+            }
+        };
+        let pi_rm = dst
+            .find('/')
+            .map(|idx| model_pool.intern(&dst[idx + 1..]))
+            .unwrap_or(NONE_IDX);
+        alias_targets.insert(src.trim().to_ascii_lowercase(), (dst_idx, ag_rm, pi_rm));
+    }
+    let model_alias_hit: Vec<Option<(u32, u32, u32)>> = if alias_targets.is_empty() {
+        vec![None; rollup.models.len()]
+    } else {
+        rollup
+            .models
+            .iter()
+            .map(|m| {
+                let key = fast_trim(m).to_ascii_lowercase();
+                alias_targets.get(&key).copied()
+            })
+            .collect()
+    };
+
+    let mut rate_memo: FxHashMap<RateCacheKey, (Option<&ModelRate>, bool)> = FxHashMap::default();
+    let mut buckets: FxHashMap<BucketKey, MutableBucket> = FxHashMap::default();
+    let mut scope_to_bucket: FxHashMap<(u32, Option<i64>, UsageProviderKind, u32), BucketKey> =
+        FxHashMap::default();
+    let mut session_hashes: Vec<u64> = Vec::new();
+    let mut session_hash_to_idx: FxHashMap<u64, u32> = FxHashMap::default();
+
+    let mut period_strings: Vec<String> = Vec::new();
+    let mut period_to_idx: FxHashMap<String, u32> = FxHashMap::default();
+    let mut intern_period = |p: String| -> u32 {
+        if let Some(&idx) = period_to_idx.get(&p) {
+            idx
+        } else {
+            let idx = period_strings.len() as u32;
+            period_to_idx.insert(p.clone(), idx);
+            period_strings.push(p);
+            idx
+        }
+    };
+
+    if let Some((since_ms, until_ms)) = hourly_bounds {
+        let mut day_cache = LocalDayCache::default();
+        let mut hour_to_period: FxHashMap<i64, u32> = FxHashMap::default();
+        for cell in &rollup.recent_cells {
+            if cell.time_key < since_ms || cell.time_key >= until_ms {
+                continue;
+            }
+            let hour_idx = (cell.time_key - since_ms).div_euclid(HOUR_MS);
+            let h_start = since_ms + hour_idx * HOUR_MS;
+            let period_idx = *hour_to_period.entry(h_start).or_insert_with(|| {
+                let d_idx = day_cache.day_idx_for_ms(h_start);
+                intern_period(day_cache.day_str(d_idx).to_string())
+            });
+            let project_idx = if cell.project_idx == NONE_IDX {
+                NONE_IDX
+            } else {
+                resolved_projects[cell.project_idx as usize]
+            };
+            let (model_idx, rate_model_idx, raw_model_idx) =
+                if let Some((dst_idx, ag_rm, pi_rm)) = model_alias_hit[cell.model_idx as usize] {
+                    let rm_idx = match cell.provider {
+                        UsageProviderKind::Antigravity => ag_rm,
+                        UsageProviderKind::Pi => pi_rm,
+                        _ => NONE_IDX,
+                    };
+                    (dst_idx, rm_idx, base_model_ids[cell.model_idx as usize])
+                } else {
+                    let rm_idx = if cell.rate_model_idx == NONE_IDX {
+                        NONE_IDX
+                    } else {
+                        base_model_ids[cell.rate_model_idx as usize]
+                    };
+                    (base_model_ids[cell.model_idx as usize], rm_idx, NONE_IDX)
+                };
+            let bkey = BucketKey {
+                period_idx,
+                hour_start_ms: Some(h_start),
+                provider: cell.provider,
+                model_idx,
+                project_idx,
+            };
+            scope_to_bucket
+                .entry((period_idx, Some(h_start), cell.provider, project_idx))
+                .or_insert(bkey);
+            accumulate_rollup_cell(
+                &mut buckets,
+                bkey,
+                *cell,
+                model_idx,
+                rate_model_idx,
+                raw_model_idx,
+                &model_pool,
+                rates,
+                overrides,
+                &mut rate_memo,
+            );
+        }
+        for tag in &rollup.recent_sessions {
+            if tag.time_key < since_ms || tag.time_key >= until_ms {
+                continue;
+            }
+            let hour_idx = (tag.time_key - since_ms).div_euclid(HOUR_MS);
+            let h_start = since_ms + hour_idx * HOUR_MS;
+            let Some(&period_idx) = hour_to_period.get(&h_start) else {
+                continue;
+            };
+            let project_idx = if tag.project_idx == NONE_IDX {
+                NONE_IDX
+            } else {
+                resolved_projects[tag.project_idx as usize]
+            };
+            if let Some(&bkey) =
+                scope_to_bucket.get(&(period_idx, Some(h_start), tag.provider, project_idx))
+                && let Some(bucket) = buckets.get_mut(&bkey)
+            {
+                let sidx = *session_hash_to_idx
+                    .entry(tag.session_hash)
+                    .or_insert_with(|| {
+                        let id = session_hashes.len() as u32;
+                        session_hashes.push(tag.session_hash);
+                        id
+                    });
+                bucket.sessions.insert(sidx);
+            }
+        }
+    } else {
+        let since_day = window.since_day.as_str();
+        let until_day = window.until_day.as_str();
+        let resolution = window.resolution;
+        let mut day_period: Vec<Option<u32>> = Vec::with_capacity(rollup.days.len());
+        for day in &rollup.days {
+            if day.as_str() < since_day || day.as_str() > until_day {
+                day_period.push(None);
+                continue;
+            }
+            let period_str = match resolution {
+                ChartResolution::Hour | ChartResolution::Day => day.clone(),
+                ChartResolution::Week => super::format::week_start_day(day),
+                ChartResolution::Month => super::format::month_key(day).to_string(),
+            };
+            day_period.push(Some(intern_period(period_str)));
+        }
+
+        for cell in &rollup.daily_cells {
+            let Some(period_idx) = day_period.get(cell.time_key as usize).copied().flatten() else {
+                continue;
+            };
+            let project_idx = if cell.project_idx == NONE_IDX {
+                NONE_IDX
+            } else {
+                resolved_projects[cell.project_idx as usize]
+            };
+            let (model_idx, rate_model_idx, raw_model_idx) =
+                if let Some((dst_idx, ag_rm, pi_rm)) = model_alias_hit[cell.model_idx as usize] {
+                    let rm_idx = match cell.provider {
+                        UsageProviderKind::Antigravity => ag_rm,
+                        UsageProviderKind::Pi => pi_rm,
+                        _ => NONE_IDX,
+                    };
+                    (dst_idx, rm_idx, base_model_ids[cell.model_idx as usize])
+                } else {
+                    let rm_idx = if cell.rate_model_idx == NONE_IDX {
+                        NONE_IDX
+                    } else {
+                        base_model_ids[cell.rate_model_idx as usize]
+                    };
+                    (base_model_ids[cell.model_idx as usize], rm_idx, NONE_IDX)
+                };
+            let bkey = BucketKey {
+                period_idx,
+                hour_start_ms: None,
+                provider: cell.provider,
+                model_idx,
+                project_idx,
+            };
+            scope_to_bucket
+                .entry((period_idx, None, cell.provider, project_idx))
+                .or_insert(bkey);
+            accumulate_rollup_cell(
+                &mut buckets,
+                bkey,
+                *cell,
+                model_idx,
+                rate_model_idx,
+                raw_model_idx,
+                &model_pool,
+                rates,
+                overrides,
+                &mut rate_memo,
+            );
+        }
+
+        for tag in &rollup.daily_sessions {
+            let Some(period_idx) = day_period.get(tag.time_key as usize).copied().flatten() else {
+                continue;
+            };
+            let project_idx = if tag.project_idx == NONE_IDX {
+                NONE_IDX
+            } else {
+                resolved_projects[tag.project_idx as usize]
+            };
+            if let Some(&bkey) = scope_to_bucket.get(&(period_idx, None, tag.provider, project_idx))
+                && let Some(bucket) = buckets.get_mut(&bkey)
+            {
+                let sidx = *session_hash_to_idx
+                    .entry(tag.session_hash)
+                    .or_insert_with(|| {
+                        let id = session_hashes.len() as u32;
+                        session_hashes.push(tag.session_hash);
+                        id
+                    });
+                bucket.sessions.insert(sidx);
+            }
+        }
+    }
+
+    let hash_strings: Vec<String> = session_hashes
+        .into_iter()
+        .map(|h| format!("{h:016x}"))
+        .collect();
+    buckets
+        .into_iter()
+        .map(|(k, b)| {
+            let sessions = match &b.sessions {
+                SmallSessionIds::Inline { ids, len } => ids[..*len as usize]
+                    .iter()
+                    .map(|&id| hash_strings[id as usize].clone())
+                    .collect(),
+                SmallSessionIds::Set(set) => set
+                    .iter()
+                    .map(|&id| hash_strings[id as usize].clone())
+                    .collect(),
+            };
+            UsageBucket {
+                day: period_strings[k.period_idx as usize].clone(),
+                hour_start_ms: k.hour_start_ms,
+                provider: k.provider,
+                model: model_pool.get(k.model_idx).to_string(),
+                project: (k.project_idx != NONE_IDX)
+                    .then(|| proj_pool.get(k.project_idx).to_string()),
+                totals: b.totals,
+                cost_usd: b.cost_usd,
+                cache_savings_usd: b.cache_savings_usd,
+                category_cost: b.category_cost,
+                speed_cost: b.speed_cost,
+                records: b.records,
+                unpriced_records: b.unpriced_records,
+                unpriced_tokens: b.unpriced_tokens,
+                provider_reported_records: b.provider_reported_records,
+                sessions,
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_rollup_cell<'a>(
+    buckets: &mut FxHashMap<BucketKey, MutableBucket>,
+    bkey: BucketKey,
+    cell: RollupCell,
+    model_idx: u32,
+    rate_model_idx: u32,
+    raw_model_idx: u32,
+    model_pool: &StringPool,
+    rates: &'a RateTable,
+    overrides: Option<&'a RateTable>,
+    rate_memo: &mut FxHashMap<RateCacheKey, (Option<&'a ModelRate>, bool)>,
+) {
+    let rkey = RateCacheKey {
+        model_idx,
+        rate_model_idx,
+        raw_model_idx,
+    };
+    let (rate, is_override) = *rate_memo.entry(rkey).or_insert_with(|| {
+        let model = model_pool.get(model_idx);
+        let rate_model = (rate_model_idx != NONE_IDX).then(|| model_pool.get(rate_model_idx));
+        let raw_model = (raw_model_idx != NONE_IDX).then(|| model_pool.get(raw_model_idx));
+        resolve_effective_rate(rates, model, rate_model, raw_model, overrides)
+    });
+
+    let reported = (cell.reported_mode != 0).then_some(cell.reported_cost_usd);
+    let (priced, savings) = price_and_savings_with_prompt_and_rate(
+        rate,
+        is_override,
+        cell.totals,
+        prompt_band_representative(cell.prompt_band),
+        cell.cache_creation_1h_tokens,
+        reported,
+        cell.speed,
+    );
+
+    let bucket = buckets.entry(bkey).or_insert_with(|| MutableBucket {
+        totals: UsageTokenTotals::default(),
+        cost_usd: 0.0,
+        cache_savings_usd: 0.0,
+        category_cost: CategoryCost::default(),
+        speed_cost: SpeedCost::default(),
+        records: 0,
+        unpriced_records: 0,
+        unpriced_tokens: 0,
+        provider_reported_records: 0,
+        sessions: SmallSessionIds::default(),
+    });
+
+    bucket.totals.add_assign(cell.totals);
+    saturating_add_f64(&mut bucket.cost_usd, priced.cost_usd);
+    saturating_add_f64(&mut bucket.cache_savings_usd, savings);
+    match priced.category_cost_usd {
+        Some(cat) => bucket.category_cost.add_assign(cat),
+        None => saturating_add_f64(&mut bucket.category_cost.unsplit, priced.cost_usd),
+    }
+    match cell.speed {
+        UsageSpeed::Standard => {
+            saturating_add_f64(&mut bucket.speed_cost.standard, priced.cost_usd)
+        }
+        UsageSpeed::Fast => saturating_add_f64(&mut bucket.speed_cost.fast, priced.cost_usd),
+        UsageSpeed::Ultrafast => {
+            saturating_add_f64(&mut bucket.speed_cost.ultrafast, priced.cost_usd)
+        }
+    }
+    saturating_add_f64(&mut bucket.speed_cost.premium, priced.speed_premium_usd);
+
+    bucket.records = bucket.records.saturating_add(cell.records);
+    match priced.cost_source {
+        CostSource::Unpriced => {
+            bucket.unpriced_records = bucket.unpriced_records.saturating_add(cell.records);
+            bucket.unpriced_tokens = bucket
+                .unpriced_tokens
+                .saturating_add(cell.totals.total_tokens());
+        }
+        CostSource::ProviderReported => {
+            bucket.provider_reported_records = bucket
+                .provider_reported_records
+                .saturating_add(cell.records);
+        }
+        CostSource::ModelPriced => {}
     }
 }
 

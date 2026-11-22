@@ -262,6 +262,8 @@ pub struct AppSettings {
     pub menu_bar_only: bool,
     #[serde(flatten)]
     extra_fields: BTreeMap<String, serde_json::Value>,
+    #[serde(skip)]
+    read_error: bool,
 }
 
 pub fn default_ui_scale() -> f32 {
@@ -330,6 +332,7 @@ impl Default for AppSettings {
             auto_refresh: AutoRefreshInterval::default(),
             menu_bar_only: false,
             extra_fields: BTreeMap::new(),
+            read_error: false,
         }
     }
 }
@@ -450,8 +453,15 @@ impl AppSettings {
     }
 
     pub fn load_from(path: &std::path::Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                let mut s = Self::default();
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    s.read_error = true;
+                }
+                return s;
+            }
         };
         let mut parsed = serde_json::from_str::<Self>(&raw)
             .unwrap_or_else(|_| Self::recover_fields_from_json(&raw));
@@ -638,12 +648,16 @@ impl AppSettings {
         candidate.sanitize();
         let saved = candidate.save_to(path);
         if saved {
+            candidate.read_error = false;
             *self = candidate;
         }
         Ok(saved)
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> bool {
+        if self.read_error && fs::symlink_metadata(path).is_ok() {
+            return false;
+        }
         let mut sanitized = self.clone();
         sanitized.sanitize();
         if let Some(parent) = path.parent() {
@@ -1155,10 +1169,18 @@ mod tests {
 
         let bad_utf8_path = dir.join("bad_utf8.json");
         fs::write(&bad_utf8_path, [0xFFu8, 0xFE, 0x00, 0x7B]).unwrap();
+        let mut unreadable = AppSettings::load_from(&bad_utf8_path);
+        assert_eq!(unreadable.window, default_window());
+        assert!(!unreadable.save_to(&bad_utf8_path));
         assert_eq!(
-            AppSettings::load_from(&bad_utf8_path).window,
-            default_window()
+            fs::read(&bad_utf8_path).unwrap(),
+            [0xFFu8, 0xFE, 0x00, 0x7B]
         );
+        fs::remove_file(&bad_utf8_path).unwrap();
+        assert!(unreadable.update_and_save_to(&bad_utf8_path, |s| {
+            s.ui_scale = 1.1;
+        }));
+        assert_eq!(AppSettings::load_from(&bad_utf8_path).ui_scale, 1.1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
