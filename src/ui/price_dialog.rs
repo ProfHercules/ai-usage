@@ -53,13 +53,21 @@ impl PriceDialogForm {
             self.cache_read_per_m = TextEdit::new("");
             self.cache_write_per_m = TextEdit::new("");
         }
-        let alias_val = aliases.get(name).map(String::as_str).unwrap_or("");
+        let alias_val = aliases
+            .get(name)
+            .or_else(|| {
+                aliases
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            })
+            .map(String::as_str)
+            .unwrap_or("");
         self.alias_target = TextEdit::new(alias_val);
     }
 
-    pub fn parse_submission(
+    pub fn parse_submission_fields(
         &self,
-        existing_aliases: &BTreeMap<String, String>,
     ) -> Result<(String, Option<String>, Option<ModelPriceOverride>), String> {
         let model = self.model.text.trim().to_string();
         if model.is_empty() {
@@ -69,24 +77,9 @@ impl PriceDialogForm {
             let a = self.alias_target.text.trim();
             if a.is_empty() {
                 None
-            } else if a == model {
+            } else if a.eq_ignore_ascii_case(&model) {
                 return Err("Alias target cannot be the same as the model ID.".to_string());
             } else {
-                let mut cursor = a;
-                let mut visited = HashSet::new();
-                while let Some(next) = existing_aliases.get(cursor).map(|s| s.trim()) {
-                    if next == model {
-                        return Err(format!(
-                            "Alias cycle detected: {model} → {a} loops back to {model}."
-                        ));
-                    }
-                    if !visited.insert(cursor) {
-                        return Err(format!(
-                            "Alias cycle detected: {a} points into an existing cycle."
-                        ));
-                    }
-                    cursor = next;
-                }
                 Some(a.to_string())
             }
         };
@@ -138,6 +131,17 @@ impl PriceDialogForm {
         }
         Ok((model, alias, price))
     }
+
+    pub fn parse_submission(
+        &self,
+        existing_aliases: &BTreeMap<String, String>,
+    ) -> Result<(String, Option<String>, Option<ModelPriceOverride>), String> {
+        let (model, alias, price) = self.parse_submission_fields()?;
+        if let Some(ref target) = alias {
+            validate_alias_target(&model, target, existing_aliases)?;
+        }
+        Ok((model, alias, price))
+    }
 }
 
 fn validate_alias_target(
@@ -178,33 +182,33 @@ fn apply_price_dialog_submission(
     price: Option<ModelPriceOverride>,
 ) -> Result<(), String> {
     let editing_same = editing_model.is_some_and(|m| m.eq_ignore_ascii_case(model));
+    let norm_key = model.to_ascii_lowercase();
     if let Some(ref target) = alias {
-        validate_alias_target(model, target, &settings.model_aliases)?;
+        validate_alias_target(&norm_key, target, &settings.model_aliases)?;
     }
     match alias {
         Some(target) => {
             settings
                 .model_aliases
-                .retain(|k, _| !k.eq_ignore_ascii_case(model));
-            settings.model_aliases.insert(model.to_string(), target);
+                .retain(|k, _| !k.eq_ignore_ascii_case(&norm_key));
+            settings.model_aliases.insert(norm_key.clone(), target);
         }
         None if editing_same => {
             settings
                 .model_aliases
-                .retain(|k, _| !k.eq_ignore_ascii_case(model));
+                .retain(|k, _| !k.eq_ignore_ascii_case(&norm_key));
         }
         None => {}
     }
-    let override_key = model.to_ascii_lowercase();
     if let Some(ov) = price {
         settings
             .price_overrides
-            .retain(|k, _| !k.eq_ignore_ascii_case(&override_key));
-        settings.price_overrides.insert(override_key, ov);
+            .retain(|k, _| !k.eq_ignore_ascii_case(&norm_key));
+        settings.price_overrides.insert(norm_key, ov);
     } else if editing_same {
         settings
             .price_overrides
-            .retain(|k, _| !k.eq_ignore_ascii_case(&override_key));
+            .retain(|k, _| !k.eq_ignore_ascii_case(&norm_key));
     }
     Ok(())
 }
@@ -341,7 +345,7 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .on_press(|s: &mut UsageApp| {
-                    match s.price_form.parse_submission(&s.settings.model_aliases) {
+                    match s.price_form.parse_submission_fields() {
                         Ok((model, alias, price)) => {
                             let editing_model = s.price_form.editing_model.clone();
                             match s.try_update_settings_if_live(|settings| {
@@ -607,11 +611,95 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(!settings.model_aliases.contains_key("m1"));
+        assert!(!settings.model_aliases.contains_key("M1"));
         assert_eq!(
-            settings.model_aliases.get("M1").map(String::as_str),
+            settings.model_aliases.get("m1").map(String::as_str),
             Some("claude-sonnet-4-6")
         );
+
+        let mut mixed_aliases = BTreeMap::new();
+        mixed_aliases.insert("Claude-Opus-5-5".to_string(), "claude-opus-4-6".to_string());
+        let mut mixed_form = PriceDialogForm::default();
+        mixed_form.open_for(Some("claude-opus-5-5"), &BTreeMap::new(), &mixed_aliases);
+        assert_eq!(mixed_form.alias_target.text, "claude-opus-4-6");
+        mixed_form.input_per_m = TextEdit::new("6.0");
+        mixed_form.output_per_m = TextEdit::new("30.0");
+        let (mm, ma, mp) = mixed_form.parse_submission_fields().unwrap();
+        let mut mixed_settings = crate::usage::settings::AppSettings::default();
+        mixed_settings.model_aliases = mixed_aliases;
+        apply_price_dialog_submission(
+            &mut mixed_settings,
+            mixed_form.editing_model.as_deref(),
+            &mm,
+            ma,
+            mp,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed_settings
+                .model_aliases
+                .get("claude-opus-5-5")
+                .map(String::as_str),
+            Some("claude-opus-4-6")
+        );
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let rec = crate::usage::types::UsageRecord {
+            provider: crate::usage::types::UsageProviderKind::Claude,
+            timestamp_ms: now_ms - 1_000,
+            model: "claude-opus-5-5".into(),
+            rate_model: None,
+            session_id: "s-alias".into(),
+            project: None,
+            totals: crate::usage::types::UsageTokenTotals {
+                uncached_input_tokens: 1_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: crate::usage::types::UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+        let window = crate::usage::format::make_window(
+            crate::usage::types::WindowPreset::Days7,
+            now_ms,
+            None,
+            None,
+            None,
+        );
+        let view = crate::usage::scanner::compute_view_data(
+            &[rec],
+            window,
+            crate::usage::format::local_day_string(now_ms),
+            &crate::usage::pricing::RateTable::built_in_fallback(),
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            &mixed_settings.price_overrides,
+            &mixed_settings.model_aliases,
+            &mut crate::usage::project::ProjectRootResolver::pure(),
+        );
+        assert_eq!(view.merged.models.len(), 1);
+        assert_eq!(view.merged.models[0].model, "claude-opus-4-6");
+
+        let stale_mem_form = PriceDialogForm {
+            model: TextEdit::new("peer-a"),
+            alias_target: TextEdit::new("peer-b"),
+            ..Default::default()
+        };
+        let (sm, sa, sp) = stale_mem_form.parse_submission_fields().unwrap();
+        let mut fresh_disk_settings = crate::usage::settings::AppSettings::default();
+        apply_price_dialog_submission(&mut fresh_disk_settings, None, &sm, sa, sp).unwrap();
+        assert_eq!(
+            fresh_disk_settings
+                .model_aliases
+                .get("peer-a")
+                .map(String::as_str),
+            Some("peer-b")
+        );
+
         apply_price_dialog_submission(&mut settings, Some("M1"), "m1", None, Some(ov)).unwrap();
         assert!(settings.model_aliases.is_empty());
         assert!(settings.price_overrides.contains_key("m1"));

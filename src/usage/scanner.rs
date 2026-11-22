@@ -576,11 +576,20 @@ pub struct PersistentScannerState {
     rates_state: Arc<Mutex<RatesSyncState>>,
     last_rates_attempt_at: Option<Instant>,
     last_rates_success_ms: Arc<AtomicI64>,
+    last_recovery_failure_at: Option<Instant>,
+    recovery_backoff_secs: u64,
 }
 
 impl PersistentScannerState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn recovery_backed_off(&self) -> bool {
+        self.recovery_backoff_secs > 0
+            && self
+                .last_recovery_failure_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(self.recovery_backoff_secs))
     }
 
     pub fn scan_isolated(
@@ -597,9 +606,6 @@ impl PersistentScannerState {
         self.sql_cache = None;
         self.cache_loaded = false;
         self.known_disk_revs.clear();
-        for k in self.entries.keys() {
-            self.pending_dirty_keys.insert(k.clone());
-        }
     }
 
     fn check_cache_file_replaced(&mut self, cache_path: &Path) -> bool {
@@ -626,7 +632,10 @@ impl PersistentScannerState {
         ) {
             RecoveryOutcome::Published(rebuilt, merged) => {
                 self.sql_cache = Some(rebuilt);
+                self.cache_loaded = true;
                 self.pending_cache_reset = false;
+                self.last_recovery_failure_at = None;
+                self.recovery_backoff_secs = 0;
                 self.pending_dirty_keys.clear();
                 self.entries.clear();
                 self.known_disk_revs.clear();
@@ -638,6 +647,8 @@ impl PersistentScannerState {
             }
             RecoveryOutcome::PublishedReopenFailed => {
                 self.pending_cache_reset = false;
+                self.last_recovery_failure_at = None;
+                self.recovery_backoff_secs = 0;
                 self.pending_dirty_keys.clear();
                 self.known_disk_revs.clear();
                 self.cache_loaded = false;
@@ -645,10 +656,18 @@ impl PersistentScannerState {
             RecoveryOutcome::ReopenedHealthy(healthy) => {
                 self.sql_cache = Some(healthy);
                 self.pending_cache_reset = false;
+                self.last_recovery_failure_at = None;
+                self.recovery_backoff_secs = 0;
                 self.known_disk_revs.clear();
                 self.cache_loaded = false;
             }
             RecoveryOutcome::Failed => {
+                self.last_recovery_failure_at = Some(Instant::now());
+                self.recovery_backoff_secs = if self.recovery_backoff_secs == 0 {
+                    30
+                } else {
+                    (self.recovery_backoff_secs * 2).min(300)
+                };
                 for k in self.entries.keys() {
                     self.pending_dirty_keys.insert(k.clone());
                 }
@@ -1094,8 +1113,12 @@ fn run_scan_core(
     let mut entries_refreshed_from_disk = state.check_cache_file_replaced(cache_path);
 
     if state.pending_cache_reset {
-        state.recover_corrupt_cache(cache_path);
-        entries_refreshed_from_disk = true;
+        let silent_backed_off =
+            live.as_ref().is_some_and(|ctx| ctx.silent) && state.recovery_backed_off();
+        if !silent_backed_off {
+            state.recover_corrupt_cache(cache_path);
+            entries_refreshed_from_disk = true;
+        }
     } else if state.sql_cache.is_none() {
         match UsageSqlCache::open_with_recovery_salvaged(cache_path) {
             Ok(OpenRecoveryOutcome::Opened(cache)) => {
@@ -1114,11 +1137,30 @@ fn run_scan_core(
     }
 
     if !state.cache_loaded {
-        if let Some(ref mut cache) = state.sql_cache {
-            match cache.load_all_entries_and_purge_corrupt() {
-                Ok(result) => {
+        for _ in 0..2 {
+            if state.cache_loaded || state.sql_cache.is_none() {
+                break;
+            }
+            let load_res = state
+                .sql_cache
+                .as_mut()
+                .map(UsageSqlCache::load_all_entries_and_purge_corrupt);
+            match load_res {
+                Some(Ok(result)) => {
                     let repaired_set: HashSet<&str> =
                         result.repaired_keys.iter().map(String::as_str).collect();
+                    if !result.corrupt_needs_recovery {
+                        let prev_len = state.entries.len();
+                        state.entries.retain(|k, _| {
+                            result.entries.contains_key(k) || state.pending_dirty_keys.contains(k)
+                        });
+                        if state.entries.len() != prev_len {
+                            state
+                                .known_disk_revs
+                                .retain(|k, _| state.entries.contains_key(k));
+                            entries_refreshed_from_disk = true;
+                        }
+                    }
                     for (k, v) in result.entries {
                         let is_repaired = repaired_set.contains(k.as_str());
                         if let std::collections::hash_map::Entry::Vacant(slot) =
@@ -1141,19 +1183,20 @@ fn run_scan_core(
                     state.cache_loaded = true;
                     if result.corrupt_needs_recovery {
                         state.recover_corrupt_cache(cache_path);
+                        entries_refreshed_from_disk = true;
                     } else if !result.pending_purge_rowids.is_empty() {
                         state.pending_purge_rowids = result.pending_purge_rowids;
                     }
                 }
-                Err(err) if is_corrupt_sqlite_error(&err) => {
+                Some(Err(err)) if is_corrupt_sqlite_error(&err) => {
                     state.recover_corrupt_cache(cache_path);
-                    state.cache_loaded = state.sql_cache.is_some();
                     entries_refreshed_from_disk = true;
                 }
-                Err(err) if is_db_moved_error(&err) => {
+                Some(Err(err)) if is_db_moved_error(&err) => {
                     state.handle_cache_file_replaced();
+                    break;
                 }
-                Err(_) => {}
+                Some(Err(_)) | None => break,
             }
         }
 
@@ -2122,9 +2165,19 @@ fn assemble_all_records(
 ) -> Vec<UsageRecord> {
     let mut cap = 0usize;
     let mut codex_session_files: HashMap<&str, usize> = HashMap::new();
+    let mut codex_parent_by_session: HashMap<&str, &str> = HashMap::new();
     for entry in entries.values() {
         cap += entry.records.len();
         if entry.provider == UsageProviderKind::Codex {
+            if let Some(ref st) = entry.codex_state
+                && let Some(ref parent) = st.parent_session_id
+                && !st.session_id.is_empty()
+                && parent != &st.session_id
+            {
+                codex_parent_by_session
+                    .entry(st.session_id.as_str())
+                    .or_insert(parent.as_str());
+            }
             let mut seen_in_file: HashSet<&str> = HashSet::new();
             for r in &entry.records {
                 if (since_ms <= 0 || r.timestamp_ms >= since_ms)
@@ -2139,9 +2192,46 @@ fn assemble_all_records(
         }
     }
 
+    let mut codex_resp_by_session: HashMap<&str, HashSet<&str>> = HashMap::new();
+    if !codex_parent_by_session.is_empty() {
+        let ancestors: HashSet<&str> = codex_parent_by_session.values().copied().collect();
+        for entry in entries.values() {
+            if entry.provider != UsageProviderKind::Codex {
+                continue;
+            }
+            if let Some(ref st) = entry.codex_state
+                && ancestors.contains(st.session_id.as_str())
+            {
+                let set = codex_resp_by_session
+                    .entry(st.session_id.as_str())
+                    .or_default();
+                for rid in &st.seen_response_ids {
+                    set.insert(rid.as_str());
+                }
+            }
+            for r in &entry.records {
+                if ancestors.contains(r.session_id.as_ref())
+                    && let Some(dk) = r.dedupe_key.as_deref()
+                    && let Some(rest) = dk.strip_prefix("codex:")
+                    && let Some((_, rid)) = rest.split_once(':')
+                    && !rid.is_empty()
+                {
+                    codex_resp_by_session
+                        .entry(r.session_id.as_ref())
+                        .or_default()
+                        .insert(rid);
+                }
+            }
+        }
+    }
+
     let mut all_records: Vec<UsageRecord> = Vec::with_capacity(cap);
     let mut ordered_entries: Vec<(&String, &CachedFileEntry)> = entries.iter().collect();
-    ordered_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    ordered_entries.sort_unstable_by(|a, b| {
+        let a_oc_json = a.1.provider == UsageProviderKind::OpenCode && a.0.ends_with(".json");
+        let b_oc_json = b.1.provider == UsageProviderKind::OpenCode && b.0.ends_with(".json");
+        a_oc_json.cmp(&b_oc_json).then_with(|| a.0.cmp(b.0))
+    });
 
     #[derive(PartialEq, Eq, Hash, Clone, Copy)]
     struct CodexExactSig<'a> {
@@ -2167,6 +2257,33 @@ fn assemble_all_records(
                 for rec in &entry.records {
                     if since_ms > 0 && rec.timestamp_ms < since_ms {
                         continue;
+                    }
+                    if !codex_resp_by_session.is_empty()
+                        && let Some(dk) = rec.dedupe_key.as_deref()
+                        && let Some(rest) = dk.strip_prefix("codex:")
+                        && let Some((_, rid)) = rest.split_once(':')
+                        && !rid.is_empty()
+                    {
+                        let mut cur = codex_parent_by_session
+                            .get(rec.session_id.as_ref())
+                            .copied();
+                        let mut in_ancestor = false;
+                        for _ in 0..32 {
+                            let Some(anc) = cur else {
+                                break;
+                            };
+                            if codex_resp_by_session
+                                .get(anc)
+                                .is_some_and(|set| set.contains(rid))
+                            {
+                                in_ancestor = true;
+                                break;
+                            }
+                            cur = codex_parent_by_session.get(anc).copied();
+                        }
+                        if in_ancestor {
+                            continue;
+                        }
                     }
                     let multi_file = !rec.session_id.is_empty()
                         && codex_session_files
@@ -4484,6 +4601,346 @@ mod tests {
                 assert_eq!(partial.cached_hits, 1);
                 assert_eq!(partial.work_items_executed, 0);
                 assert!(last_refreshed.load(Ordering::Acquire) > 0);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r12_scanner_reopened_healthy_reload_codex_fork_ancestor_db_replace_and_denied_root() {
+        let root =
+            std::env::temp_dir().join(format!("ai_usage_r12_scanner_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let now_ms = 1_795_200_000_000i64;
+        let recent_ms = now_ms - DAY_MS;
+
+        let mk_cx = |sid: &str, tok: u64, dk: &str| UsageRecord {
+            provider: UsageProviderKind::Codex,
+            timestamp_ms: recent_ms + 500,
+            model: "gpt-5.3-codex".into(),
+            rate_model: None,
+            session_id: sid.into(),
+            project: Some("/Users/demo/dev/app".into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: tok,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 20,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: Some(dk.into()),
+        };
+        let parent_state = CodexScanState {
+            session_id: "parent-f".into(),
+            ..Default::default()
+        };
+        let child_state = CodexScanState {
+            session_id: "child-f".into(),
+            parent_session_id: Some("parent-f".into()),
+            ..Default::default()
+        };
+        let mut fork_entries = HashMap::new();
+        fork_entries.insert(
+            "/codex/parent.jsonl".to_string(),
+            CachedFileEntry {
+                key: "/codex/parent.jsonl".into(),
+                provider: UsageProviderKind::Codex,
+                file_size: 100,
+                mtime_ms: recent_ms,
+                next_offset: 100,
+                scanned_since_ms: 0,
+                oversized_lines: 0,
+                guard_hash: None,
+                fingerprint: None,
+                codex_state: Some(parent_state),
+                pi_state: None,
+                ag_unit: None,
+                records: vec![mk_cx("parent-f", 1_000, "codex:parent-f:resp-copied")],
+                updated_at_ms: recent_ms,
+            },
+        );
+        fork_entries.insert(
+            "/codex/child.jsonl".to_string(),
+            CachedFileEntry {
+                key: "/codex/child.jsonl".into(),
+                provider: UsageProviderKind::Codex,
+                file_size: 100,
+                mtime_ms: recent_ms,
+                next_offset: 100,
+                scanned_since_ms: 0,
+                oversized_lines: 0,
+                guard_hash: None,
+                fingerprint: None,
+                codex_state: Some(child_state),
+                pi_state: None,
+                ag_unit: None,
+                records: vec![
+                    mk_cx("child-f", 1_000, "codex:child-f:resp-copied"),
+                    mk_cx("child-f", 500, "codex:child-f:resp-child-new"),
+                ],
+                updated_at_ms: recent_ms,
+            },
+        );
+        let fork_assembled = assemble_all_records(&fork_entries, 0);
+        assert_eq!(fork_assembled.len(), 2);
+        let fork_input: u64 = fork_assembled
+            .iter()
+            .map(|r| r.totals.uncached_input_tokens)
+            .sum();
+        assert_eq!(fork_input, 1_500);
+
+        let cache_path = root.join("reopened-healthy.db");
+        let kept_key = "/nonexistent/peer-kept.jsonl".to_string();
+        let pruned_key = "/nonexistent/peer-pruned.jsonl".to_string();
+        {
+            let mut c = UsageSqlCache::open_at(&cache_path).unwrap();
+            c.upsert_batch(&[
+                CachedFileEntry {
+                    key: kept_key.clone(),
+                    provider: UsageProviderKind::Claude,
+                    file_size: 100,
+                    mtime_ms: recent_ms,
+                    next_offset: 100,
+                    scanned_since_ms: 0,
+                    oversized_lines: 0,
+                    guard_hash: None,
+                    fingerprint: None,
+                    codex_state: None,
+                    pi_state: None,
+                    ag_unit: None,
+                    records: vec![mk_cx("s-kept", 300, "k1")],
+                    updated_at_ms: recent_ms,
+                },
+                CachedFileEntry {
+                    key: pruned_key.clone(),
+                    provider: UsageProviderKind::Claude,
+                    file_size: 100,
+                    mtime_ms: recent_ms,
+                    next_offset: 100,
+                    scanned_since_ms: 0,
+                    oversized_lines: 0,
+                    guard_hash: None,
+                    fingerprint: None,
+                    codex_state: None,
+                    pi_state: None,
+                    ag_unit: None,
+                    records: vec![mk_cx("s-pruned", 100, "k2")],
+                    updated_at_ms: recent_ms,
+                },
+            ])
+            .unwrap();
+        }
+        let mut st_a = PersistentScannerState::new();
+        let empty_dirs = ProviderDirs::default();
+        let init_a = st_a.scan_isolated(&cache_path, &empty_dirs, None, now_ms);
+        assert_eq!(init_a.records.len(), 2);
+
+        let replacement = root.join("reopened-healthy-new.db");
+        {
+            let mut c2 = UsageSqlCache::open_at(&replacement).unwrap();
+            c2.upsert_batch(&[CachedFileEntry {
+                key: kept_key.clone(),
+                provider: UsageProviderKind::Claude,
+                file_size: 100,
+                mtime_ms: recent_ms,
+                next_offset: 100,
+                scanned_since_ms: 0,
+                oversized_lines: 0,
+                guard_hash: None,
+                fingerprint: None,
+                codex_state: None,
+                pi_state: None,
+                ag_unit: None,
+                records: vec![mk_cx("s-kept", 300, "k1")],
+                updated_at_ms: recent_ms,
+            }])
+            .unwrap();
+        }
+        fs::rename(&replacement, &cache_path).unwrap();
+        let after_replace = st_a.scan_isolated(&cache_path, &empty_dirs, None, now_ms + 1_000);
+        assert_eq!(after_replace.records.len(), 1);
+        assert!(!st_a.entries.contains_key(&pruned_key));
+        assert!(st_a.pending_dirty_keys.is_empty());
+
+        let corrupt_then_healthy = root.join("corrupt-then-healthy.db");
+        let corrupt_old = root.join("corrupt-old.db");
+        {
+            let mut c = UsageSqlCache::open_at(&corrupt_old).unwrap();
+            let mut batch = Vec::new();
+            for i in 0..32 {
+                batch.push(CachedFileEntry {
+                    key: format!("/nonexistent/cth-{i:02}.jsonl"),
+                    provider: UsageProviderKind::Claude,
+                    file_size: 4096,
+                    mtime_ms: recent_ms,
+                    next_offset: 4096,
+                    scanned_since_ms: 0,
+                    oversized_lines: 0,
+                    guard_hash: None,
+                    fingerprint: None,
+                    codex_state: None,
+                    pi_state: None,
+                    ag_unit: None,
+                    records: (0..8)
+                        .map(|j| mk_cx(&format!("s-{i}-{j}"), 100, &format!("dk-{i}-{j}")))
+                        .collect(),
+                    updated_at_ms: recent_ms,
+                });
+            }
+            c.upsert_batch(&batch).unwrap();
+            drop(c);
+            let conn = rusqlite::Connection::open(&corrupt_old).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                .unwrap();
+        }
+        let mut bad_bytes = fs::read(&corrupt_old).unwrap();
+        let bad_tail = bad_bytes.len() - 4096;
+        for b in &mut bad_bytes[bad_tail..] {
+            *b = 0xFF;
+        }
+        fs::write(&corrupt_old, &bad_bytes).unwrap();
+        let bad_handle = UsageSqlCache::open_at(&corrupt_old).unwrap();
+        {
+            let mut healthy_b = UsageSqlCache::open_at(&corrupt_then_healthy).unwrap();
+            healthy_b
+                .upsert_batch(&[CachedFileEntry {
+                    key: kept_key.clone(),
+                    provider: UsageProviderKind::Claude,
+                    file_size: 100,
+                    mtime_ms: recent_ms,
+                    next_offset: 100,
+                    scanned_since_ms: 0,
+                    oversized_lines: 0,
+                    guard_hash: None,
+                    fingerprint: None,
+                    codex_state: None,
+                    pi_state: None,
+                    ag_unit: None,
+                    records: vec![mk_cx("s-peer-repaired", 777, "peer-rep-1")],
+                    updated_at_ms: recent_ms,
+                }])
+                .unwrap();
+        }
+        let mut st_corrupt = PersistentScannerState::new();
+        st_corrupt.sql_cache = Some(bad_handle);
+        let reloaded = st_corrupt.scan_isolated(&corrupt_then_healthy, &empty_dirs, None, now_ms);
+        assert!(st_corrupt.cache_loaded);
+        assert_eq!(reloaded.records.len(), 1);
+        assert_eq!(reloaded.records[0].totals.uncached_input_tokens, 777);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let oc_dir = root.join("oc_replace");
+            fs::create_dir_all(&oc_dir).unwrap();
+            let oc_db = oc_dir.join("opencode.db");
+            let oc_tmp = oc_dir.join("opencode.tmp");
+            let write_oc = |p: &Path, tok: u64| {
+                let _ = fs::remove_file(p);
+                let conn = rusqlite::Connection::open(p).unwrap();
+                conn.execute(
+                    "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT)",
+                    [],
+                )
+                .unwrap();
+                let payload = format!(
+                    "{{\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{recent_ms}}},\"tokens\":{{\"input\":{tok:04},\"output\":10}}}}"
+                );
+                conn.execute(
+                    "INSERT INTO message VALUES ('m-1', 'oc-s', ?1, ?2)",
+                    rusqlite::params![recent_ms, payload],
+                )
+                .unwrap();
+            };
+            let exact_t =
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(recent_ms as u64);
+            write_oc(&oc_db, 1111);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&oc_db)
+                .unwrap()
+                .set_modified(exact_t)
+                .unwrap();
+            let oc_cache = root.join("oc-replace-cache.db");
+            let oc_dirs = ProviderDirs {
+                opencode: vec![oc_dir.clone()],
+                ..Default::default()
+            };
+            let mut st_oc = PersistentScannerState::new();
+            let o1 = st_oc.scan_isolated(&oc_cache, &oc_dirs, None, now_ms);
+            assert_eq!(o1.records.len(), 1);
+            assert_eq!(o1.records[0].totals.uncached_input_tokens, 1111);
+
+            write_oc(&oc_tmp, 2222);
+            assert_eq!(
+                fs::metadata(&oc_db).unwrap().len(),
+                fs::metadata(&oc_tmp).unwrap().len()
+            );
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&oc_tmp)
+                .unwrap()
+                .set_modified(exact_t)
+                .unwrap();
+            fs::rename(&oc_tmp, &oc_db).unwrap();
+            let o2 = st_oc.scan_isolated(&oc_cache, &oc_dirs, None, now_ms + 1_000);
+            assert_eq!(o2.work_items_executed, 1);
+            assert_eq!(o2.records[0].totals.uncached_input_tokens, 2222);
+
+            let denied_parent = root.join("denied_parent");
+            let denied_child = denied_parent.join("claude");
+            fs::create_dir_all(&denied_child).unwrap();
+            struct RestoreDir(PathBuf);
+            impl Drop for RestoreDir {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+            let _deny_guard = RestoreDir(denied_parent.clone());
+            fs::set_permissions(&denied_parent, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read_dir(&denied_parent).is_err() {
+                let deny_dirs = ProviderDirs {
+                    claude: vec![denied_child.clone()],
+                    ..Default::default()
+                };
+                let deny_cache = root.join("deny-cache.db");
+                let mut st_deny = PersistentScannerState::new();
+                let (wtx, _wrx) = mpsc::channel();
+                let mb = Arc::new(Mutex::new(UiMailbox::default()));
+                let waker: Waker = Arc::new(|| {});
+                let last_ref = Arc::new(AtomicI64::new(0));
+                for silent in [false, true] {
+                    let mut ctx = LiveStreamCtx {
+                        scan_id: 11,
+                        silent,
+                        worker_tx: &wtx,
+                        mailbox: &mb,
+                        waker: &waker,
+                        last_refreshed_at_ms: &last_ref,
+                    };
+                    let _ = run_scan_core(
+                        &mut st_deny,
+                        &deny_cache,
+                        &deny_dirs,
+                        None,
+                        now_ms + 5_000,
+                        Some(&mut ctx),
+                    );
+                    assert_eq!(last_ref.load(Ordering::Acquire), 0);
+                }
+                let claude_status = st_deny
+                    .last_statuses
+                    .iter()
+                    .find(|s| s.provider == UsageProviderKind::Claude)
+                    .unwrap();
+                assert_eq!(claude_status.state, ProviderSourceState::Partial);
             }
         }
 

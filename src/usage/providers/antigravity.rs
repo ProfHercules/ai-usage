@@ -855,8 +855,14 @@ pub fn discover_antigravity_dbs(dirs: &[PathBuf]) -> AntigravityDiscovery {
     let mut had_error = false;
 
     for root in dirs {
-        if !root.exists() {
-            continue;
+        match root.try_exists() {
+            Ok(false) => continue,
+            Err(_) => {
+                any_dir_found = true;
+                had_error = true;
+                continue;
+            }
+            Ok(true) => {}
         }
         any_dir_found = true;
         let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());

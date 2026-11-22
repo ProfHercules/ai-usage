@@ -215,17 +215,38 @@ pub fn parse_opencode_message(
         .and_then(|m| {
             m.id.as_ref()
                 .and_then(MaybeStr::as_deref)
-                .or_else(|| m.model_id.as_ref().and_then(MaybeStr::as_deref))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    m.model_id
+                        .as_ref()
+                        .and_then(MaybeStr::as_deref)
+                        .filter(|s| !s.is_empty())
+                })
         })
-        .or_else(|| msg.model_id.as_ref().and_then(MaybeStr::as_deref))
+        .or_else(|| {
+            msg.model_id
+                .as_ref()
+                .and_then(MaybeStr::as_deref)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("")
         .to_string();
     if model.is_empty() {
         return None;
     }
     let provider_id = model_ref
-        .and_then(|m| m.provider_id.as_ref().and_then(MaybeStr::as_deref))
-        .or_else(|| msg.provider_id.as_ref().and_then(MaybeStr::as_deref))
+        .and_then(|m| {
+            m.provider_id
+                .as_ref()
+                .and_then(MaybeStr::as_deref)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            msg.provider_id
+                .as_ref()
+                .and_then(MaybeStr::as_deref)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("");
     let timestamp_ms = msg
         .time
@@ -347,8 +368,14 @@ pub fn discover_opencode_targets(dirs: &[PathBuf]) -> OpenCodeTargets {
     let mut had_error = false;
 
     for root in dirs {
-        if !root.exists() {
-            continue;
+        match root.try_exists() {
+            Ok(false) => continue,
+            Err(_) => {
+                any_dir_found = true;
+                had_error = true;
+                continue;
+            }
+            Ok(true) => {}
         }
         any_dir_found = true;
         let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
@@ -387,35 +414,39 @@ pub fn discover_opencode_targets(dirs: &[PathBuf]) -> OpenCodeTargets {
         }
 
         let legacy_dir = canon_root.join("storage").join("message");
-        if legacy_dir.exists() {
-            let canon_legacy = fs::canonicalize(&legacy_dir).unwrap_or(legacy_dir);
-            for item in WalkDir::new(&canon_legacy).follow_links(false) {
-                let entry = match item {
-                    Ok(e) => e,
-                    Err(_) => {
-                        had_error = true;
+        match legacy_dir.try_exists() {
+            Ok(true) => {
+                let canon_legacy = fs::canonicalize(&legacy_dir).unwrap_or(legacy_dir);
+                for item in WalkDir::new(&canon_legacy).follow_links(false) {
+                    let entry = match item {
+                        Ok(e) => e,
+                        Err(_) => {
+                            had_error = true;
+                            continue;
+                        }
+                    };
+                    if !entry.file_type().is_file() {
                         continue;
                     }
-                };
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let Some(name) = entry.file_name().to_str() else {
-                    continue;
-                };
-                if !name.ends_with(".json") {
-                    continue;
-                }
-                match entry.metadata() {
-                    Ok(meta) => json_files.push((
-                        entry.into_path(),
-                        meta.len(),
-                        file_mtime_ms(&meta),
-                        crate::usage::transcript::file_identity_fingerprint(&meta),
-                    )),
-                    Err(_) => had_error = true,
+                    let Some(name) = entry.file_name().to_str() else {
+                        continue;
+                    };
+                    if !name.ends_with(".json") {
+                        continue;
+                    }
+                    match entry.metadata() {
+                        Ok(meta) => json_files.push((
+                            entry.into_path(),
+                            meta.len(),
+                            file_mtime_ms(&meta),
+                            crate::usage::transcript::file_identity_fingerprint(&meta),
+                        )),
+                        Err(_) => had_error = true,
+                    }
                 }
             }
+            Ok(false) => {}
+            Err(_) => had_error = true,
         }
     }
 
@@ -1211,6 +1242,21 @@ mod tests {
         assert_eq!(orphan_recs.len(), 3);
         let orphan_tokens: u64 = orphan_recs.iter().map(|r| r.totals.total_tokens()).sum();
         assert_eq!(orphan_tokens, 120 + 175 + 340);
+
+        let empty_model_id_msg = r#"{"role":"assistant","model":{"id":"","modelID":"claude-sonnet-4-6","providerID":""},"providerID":"opencode-go","tokens":{"input":100,"output":20}}"#;
+        let parsed_fb = parse_opencode_message(
+            empty_model_id_msg,
+            Some("fb-1"),
+            Some("s-fb"),
+            Some(base_sec),
+            None,
+        )
+        .expect("empty model.id should fall back to modelID");
+        assert_eq!(parsed_fb.model.as_ref(), "claude-sonnet-4-6");
+        assert_eq!(
+            parsed_fb.rate_model.as_deref(),
+            Some("opencode_go/claude-sonnet-4-6")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

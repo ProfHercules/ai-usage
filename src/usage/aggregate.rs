@@ -39,33 +39,41 @@ fn cached_home_dir() -> Option<&'static Path> {
 }
 
 pub fn resolve_model_aliases(aliases: &BTreeMap<String, String>) -> HashMap<String, String> {
-    let trimmed: HashMap<&str, &str> = aliases
-        .iter()
-        .filter_map(|(k, v)| {
-            let k = k.trim();
-            let v = v.trim();
-            (!k.is_empty() && !v.is_empty()).then_some((k, v))
-        })
-        .collect();
-
-    let mut memo: HashMap<&str, Option<String>> = HashMap::new();
-    for &model in trimmed.keys() {
-        if memo.contains_key(model) {
+    let mut normalized: HashMap<String, (String, String)> = HashMap::new();
+    for (k, v) in aliases {
+        let k_trim = k.trim();
+        let v_trim = v.trim();
+        if k_trim.is_empty() || v_trim.is_empty() {
             continue;
         }
-        let mut path: Vec<&str> = Vec::new();
-        let mut target = model;
-        while let Some(&next) = trimmed.get(target)
-            && !memo.contains_key(target)
-        {
-            path.push(target);
-            memo.insert(target, None);
-            target = next;
+        let k_norm = k_trim.to_ascii_lowercase();
+        let v_norm = v_trim.to_ascii_lowercase();
+        if k_trim == k_norm || !normalized.contains_key(&k_norm) {
+            normalized.insert(k_norm, (v_trim.to_string(), v_norm));
         }
-        let terminal = if trimmed.contains_key(target) {
-            memo.get(target).cloned().flatten()
+    }
+
+    let mut memo: HashMap<String, Option<String>> = HashMap::new();
+    let keys: Vec<String> = normalized.keys().cloned().collect();
+    for model in keys {
+        if memo.contains_key(&model) {
+            continue;
+        }
+        let mut path: Vec<String> = Vec::new();
+        let mut cur_norm = model;
+        let mut cur_display: Option<String> = None;
+        while let Some((next_disp, next_norm)) = normalized.get(&cur_norm)
+            && !memo.contains_key(&cur_norm)
+        {
+            path.push(cur_norm.clone());
+            memo.insert(cur_norm, None);
+            cur_display = Some(next_disp.clone());
+            cur_norm = next_norm.clone();
+        }
+        let terminal = if normalized.contains_key(&cur_norm) {
+            memo.get(&cur_norm).cloned().flatten()
         } else {
-            Some(target.to_string())
+            cur_display
         };
         for alias in path {
             memo.insert(alias, terminal.clone());
@@ -74,7 +82,7 @@ pub fn resolve_model_aliases(aliases: &BTreeMap<String, String>) -> HashMap<Stri
     let mut resolved = HashMap::new();
     for (k, v) in memo {
         if let Some(target) = v {
-            resolved.insert(k.to_string(), target);
+            resolved.insert(k, target);
         }
     }
     resolved
@@ -223,6 +231,7 @@ impl SmallSessionIds {
 
 #[derive(Clone, Copy)]
 struct CompactRecord {
+    timestamp_ms: i64,
     model_idx: u32,
     rate_model_idx: u32,
     raw_model_idx: u32,
@@ -323,7 +332,8 @@ pub fn aggregate_records(
     let mut last_raw_proj: Option<(&str, u32)> = None;
     let mut rate_memo: FxHashMap<RateCacheKey, (Option<&ModelRate>, bool)> = FxHashMap::default();
 
-    let mut alias_targets: FxHashMap<&str, (u32, u32, u32)> = FxHashMap::default();
+    let mut alias_targets: FxHashMap<String, (u32, u32, u32)> = FxHashMap::default();
+    let mut alias_lookup_buf = String::new();
     let has_aliases = !aliases.is_empty();
     if has_aliases {
         for (src, dst) in aliases {
@@ -340,7 +350,7 @@ pub fn aggregate_records(
                 .find('/')
                 .map(|idx| model_pool.intern(&dst[idx + 1..]))
                 .unwrap_or(NONE_IDX);
-            alias_targets.insert(src.as_str(), (dst_idx, ag_rm, pi_rm));
+            alias_targets.insert(src.trim().to_ascii_lowercase(), (dst_idx, ag_rm, pi_rm));
         }
     }
 
@@ -415,24 +425,36 @@ pub fn aggregate_records(
             None => NONE_IDX,
         };
 
-        let (model_idx, rate_model_idx, raw_model_idx) = if has_aliases
-            && let Some(&(dst_idx, ag_rm, pi_rm)) = alias_targets.get(fast_trim(&raw.model))
-        {
-            let rm_idx = match raw.provider {
-                UsageProviderKind::Antigravity => ag_rm,
-                UsageProviderKind::Pi => pi_rm,
-                _ => NONE_IDX,
-            };
-            (dst_idx, rm_idx, model_pool.intern(&raw.model))
+        let alias_hit = if has_aliases {
+            let trimmed = fast_trim(&raw.model);
+            if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+                alias_lookup_buf.clear();
+                alias_lookup_buf.push_str(trimmed);
+                alias_lookup_buf.make_ascii_lowercase();
+                alias_targets.get(alias_lookup_buf.as_str()).copied()
+            } else {
+                alias_targets.get(trimmed).copied()
+            }
         } else {
-            let m_idx = model_pool.intern(&raw.model);
-            let rm_idx = raw
-                .rate_model
-                .as_deref()
-                .map(|rm| model_pool.intern(rm))
-                .unwrap_or(NONE_IDX);
-            (m_idx, rm_idx, NONE_IDX)
+            None
         };
+        let (model_idx, rate_model_idx, raw_model_idx) =
+            if let Some((dst_idx, ag_rm, pi_rm)) = alias_hit {
+                let rm_idx = match raw.provider {
+                    UsageProviderKind::Antigravity => ag_rm,
+                    UsageProviderKind::Pi => pi_rm,
+                    _ => NONE_IDX,
+                };
+                (dst_idx, rm_idx, model_pool.intern(&raw.model))
+            } else {
+                let m_idx = model_pool.intern(&raw.model);
+                let rm_idx = raw
+                    .rate_model
+                    .as_deref()
+                    .map(|rm| model_pool.intern(rm))
+                    .unwrap_or(NONE_IDX);
+                (m_idx, rm_idx, NONE_IDX)
+            };
 
         let session_idx = if raw.session_id.is_empty() {
             NONE_IDX
@@ -441,6 +463,7 @@ pub fn aggregate_records(
         };
 
         let compact = CompactRecord {
+            timestamp_ms: raw.timestamp_ms,
             model_idx,
             rate_model_idx,
             raw_model_idx,
@@ -487,6 +510,19 @@ pub fn aggregate_records(
                         output_tokens: a.output_tokens.min(b.output_tokens),
                         reasoning_tokens: a.reasoning_tokens.min(b.reasoning_tokens),
                     };
+                } else if raw.provider == UsageProviderKind::OpenCode {
+                    let a_tot = a.total_tokens();
+                    let b_tot = b.total_tokens();
+                    if b_tot > a_tot || (b_tot == a_tot && compact.timestamp_ms > held.timestamp_ms)
+                    {
+                        held.timestamp_ms = compact.timestamp_ms;
+                        held.totals = b;
+                        held.cache_creation_1h_tokens = compact.cache_creation_1h_tokens;
+                        held.speed = compact.speed;
+                        held.reported_cost_usd = valid_reported_cost(compact.reported_cost_usd);
+                    } else if a == b && valid_reported_cost(held.reported_cost_usd).is_none() {
+                        held.reported_cost_usd = valid_reported_cost(compact.reported_cost_usd);
+                    }
                 } else {
                     held.reported_cost_usd = match (
                         valid_reported_cost(held.reported_cost_usd),
@@ -1392,5 +1428,77 @@ mod tests {
             unassigned_filter.contains(b.project.as_deref().unwrap_or(UNASSIGNED_PROJECT_KEY))
         });
         assert_eq!(filtered.total_tokens, 1_000);
+    }
+
+    #[test]
+    fn opencode_dedupe_selects_atomic_snapshot_and_aliases_match_case_insensitively() {
+        let now_ms = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 20, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let window = make_window(WindowPreset::Days7, now_ms, None, None, None);
+        let rates = RateTable::built_in_fallback();
+
+        let oc_v1 = UsageRecord {
+            provider: UsageProviderKind::OpenCode,
+            timestamp_ms: now_ms - 5_000,
+            model: "Claude-Opus-4-6".into(),
+            rate_model: None,
+            session_id: "oc-s1".into(),
+            project: Some("/Users/dev/oc".into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 100,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: Some("opencode:msg-reclass".into()),
+        };
+        let oc_v2 = UsageRecord {
+            timestamp_ms: now_ms - 2_000,
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 0,
+                cached_input_tokens: 100,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            ..oc_v1.clone()
+        };
+
+        let mut aliases_raw = BTreeMap::new();
+        aliases_raw.insert("Claude-Opus-4-6".into(), "claude-sonnet-4-6".into());
+        aliases_raw.insert("Foo".into(), "bar".into());
+        aliases_raw.insert("Bar".into(), "foo".into());
+        let aliases = resolve_model_aliases(&aliases_raw);
+        assert_eq!(
+            aliases.get("claude-opus-4-6").map(String::as_str),
+            Some("claude-sonnet-4-6")
+        );
+        assert!(!aliases.contains_key("foo"));
+        assert!(!aliases.contains_key("bar"));
+
+        let mut resolver = ProjectRootResolver::pure();
+        let buckets = aggregate_records(
+            &[oc_v1, oc_v2],
+            &window,
+            &rates,
+            None,
+            &aliases,
+            &mut resolver,
+        );
+        let merged = merge_buckets(&buckets, &BTreeSet::new(), |_| true);
+        assert_eq!(merged.records, 1);
+        assert_eq!(merged.total_tokens, 100);
+        assert_eq!(merged.totals.uncached_input_tokens, 0);
+        assert_eq!(merged.totals.cached_input_tokens, 100);
+        assert_eq!(merged.projects.len(), 1);
+        assert_eq!(merged.projects[0].display_name, "oc");
+        assert_eq!(merged.models[0].model, "claude-sonnet-4-6");
     }
 }

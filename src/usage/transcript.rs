@@ -9,6 +9,7 @@ use super::types::UsageRecord;
 
 pub const MTIME_SLACK_MS: i64 = 36 * 60 * 60 * 1000;
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const GUARD_WINDOW_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 struct PrefixHasher {
@@ -87,6 +88,101 @@ impl PrefixHasher {
     }
 }
 
+#[derive(Clone)]
+struct BoundedGuard {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    tail_pos: usize,
+    total_len: u64,
+}
+
+impl BoundedGuard {
+    fn new() -> Self {
+        Self {
+            head: Vec::new(),
+            tail: Vec::new(),
+            tail_pos: 0,
+            total_len: 0,
+        }
+    }
+
+    fn from_file(file: &mut File, offset: u64) -> Option<Self> {
+        if offset == 0 {
+            return Some(Self::new());
+        }
+        let head_len = (offset as usize).min(GUARD_WINDOW_BYTES);
+        let mut head = vec![0u8; head_len];
+        file.seek(SeekFrom::Start(0)).ok()?;
+        file.read_exact(&mut head).ok()?;
+
+        let tail = if offset <= GUARD_WINDOW_BYTES as u64 {
+            head.clone()
+        } else {
+            let mut buf = vec![0u8; GUARD_WINDOW_BYTES];
+            file.seek(SeekFrom::Start(offset - GUARD_WINDOW_BYTES as u64))
+                .ok()?;
+            file.read_exact(&mut buf).ok()?;
+            buf
+        };
+        Some(Self {
+            head,
+            tail,
+            tail_pos: 0,
+            total_len: offset,
+        })
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.total_len = self.total_len.wrapping_add(bytes.len() as u64);
+        if self.head.len() < GUARD_WINDOW_BYTES {
+            let want = (GUARD_WINDOW_BYTES - self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..want]);
+        }
+        if bytes.len() >= GUARD_WINDOW_BYTES {
+            let start = bytes.len() - GUARD_WINDOW_BYTES;
+            self.tail.clear();
+            self.tail.extend_from_slice(&bytes[start..]);
+            self.tail_pos = 0;
+        } else if self.tail.len() < GUARD_WINDOW_BYTES {
+            let avail = GUARD_WINDOW_BYTES - self.tail.len();
+            if bytes.len() <= avail {
+                self.tail.extend_from_slice(bytes);
+            } else {
+                self.tail.extend_from_slice(&bytes[..avail]);
+                let rem = &bytes[avail..];
+                self.tail[..rem.len()].copy_from_slice(rem);
+                self.tail_pos = rem.len();
+            }
+        } else {
+            let first = (GUARD_WINDOW_BYTES - self.tail_pos).min(bytes.len());
+            self.tail[self.tail_pos..self.tail_pos + first].copy_from_slice(&bytes[..first]);
+            let rest = bytes.len() - first;
+            if rest > 0 {
+                self.tail[..rest].copy_from_slice(&bytes[first..]);
+                self.tail_pos = rest;
+            } else {
+                self.tail_pos = (self.tail_pos + first) % GUARD_WINDOW_BYTES;
+            }
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        let mut h = PrefixHasher::new();
+        h.update(&self.total_len.to_le_bytes());
+        h.update(&self.head);
+        if self.tail.len() < GUARD_WINDOW_BYTES || self.tail_pos == 0 {
+            h.update(&self.tail);
+        } else {
+            h.update(&self.tail[self.tail_pos..]);
+            h.update(&self.tail[..self.tail_pos]);
+        }
+        h.finish()
+    }
+}
+
 fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= u64::from(b);
@@ -124,14 +220,33 @@ pub fn file_identity_fingerprint(_meta: &fs::Metadata) -> Option<String> {
     None
 }
 
+fn db_file_part(meta: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}:{}",
+            meta.len(),
+            file_mtime_ms(meta),
+            meta.dev(),
+            meta.ino(),
+            meta.mtime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{}:{}", meta.len(), file_mtime_ms(meta))
+    }
+}
+
 pub fn db_wal_fingerprint(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
-    let main_part = format!("{}:{}", meta.len(), file_mtime_ms(&meta));
+    let main_part = db_file_part(&meta);
     let mut wal_os = path.as_os_str().to_os_string();
     wal_os.push("-wal");
     let wal_path = PathBuf::from(wal_os);
     let wal_part = match fs::metadata(&wal_path) {
-        Ok(wm) if wm.len() > 0 => format!("{}:{}", wm.len(), file_mtime_ms(&wm)),
+        Ok(wm) if wm.len() > 0 => db_file_part(&wm),
         _ => "-".to_string(),
     };
     Some(format!("{main_part}/{wal_part}"))
@@ -165,11 +280,15 @@ pub fn collect_transcript_files(
     exact_file_name: Option<&str>,
     since_ms: i64,
 ) -> io::Result<(Vec<DiscoveredFile>, bool)> {
-    if !dir.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "directory not found",
-        ));
+    match dir.try_exists() {
+        Ok(false) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "directory not found",
+            ));
+        }
+        Err(e) => return Err(e),
+        Ok(true) => {}
     }
     let cutoff = if since_ms <= 0 {
         i64::MIN
@@ -218,32 +337,16 @@ pub fn collect_transcript_files(
     Ok((out, had_error))
 }
 
-fn hash_file_prefix(file: &mut File, offset: u64) -> Option<PrefixHasher> {
-    if offset == 0 {
-        return Some(PrefixHasher::new());
-    }
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let mut hasher = PrefixHasher::new();
-    let mut remaining = offset;
-    let mut buf = [0u8; 64 * 1024];
-    while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
-        file.read_exact(&mut buf[..want]).ok()?;
-        hasher.update(&buf[..want]);
-        remaining -= want as u64;
-    }
-    Some(hasher)
-}
-
 fn read_line_bounded<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
-    mut hasher: Option<&mut PrefixHasher>,
-) -> io::Result<(usize, bool, bool)> {
+    base_guard: Option<&BoundedGuard>,
+) -> io::Result<(usize, bool, bool, Option<BoundedGuard>)> {
     buf.clear();
     let mut total = 0usize;
     let mut truncated = false;
+    let mut overflow_guard: Option<BoundedGuard> = None;
     loop {
         let available = match reader.fill_buf() {
             Ok(slice) => slice,
@@ -251,27 +354,32 @@ fn read_line_bounded<R: BufRead>(
             Err(e) => return Err(e),
         };
         if available.is_empty() {
-            return Ok((total, false, truncated));
+            return Ok((total, false, truncated, overflow_guard));
         }
         let (consume, ended_nl) = match available.iter().position(|&b| b == b'\n') {
             Some(pos) => (pos + 1, true),
             None => (available.len(), false),
         };
-        if let Some(ref mut h) = hasher {
-            h.update(&available[..consume]);
-        }
         if !truncated {
             if buf.len() + consume <= max_bytes {
                 buf.extend_from_slice(&available[..consume]);
             } else {
+                if let Some(bg) = base_guard {
+                    let mut g = bg.clone();
+                    g.update(buf);
+                    g.update(&available[..consume]);
+                    overflow_guard = Some(g);
+                }
                 buf.clear();
                 truncated = true;
             }
+        } else if let Some(ref mut g) = overflow_guard {
+            g.update(&available[..consume]);
         }
         reader.consume(consume);
         total += consume;
         if ended_nl {
-            return Ok((total, true, truncated));
+            return Ok((total, true, truncated, overflow_guard));
         }
     }
 }
@@ -331,16 +439,16 @@ where
     let fingerprint = file_identity_fingerprint(&meta);
 
     let mut can_resume = false;
-    let mut hasher = PrefixHasher::new();
+    let mut guard = BoundedGuard::new();
     if !zst
         && resume_offset > 0
         && resume_offset <= file_len
         && let Some(expected_hash) = resume_guard
-        && let Some(prefix_hasher) = hash_file_prefix(&mut file, resume_offset)
-        && prefix_hasher.finish() == expected_hash
+        && let Some(prefix_guard) = BoundedGuard::from_file(&mut file, resume_offset)
+        && prefix_guard.finish() == expected_hash
     {
         can_resume = true;
-        hasher = prefix_hasher;
+        guard = prefix_guard;
     }
 
     let reset_occurred = zst || (resume_offset > 0 && !can_resume);
@@ -348,9 +456,7 @@ where
         on_reset(state);
     }
     let start_offset = if can_resume { resume_offset } else { 0 };
-    if !can_resume {
-        file.seek(SeekFrom::Start(0))?;
-    }
+    file.seek(SeekFrom::Start(start_offset))?;
 
     let mut records = Vec::new();
     let mut line_buf = Vec::with_capacity(8192);
@@ -361,7 +467,7 @@ where
         let decoder = zstd::stream::read::Decoder::new(file)?;
         let mut reader = BufReader::with_capacity(64 * 1024, decoder);
         loop {
-            let (n, _, truncated) =
+            let (n, _, truncated, _) =
                 read_line_bounded(&mut reader, &mut line_buf, MAX_LINE_BYTES, None)?;
             if n == 0 {
                 break;
@@ -392,13 +498,8 @@ where
 
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     loop {
-        let mut line_hasher = hasher;
-        let (n, ended_with_nl, truncated) = read_line_bounded(
-            &mut reader,
-            &mut line_buf,
-            MAX_LINE_BYTES,
-            Some(&mut line_hasher),
-        )?;
+        let (n, ended_with_nl, truncated, overflow_guard) =
+            read_line_bounded(&mut reader, &mut line_buf, MAX_LINE_BYTES, Some(&guard))?;
         if n == 0 {
             break;
         }
@@ -408,7 +509,9 @@ where
             }
             oversized_lines += 1;
             next_offset += n as u64;
-            hasher = line_hasher;
+            if let Some(og) = overflow_guard {
+                guard = og;
+            }
             continue;
         }
         let parsed = std::str::from_utf8(&line_buf).ok().map(str::trim);
@@ -417,12 +520,12 @@ where
                 break;
             }
             next_offset += n as u64;
-            hasher = line_hasher;
+            guard.update(&line_buf);
             continue;
         };
         if trimmed.is_empty() {
             next_offset += n as u64;
-            hasher = line_hasher;
+            guard.update(&line_buf);
             continue;
         }
         if !ended_with_nl && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_err() {
@@ -432,10 +535,10 @@ where
             records.extend(parse_line(trimmed, state));
         }
         next_offset += n as u64;
-        hasher = line_hasher;
+        guard.update(&line_buf);
     }
 
-    let guard_hash = (next_offset > 0).then(|| hasher.finish());
+    let guard_hash = (next_offset > 0).then(|| guard.finish());
     Ok(TranscriptReadResult {
         records,
         file_size: file_len.max(next_offset),
@@ -748,5 +851,101 @@ mod tests {
         )
         .expect("read after completed oversized");
         assert_eq!(third.oversized_lines, 0);
+    }
+
+    #[test]
+    fn bounded_guard_matches_streaming_and_detects_head_tail_rewrites_and_db_inode_replace() {
+        let dir = TestTempDir::new("bounded_guard");
+        let path = dir.path().join("big.jsonl");
+        let mut body = String::from("{\"tok\":101}\n");
+        let filler =
+            "{\"pad\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}\n";
+        while body.len() < GUARD_WINDOW_BYTES * 3 {
+            body.push_str(filler);
+        }
+        body.push_str("{\"tok\":202}\n");
+        fs::write(&path, &body).unwrap();
+
+        let mut f = File::open(&path).unwrap();
+        let from_file = BoundedGuard::from_file(&mut f, body.len() as u64).unwrap();
+        let mut streamed = BoundedGuard::new();
+        for chunk in body.as_bytes().chunks(137) {
+            streamed.update(chunk);
+        }
+        assert_eq!(from_file.finish(), streamed.finish());
+
+        let r1 = read_transcript_file(&path, &["\"tok\""], 0, None, parse_simple_marker_line)
+            .expect("big first");
+        assert_eq!(r1.records.len(), 2);
+
+        let mut af = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        af.write_all(b"{\"tok\":303}\n").unwrap();
+        drop(af);
+        let r2 = read_transcript_file(
+            &path,
+            &["\"tok\""],
+            r1.next_offset,
+            r1.guard_hash,
+            parse_simple_marker_line,
+        )
+        .expect("big resume");
+        assert!(!r2.reset_occurred);
+        assert_eq!(r2.records.len(), 1);
+        assert_eq!(r2.records[0].totals.uncached_input_tokens, 303);
+
+        let head_mut = body.replacen("101", "901", 1) + "{\"tok\":303}\n{\"tok\":404}\n";
+        fs::write(&path, &head_mut).unwrap();
+        let r3 = read_transcript_file(
+            &path,
+            &["\"tok\""],
+            r2.next_offset,
+            r2.guard_hash,
+            parse_simple_marker_line,
+        )
+        .expect("head rewrite");
+        assert!(r3.reset_occurred);
+        assert_eq!(r3.records[0].totals.uncached_input_tokens, 901);
+
+        let tail_mut = head_mut.replacen("404", "804", 1) + "{\"tok\":505}\n";
+        fs::write(&path, &tail_mut).unwrap();
+        let r4 = read_transcript_file(
+            &path,
+            &["\"tok\""],
+            r3.next_offset,
+            r3.guard_hash,
+            parse_simple_marker_line,
+        )
+        .expect("tail rewrite");
+        assert!(r4.reset_occurred);
+        assert!(
+            r4.records
+                .iter()
+                .any(|r| r.totals.uncached_input_tokens == 804)
+        );
+
+        #[cfg(unix)]
+        {
+            let db_path = dir.path().join("same-size.db");
+            let tmp_db = dir.path().join("same-size.tmp");
+            let exact_t = UNIX_EPOCH + std::time::Duration::from_millis(1_795_000_000_000);
+            fs::write(&db_path, vec![1u8; 4096]).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&db_path)
+                .unwrap()
+                .set_modified(exact_t)
+                .unwrap();
+            let fp1 = db_wal_fingerprint(&db_path).unwrap();
+            fs::write(&tmp_db, vec![2u8; 4096]).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp_db)
+                .unwrap()
+                .set_modified(exact_t)
+                .unwrap();
+            fs::rename(&tmp_db, &db_path).unwrap();
+            let fp2 = db_wal_fingerprint(&db_path).unwrap();
+            assert_ne!(fp1, fp2);
+        }
     }
 }

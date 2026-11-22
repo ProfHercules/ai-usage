@@ -428,17 +428,21 @@ impl AppSettings {
         }
         self.price_overrides = clean_overrides;
 
-        let raw_aliases: BTreeMap<String, String> = std::mem::take(&mut self.model_aliases)
-            .into_iter()
-            .filter_map(|(k, v)| {
-                let key = k.trim();
-                let val = v.trim();
-                (!key.is_empty() && !val.is_empty() && key != val)
-                    .then(|| (key.to_string(), val.to_string()))
-            })
-            .collect();
-        let acyclic_keys = crate::usage::aggregate::resolve_model_aliases(&raw_aliases);
-        self.model_aliases = raw_aliases
+        let raw_aliases = std::mem::take(&mut self.model_aliases);
+        let mut clean_aliases: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in raw_aliases {
+            let key = k.trim();
+            let val = v.trim();
+            if key.is_empty() || val.is_empty() || key.eq_ignore_ascii_case(val) {
+                continue;
+            }
+            let norm = key.to_ascii_lowercase();
+            if key == norm || !clean_aliases.contains_key(&norm) {
+                clean_aliases.insert(norm, val.to_string());
+            }
+        }
+        let acyclic_keys = crate::usage::aggregate::resolve_model_aliases(&clean_aliases);
+        self.model_aliases = clean_aliases
             .into_iter()
             .filter(|(k, _)| acyclic_keys.contains_key(k))
             .collect();
@@ -579,7 +583,8 @@ impl AppSettings {
     }
 
     pub fn load_from(path: &std::path::Path) -> Self {
-        let bytes = match fs::read(path) {
+        let target = Self::resolve_write_target(path);
+        let bytes = match fs::read(&target) {
             Ok(b) => b,
             Err(err) => {
                 let s = Self::default();
@@ -592,39 +597,57 @@ impl AppSettings {
                 return s;
             }
         };
-        let Ok(raw) = std::str::from_utf8(&bytes) else {
-            let backed_up = Self::write_corrupt_backup(path, &bytes);
-            let s = Self::default();
-            if backed_up {
-                s.save_to(path);
-            } else {
-                s.save_guard_state.store(
-                    SAVE_GUARD_UNBACKED_CORRUPT,
-                    std::sync::atomic::Ordering::Release,
-                );
-            }
+        if let Ok(raw) = std::str::from_utf8(&bytes)
+            && let Ok(mut parsed) = serde_json::from_str::<Self>(raw)
+        {
+            parsed.sanitize();
+            return parsed;
+        }
+
+        let Ok(_lock) = Self::acquire_settings_lock(&target) else {
+            let mut s = match std::str::from_utf8(&bytes) {
+                Ok(raw) => Self::recover_fields_from_json(raw),
+                Err(_) => Self::default(),
+            };
+            s.sanitize();
+            s.save_guard_state.store(
+                SAVE_GUARD_UNBACKED_CORRUPT,
+                std::sync::atomic::Ordering::Release,
+            );
             return s;
         };
-        let mut recovered = false;
-        let mut backed_up = true;
-        let mut s = match serde_json::from_str::<Self>(raw) {
-            Ok(parsed) => parsed,
-            Err(_) => {
-                recovered = true;
-                backed_up = Self::write_corrupt_backup(path, &bytes);
-                Self::recover_fields_from_json(raw)
+        let fresh_bytes = match fs::read(&target) {
+            Ok(b) => b,
+            Err(err) => {
+                let s = Self::default();
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    s.save_guard_state.store(
+                        SAVE_GUARD_UNREAD_IO_ERROR,
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
+                return s;
             }
         };
+        if let Ok(raw) = std::str::from_utf8(&fresh_bytes)
+            && let Ok(mut parsed) = serde_json::from_str::<Self>(raw)
+        {
+            parsed.sanitize();
+            return parsed;
+        }
+        let backed_up = Self::write_corrupt_backup(&target, &fresh_bytes);
+        let mut s = match std::str::from_utf8(&fresh_bytes) {
+            Ok(raw) => Self::recover_fields_from_json(raw),
+            Err(_) => Self::default(),
+        };
         s.sanitize();
-        if recovered {
-            if backed_up {
-                s.save_to(path);
-            } else {
-                s.save_guard_state.store(
-                    SAVE_GUARD_UNBACKED_CORRUPT,
-                    std::sync::atomic::Ordering::Release,
-                );
-            }
+        if backed_up {
+            s.save_to_unlocked(&target);
+        } else {
+            s.save_guard_state.store(
+                SAVE_GUARD_UNBACKED_CORRUPT,
+                std::sync::atomic::Ordering::Release,
+            );
         }
         s
     }
@@ -807,35 +830,29 @@ impl AppSettings {
         let Ok(_lock) = Self::acquire_settings_lock(&target) else {
             return Ok(false);
         };
-        let mut candidate = match self
-            .save_guard_state
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            SAVE_GUARD_UNBACKED_CORRUPT => self.clone_with_guard(SAVE_GUARD_UNBACKED_CORRUPT),
-            _ => match fs::read(&target) {
-                Ok(bytes) => {
-                    if let Ok(raw) = std::str::from_utf8(&bytes)
-                        && let Ok(mut parsed) = serde_json::from_str::<Self>(raw)
-                    {
-                        parsed.sanitize();
-                        parsed
-                    } else {
-                        if !Self::write_corrupt_backup(&target, &bytes) {
-                            return Ok(false);
-                        }
-                        let mut recovered = match std::str::from_utf8(&bytes) {
-                            Ok(raw) => Self::recover_fields_from_json(raw),
-                            Err(_) => Self::default(),
-                        };
-                        recovered.sanitize();
-                        recovered
+        let mut candidate = match fs::read(&target) {
+            Ok(bytes) => {
+                if let Ok(raw) = std::str::from_utf8(&bytes)
+                    && let Ok(mut parsed) = serde_json::from_str::<Self>(raw)
+                {
+                    parsed.sanitize();
+                    parsed
+                } else {
+                    if !Self::write_corrupt_backup(&target, &bytes) {
+                        return Ok(false);
                     }
+                    let mut recovered = match std::str::from_utf8(&bytes) {
+                        Ok(raw) => Self::recover_fields_from_json(raw),
+                        Err(_) => Self::default(),
+                    };
+                    recovered.sanitize();
+                    recovered
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    self.clone_with_guard(SAVE_GUARD_OPEN)
-                }
-                Err(_) => return Ok(false),
-            },
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.clone_with_guard(SAVE_GUARD_OPEN)
+            }
+            Err(_) => return Ok(false),
         };
         apply(&mut candidate)?;
         candidate.sanitize();
@@ -1585,6 +1602,67 @@ mod tests {
             let merged_conc = AppSettings::load_from(&conc_path);
             assert_eq!(merged_conc.model_aliases.len(), 8);
             assert_eq!(merged_conc.selected_projects.len(), 8);
+
+            let race_dir = dir.join("startup_repair_race");
+            fs::create_dir_all(&race_dir).unwrap();
+            let race_path = race_dir.join("settings.json");
+            fs::write(&race_path, b"{corrupt").unwrap();
+            let lock_guard = AppSettings::acquire_settings_lock(&race_path).unwrap();
+            let race_p = race_path.clone();
+            let loader = std::thread::spawn(move || AppSettings::load_from(&race_p));
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let peer_valid = AppSettings {
+                ui_scale: 1.45,
+                ..AppSettings::default()
+            };
+            assert!(peer_valid.save_to_unlocked(&race_path));
+            drop(lock_guard);
+            let loaded_after_race = loader.join().unwrap();
+            assert_eq!(loaded_after_race.ui_scale, 1.45);
+            assert_eq!(backup_count(&race_dir), 0);
+            assert_eq!(AppSettings::load_from(&race_path).ui_scale, 1.45);
+
+            let sym_corrupt_dir = dir.join("sym_corrupt_real");
+            let sym_link_dir = dir.join("sym_corrupt_link");
+            fs::create_dir_all(&sym_corrupt_dir).unwrap();
+            fs::create_dir_all(&sym_link_dir).unwrap();
+            let sym_real = sym_corrupt_dir.join("settings.json");
+            let sym_link = sym_link_dir.join("settings.json");
+            fs::write(&sym_real, br#"{"window":"BadSym","ui_scale":1.25}"#).unwrap();
+            std::os::unix::fs::symlink(&sym_real, &sym_link).unwrap();
+            let sym_loaded = AppSettings::load_from(&sym_link);
+            assert_eq!(sym_loaded.ui_scale, 1.25);
+            assert_eq!(backup_count(&sym_corrupt_dir), 1);
+            assert_eq!(backup_count(&sym_link_dir), 0);
+
+            let unbacked_dir = dir.join("unbacked_repaired_ext");
+            fs::create_dir_all(&unbacked_dir).unwrap();
+            let unbacked_path = unbacked_dir.join("settings.json");
+            fs::write(&unbacked_path, b"{broken").unwrap();
+            let _ro_unb = RestorePerms(unbacked_dir.clone(), 0o755);
+            fs::set_permissions(&unbacked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            if fs::File::create(unbacked_dir.join(".probe")).is_err() {
+                let mut guarded = AppSettings::load_from(&unbacked_path);
+                assert_eq!(
+                    guarded
+                        .save_guard_state
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    SAVE_GUARD_UNBACKED_CORRUPT
+                );
+                drop(_ro_unb);
+                let mut ext = AppSettings::default();
+                ext.selected_projects.insert("/Users/dev/ext".to_string());
+                assert!(ext.save_to(&unbacked_path));
+                assert!(guarded.update_and_save_to(&unbacked_path, |s| {
+                    s.ui_scale = 1.3;
+                }));
+                assert_eq!(backup_count(&unbacked_dir), 0);
+                assert!(guarded.selected_projects.contains("/Users/dev/ext"));
+                assert_eq!(guarded.ui_scale, 1.3);
+            } else {
+                let _ = fs::remove_file(unbacked_dir.join(".probe"));
+                drop(_ro_unb);
+            }
         }
 
         let mix_dir = dir.join("mixed_old_backups");
