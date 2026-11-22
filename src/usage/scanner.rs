@@ -631,13 +631,14 @@ impl PersistentScannerState {
             &self.known_disk_revs,
             true,
         ) {
-            RecoveryOutcome::Published(rebuilt, merged) => {
+            RecoveryOutcome::Published(rebuilt, merged, oversized) => {
                 self.sql_cache = Some(rebuilt);
                 self.cache_loaded = true;
                 self.pending_cache_reset = false;
                 self.last_recovery_failure_at = None;
                 self.recovery_backoff_secs = 0;
                 self.pending_dirty_keys.clear();
+                self.oversized_keys = oversized.into_iter().collect();
                 self.entries.clear();
                 self.known_disk_revs.clear();
                 for e in merged {
@@ -1159,6 +1160,14 @@ fn run_scan_core(
             Ok(OpenRecoveryOutcome::Opened(cache)) => {
                 state.sql_cache = Some(cache);
             }
+            Ok(OpenRecoveryOutcome::OpenedWithOversized(cache, unpersisted, oversized)) => {
+                state.sql_cache = Some(cache);
+                for entry in unpersisted {
+                    state.entries.entry(entry.key.clone()).or_insert(entry);
+                }
+                state.oversized_keys.extend(oversized);
+                entries_refreshed_from_disk = true;
+            }
             Ok(OpenRecoveryOutcome::FailedWithSalvaged(salvaged)) => {
                 for entry in salvaged {
                     state.pending_dirty_keys.insert(entry.key.clone());
@@ -1454,10 +1463,48 @@ fn run_scan_core(
         }
     }
 
+    let mut pruned_oversized = false;
+    if let Some(cutoff) = retention_cutoff_ms(retention_days, now_ms)
+        && !state.oversized_keys.is_empty()
+    {
+        let over_keys: Vec<String> = state.oversized_keys.iter().cloned().collect();
+        for k in over_keys {
+            let Some(e) = state.entries.get_mut(&k) else {
+                state.oversized_keys.remove(&k);
+                continue;
+            };
+            let had_expired = e.records.iter().any(|r| r.timestamp_ms < cutoff);
+            if had_expired {
+                e.records.retain(|r| r.timestamp_ms >= cutoff);
+                e.scanned_since_ms = e.scanned_since_ms.max(cutoff);
+                pruned_oversized = true;
+            }
+            if e.records.is_empty() && !Path::new(&k).exists() {
+                state.entries.remove(&k);
+                state.oversized_keys.remove(&k);
+                state.known_disk_revs.remove(&k);
+                pruned_oversized = true;
+            } else if had_expired {
+                state.oversized_keys.remove(&k);
+                state.pending_dirty_keys.insert(k);
+            }
+        }
+        if pruned_oversized {
+            entries_refreshed_from_disk = true;
+        }
+    }
+
     let clock_rolled =
         state.last_emitted_day != today_day || state.last_emitted_minute_bucket != minute_bucket;
-    let non_ag_expired =
-        entries_have_expired_non_ag(&state.entries, scan_since_ms, &state.pending_dirty_keys);
+    let fast_skip_owned: Option<HashSet<String>> = (!state.oversized_keys.is_empty()).then(|| {
+        let mut s = state.pending_dirty_keys.clone();
+        s.extend(state.oversized_keys.iter().cloned());
+        s
+    });
+    let fast_skip = fast_skip_owned
+        .as_ref()
+        .unwrap_or(&state.pending_dirty_keys);
+    let non_ag_expired = entries_have_expired_non_ag(&state.entries, scan_since_ms, fast_skip);
     let ag_aged_out =
         scan_since_ms > 0 && state.next_ag_expiry_ms.is_some_and(|ts| ts < scan_since_ms);
     let non_ag_aged_out = scan_since_ms > 0
@@ -1619,6 +1666,11 @@ fn run_scan_core(
         if !state.flush_pending_dirty(cache_path).0 {
             flush_ok = false;
         }
+    } else if pruned_oversized
+        && !state.pending_dirty_keys.is_empty()
+        && !state.flush_pending_dirty(cache_path).0
+    {
+        flush_ok = false;
     }
 
     let prune_skip_owned: Option<HashSet<String>> = (!state.oversized_keys.is_empty()).then(|| {
@@ -1672,13 +1724,6 @@ fn run_scan_core(
                             state.known_disk_revs.insert(k.clone(), None);
                         } else {
                             state.known_disk_revs.insert(k.clone(), Some(e.row_rev()));
-                        }
-                    }
-                    if let Some(cutoff) = retention_cutoff_ms(retention_days, now_ms) {
-                        for k in &state.oversized_keys {
-                            if let Some(e) = state.entries.get_mut(k) {
-                                e.records.retain(|r| r.timestamp_ms >= cutoff);
-                            }
                         }
                     }
                     for k in outcome.repaired_keys {
@@ -1944,12 +1989,28 @@ fn execute_work_item(item: &WorkItem, scan_since_ms: i64) -> WorkerOutcome {
             }
         },
         TaskKind::OpenCodeJson => match fs::File::open(&item.path) {
-            Ok(mut file) => {
+            Ok(file) => {
+                const MAX_OPENCODE_JSON_BYTES: u64 = 16 * 1024 * 1024;
                 let meta = file.metadata().ok();
-                let mut raw = String::new();
-                if std::io::Read::read_to_string(&mut file, &mut raw).is_err() {
+                if meta
+                    .as_ref()
+                    .is_some_and(|m| m.len() > MAX_OPENCODE_JSON_BYTES)
+                {
                     return error_outcome(item);
                 }
+                let mut raw_bytes = Vec::new();
+                if std::io::Read::read_to_end(
+                    &mut std::io::Read::take(file, MAX_OPENCODE_JSON_BYTES + 1),
+                    &mut raw_bytes,
+                )
+                .is_err()
+                    || raw_bytes.len() as u64 > MAX_OPENCODE_JSON_BYTES
+                {
+                    return error_outcome(item);
+                }
+                let Ok(raw) = String::from_utf8(raw_bytes) else {
+                    return error_outcome(item);
+                };
                 let mtime_ms = meta
                     .as_ref()
                     .map(crate::usage::transcript::file_mtime_ms)
@@ -5056,6 +5117,62 @@ mod tests {
         let s2 = proc_a.scan_isolated(&cache_path, &dirs, None, now_ms + 2_000);
         assert_eq!(s2.records.len(), 1);
         assert_eq!(s2.records[0].totals.uncached_input_tokens, 777);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_entry_prunes_in_memory_advances_horizon_and_persists_when_fitting() {
+        let root = std::env::temp_dir().join(format!(
+            "ai_usage_oversized_prune_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let claude_dir = root.join("claude").join("proj-ov");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let cache_path = root.join("cache.db");
+        let now_ms = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 11, 20, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let transcript = claude_dir.join("hist.jsonl");
+        fs::write(
+            &transcript,
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-11-01T10:00:00Z\",\"sessionId\":\"s-ov\",\"cwd\":\"/Users/dev/app\",\"message\":{\"id\":\"m-old\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}}\n{\"type\":\"assistant\",\"timestamp\":\"2026-11-19T10:00:00Z\",\"sessionId\":\"s-ov\",\"cwd\":\"/Users/dev/app\",\"message\":{\"id\":\"m-new\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20}}}\n",
+        )
+        .unwrap();
+        let dirs = ProviderDirs {
+            claude: vec![root.join("claude")],
+            ..Default::default()
+        };
+
+        let mut st = PersistentScannerState::new();
+        let s1 = st.scan_isolated(&cache_path, &dirs, None, now_ms);
+        assert_eq!(s1.records.len(), 2);
+        let key = st.entries.keys().next().unwrap().clone();
+        st.sql_cache
+            .as_mut()
+            .unwrap()
+            .delete_keys(std::slice::from_ref(&key))
+            .unwrap();
+        st.known_disk_revs.remove(&key);
+        st.oversized_keys.insert(key.clone());
+
+        let s2 = st.scan_isolated(&cache_path, &dirs, Some(7), now_ms);
+        assert_eq!(s2.records.len(), 1);
+        assert_eq!(s2.records[0].totals.uncached_input_tokens, 200);
+        assert!(st.oversized_keys.is_empty());
+        assert!(st.entries[&key].scanned_since_ms > 0);
+        assert!(
+            st.sql_cache
+                .as_ref()
+                .unwrap()
+                .load_all_entries()
+                .unwrap()
+                .contains_key(&key)
+        );
+
+        let s3 = st.scan_isolated(&cache_path, &dirs, None, now_ms + 1_000);
+        assert_eq!(s3.records.len(), 2);
 
         let _ = fs::remove_dir_all(&root);
     }

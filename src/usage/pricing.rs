@@ -547,8 +547,8 @@ impl RateTable {
             if key.is_empty() {
                 continue;
             }
-            let speeds = read_speed_rates(entry, standard, "");
-            let context_tiers = read_context_tiers(entry, standard);
+            let speeds = read_speed_rates(entry, standard, "", None, None);
+            let context_tiers = read_context_tiers(entry, &speeds);
             table.insert(
                 key,
                 ModelRate {
@@ -722,6 +722,8 @@ fn read_speed_rates(
     entry: &serde_json::Map<String, Value>,
     standard: TokenRates,
     suffix: &str,
+    fast_base: Option<TokenRates>,
+    ultrafast_base: Option<TokenRates>,
 ) -> SpeedRates {
     let fast = match fast_multiplier(entry) {
         Some(mult) => Some(scale_token_rates(standard, mult)),
@@ -729,14 +731,22 @@ fn read_speed_rates(
             if suffix.is_empty() {
                 read_token_rates(entry, "_priority", Some(standard), None)
             } else {
-                read_tiered_token_rates(entry, &format!("{suffix}_priority"), standard)
+                read_tiered_token_rates(
+                    entry,
+                    &format!("{suffix}_priority"),
+                    fast_base.unwrap_or(standard),
+                )
             }
         }
     };
     let ultrafast = if suffix.is_empty() {
         read_token_rates(entry, "_ultrafast", Some(standard), None)
     } else {
-        read_tiered_token_rates(entry, &format!("{suffix}_ultrafast"), standard)
+        read_tiered_token_rates(
+            entry,
+            &format!("{suffix}_ultrafast"),
+            ultrafast_base.unwrap_or(standard),
+        )
     };
     SpeedRates {
         standard,
@@ -765,7 +775,7 @@ fn parse_context_threshold_k(key: &str) -> Option<u64> {
 
 fn read_context_tiers(
     entry: &serde_json::Map<String, Value>,
-    base: TokenRates,
+    base_speeds: &SpeedRates,
 ) -> Vec<ContextTier> {
     let mut thresholds: Vec<u64> = entry
         .keys()
@@ -774,17 +784,46 @@ fn read_context_tiers(
         .into_iter()
         .collect();
     thresholds.sort_unstable();
-    let mut prev_standard = base;
+    let mut prev_standard = base_speeds.standard;
+    let mut prev_fast = base_speeds.fast;
+    let mut prev_ultrafast = base_speeds.ultrafast;
     let mut tiers: Vec<ContextTier> = thresholds
         .into_iter()
         .map(|k| {
             let suffix = format!("_above_{k}k_tokens");
             let standard =
                 read_tiered_token_rates(entry, &suffix, prev_standard).unwrap_or(prev_standard);
+            let fast_base = if standard != prev_standard {
+                base_speeds
+                    .fast
+                    .map(|bf| scale_override_token_rates(base_speeds.standard, bf, standard))
+                    .or(prev_fast)
+            } else {
+                prev_fast.or_else(|| {
+                    base_speeds
+                        .fast
+                        .map(|bf| scale_override_token_rates(base_speeds.standard, bf, standard))
+                })
+            };
+            let ultrafast_base = if standard != prev_standard {
+                base_speeds
+                    .ultrafast
+                    .map(|bu| scale_override_token_rates(base_speeds.standard, bu, standard))
+                    .or(prev_ultrafast)
+            } else {
+                prev_ultrafast.or_else(|| {
+                    base_speeds
+                        .ultrafast
+                        .map(|bu| scale_override_token_rates(base_speeds.standard, bu, standard))
+                })
+            };
+            let rate = read_speed_rates(entry, standard, &suffix, fast_base, ultrafast_base);
             prev_standard = standard;
+            prev_fast = rate.fast.or(fast_base);
+            prev_ultrafast = rate.ultrafast.or(ultrafast_base);
             ContextTier {
                 threshold_tokens: k * 1_000,
-                rate: read_speed_rates(entry, standard, &suffix),
+                rate,
             }
         })
         .collect();
@@ -916,6 +955,8 @@ pub(crate) fn resolve_effective_rate<'a>(
     (rate, false)
 }
 
+pub const MAX_REPORTED_COST_USD: f64 = 1e12;
+
 pub(crate) fn price_and_savings_with_rate(
     rate: Option<&ModelRate>,
     is_override: bool,
@@ -925,7 +966,7 @@ pub(crate) fn price_and_savings_with_rate(
     speed: UsageSpeed,
 ) -> (PricedUsage, f64) {
     let reported = if !is_override {
-        reported_cost_usd.filter(|v| v.is_finite() && *v >= 0.0)
+        reported_cost_usd.filter(|v| v.is_finite() && (0.0..=MAX_REPORTED_COST_USD).contains(v))
     } else {
         None
     };
@@ -1108,19 +1149,22 @@ pub fn cache_savings_usd_with_raw_model(
     raw_model: Option<&str>,
     overrides: Option<&RateTable>,
 ) -> f64 {
-    let (rate, _) = resolve_effective_rate(
+    let (rate, is_override) = resolve_effective_rate(
         table,
         &record.model,
         record.rate_model.as_deref(),
         raw_model,
         overrides,
     );
-    let Some(rate) = rate else {
-        return 0.0;
-    };
-    let rates = rates_at(rate, record.speed, record.totals);
-    record.totals.cached_input_tokens as f64
-        * (rates.input_cost_per_token - rates.cache_read_cost_per_token).max(0.0)
+    price_and_savings_with_rate(
+        rate,
+        is_override,
+        record.totals,
+        record.cache_creation_1h_tokens,
+        record.reported_cost_usd,
+        record.speed,
+    )
+    .1
 }
 
 pub fn rates_cache_path() -> PathBuf {
@@ -1427,9 +1471,28 @@ mod tests {
             ..rec.clone()
         };
         let extreme_priced = price_usage(&base_table, &extreme_rep, None);
-        assert_eq!(extreme_priced.cost_source, CostSource::ProviderReported);
-        assert!(extreme_priced.category_cost_usd.is_none());
-        assert_eq!(extreme_priced.speed_premium_usd, 0.0);
+        assert_eq!(extreme_priced.cost_source, CostSource::ModelPriced);
+        assert!(extreme_priced.cost_usd.is_finite());
+
+        let tiny_rate_doc = json!({
+            "custom/tiny-scale": {
+                "input_cost_per_token": 1e-305,
+                "output_cost_per_token": 1e-305
+            }
+        });
+        let tiny_table = RateTable::parse_litellm_json(&tiny_rate_doc);
+        let overflow_scale_rep = UsageRecord {
+            model: "tiny-scale".into(),
+            reported_cost_usd: Some(MAX_REPORTED_COST_USD),
+            ..extreme_rep
+        };
+        let overflow_scale_priced = price_usage(&tiny_table, &overflow_scale_rep, None);
+        assert_eq!(
+            overflow_scale_priced.cost_source,
+            CostSource::ProviderReported
+        );
+        assert!(overflow_scale_priced.category_cost_usd.is_none());
+        assert_eq!(overflow_scale_priced.speed_premium_usd, 0.0);
 
         let neg_reported = UsageRecord {
             model: "unknown-model".into(),
@@ -1610,7 +1673,7 @@ mod tests {
             ..std_above_200k
         };
         let p_fast_200k = price_usage(&multi, &fast_above_200k, None);
-        assert!((p_fast_200k.cost_usd - 3.40).abs() < 1e-6);
+        assert!((p_fast_200k.cost_usd - 4.30).abs() < 1e-6);
 
         let output_only_doc = json!({
             "custom/out-only-tier": {
@@ -1686,10 +1749,30 @@ mod tests {
         );
         assert_eq!(free.cost_usd, 0.0);
         assert_eq!(free_savings, 0.0);
+        assert_eq!(cache_savings_usd(&table, &base_rec, None), 0.0);
 
-        let (disc, disc_savings) =
-            price_and_savings_with_rate(rate, false, base_rec.totals, 0, Some(0.5), base_rec.speed);
+        let disc_rec = UsageRecord {
+            reported_cost_usd: Some(0.5),
+            ..base_rec.clone()
+        };
+        let (disc, disc_savings) = price_and_savings_with_rate(
+            rate,
+            false,
+            disc_rec.totals,
+            0,
+            disc_rec.reported_cost_usd,
+            disc_rec.speed,
+        );
         assert!((disc.cost_usd - 0.5).abs() < 1e-6);
         assert!((disc_savings - 4.5).abs() < 1e-6);
+        assert!((cache_savings_usd(&table, &disc_rec, None) - 4.5).abs() < 1e-6);
+
+        let huge_rec = UsageRecord {
+            reported_cost_usd: Some(1e308),
+            ..base_rec
+        };
+        let huge_priced = price_usage(&table, &huge_rec, None);
+        assert!((huge_priced.cost_usd - 1.0).abs() < 1e-6);
+        assert_eq!(huge_priced.cost_source, CostSource::ModelPriced);
     }
 }

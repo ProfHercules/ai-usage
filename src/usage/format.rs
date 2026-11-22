@@ -16,8 +16,15 @@ pub fn validate_timestamp_ms(ms: i64) -> Option<i64> {
 }
 
 pub fn format_usd(value: f64) -> String {
-    if !value.is_finite() {
+    if value.is_nan() {
         return "$0.00".to_string();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-$∞".to_string()
+        } else {
+            "$∞".to_string()
+        };
     }
     let negative = value < 0.0;
     let abs = value.abs();

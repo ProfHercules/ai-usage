@@ -184,7 +184,15 @@ fn apply_price_dialog_submission(
     let editing_same = editing_model.is_some_and(|m| m.eq_ignore_ascii_case(model));
     let norm_key = model.to_ascii_lowercase();
     if let Some(ref target) = alias {
-        validate_alias_target(&norm_key, target, &settings.model_aliases)?;
+        if let Some(old_model) = editing_model
+            && !old_model.eq_ignore_ascii_case(&norm_key)
+        {
+            let mut filtered = settings.model_aliases.clone();
+            filtered.retain(|k, _| !k.eq_ignore_ascii_case(old_model));
+            validate_alias_target(&norm_key, target, &filtered)?;
+        } else {
+            validate_alias_target(&norm_key, target, &settings.model_aliases)?;
+        }
     }
     if let Some(old_model) = editing_model
         && !old_model.eq_ignore_ascii_case(&norm_key)
@@ -435,7 +443,6 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                 ));
             }
             let n1 = name.clone();
-            let n_exact = name.clone();
             let n2 = norm;
             list_col = list_col.child(
                 row()
@@ -487,7 +494,6 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                                     .control_size(ControlSize::Small)
                                     .on_press(move |s: &mut UsageApp| {
                                         let saved = s.update_settings_if_live(|settings| {
-                                            let _ = &n_exact;
                                             settings
                                                 .model_aliases
                                                 .retain(|k, _| !k.eq_ignore_ascii_case(&n2));
@@ -760,5 +766,22 @@ mod tests {
             Some("claude-sonnet-4-6")
         );
         assert!(settings.price_overrides.contains_key("new-model"));
+
+        let mut flip = crate::usage::settings::AppSettings::default();
+        flip.model_aliases
+            .insert("alias-a".to_string(), "alias-b".to_string());
+        apply_price_dialog_submission(
+            &mut flip,
+            Some("alias-a"),
+            "alias-b",
+            Some("alias-a".to_string()),
+            None,
+        )
+        .unwrap();
+        assert!(!flip.model_aliases.contains_key("alias-a"));
+        assert_eq!(
+            flip.model_aliases.get("alias-b").map(String::as_str),
+            Some("alias-a")
+        );
     }
 }

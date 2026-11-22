@@ -281,13 +281,21 @@ pub struct CategoryCost {
     pub unsplit: f64,
 }
 
+fn saturating_add_f64(acc: &mut f64, delta: f64) {
+    if !delta.is_finite() {
+        return;
+    }
+    let next = *acc + delta;
+    *acc = if next.is_finite() { next } else { f64::MAX };
+}
+
 impl CategoryCost {
     pub fn add_assign(&mut self, other: CategoryCost) {
-        self.input += other.input;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
-        self.output += other.output;
-        self.unsplit += other.unsplit;
+        saturating_add_f64(&mut self.input, other.input);
+        saturating_add_f64(&mut self.cache_read, other.cache_read);
+        saturating_add_f64(&mut self.cache_write, other.cache_write);
+        saturating_add_f64(&mut self.output, other.output);
+        saturating_add_f64(&mut self.unsplit, other.unsplit);
     }
 }
 
@@ -301,10 +309,10 @@ pub struct SpeedCost {
 
 impl SpeedCost {
     pub fn add_assign(&mut self, other: SpeedCost) {
-        self.standard += other.standard;
-        self.fast += other.fast;
-        self.ultrafast += other.ultrafast;
-        self.premium += other.premium;
+        saturating_add_f64(&mut self.standard, other.standard);
+        saturating_add_f64(&mut self.fast, other.fast);
+        saturating_add_f64(&mut self.ultrafast, other.ultrafast);
+        saturating_add_f64(&mut self.premium, other.premium);
     }
 }
 

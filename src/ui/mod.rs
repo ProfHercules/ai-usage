@@ -98,6 +98,7 @@ pub struct UsageApp {
     pub custom_range_form: CustomRangeForm,
     pub main_chart_hover: Option<ChartHover>,
     pub modal_chart_hover: Option<ChartHover>,
+    pub settings_save_error: Option<String>,
 
     // Runtime & native tray handles
     pub window_visible: bool,
@@ -193,6 +194,7 @@ impl UsageApp {
             custom_range_form: CustomRangeForm::default(),
             main_chart_hover: None,
             modal_chart_hover: None,
+            settings_save_error: None,
             window_visible,
             popover_visible: false,
             last_refreshed_at_ms: None,
@@ -260,6 +262,7 @@ impl UsageApp {
             );
             let saved = self.settings.try_update_and_save(apply)?;
             if saved {
+                self.settings_save_error = None;
                 if (self.settings.auto_refresh != prev_auto_refresh
                     || self.settings.retention_days != prev_retention)
                     && let Some(ref scanner) = self.scanner
@@ -305,7 +308,7 @@ impl UsageApp {
         &mut self,
         caller_recomputes: bool,
         mut apply: impl FnMut(&mut AppSettings),
-    ) {
+    ) -> bool {
         let saved = self
             .try_update_settings_inner(caller_recomputes, |s| {
                 apply(s);
@@ -313,8 +316,10 @@ impl UsageApp {
             })
             .unwrap_or(false);
         if !saved {
-            apply(&mut self.settings);
+            self.settings_save_error =
+                Some("Could not save settings.json — check permissions or retry.".to_string());
         }
+        saved
     }
 
     pub fn persist_window_placement(&mut self) {
@@ -931,7 +936,9 @@ impl UsageApp {
                 .open_with(&self.view.window.since_day, &self.view.window.until_day);
             return;
         }
-        self.mutate_view_setting(true, |s| s.window = preset);
+        if !self.mutate_view_setting(true, |s| s.window = preset) {
+            return;
+        }
         if self.demo_mode {
             if preset == WindowPreset::Days7 {
                 self.view.window = demo_window();
@@ -946,11 +953,16 @@ impl UsageApp {
     }
 
     pub fn apply_custom_range(&mut self, since_day: String, until_day: String) {
-        self.mutate_view_setting(true, |s| {
+        if !self.mutate_view_setting(true, |s| {
             s.custom_since_day = Some(since_day.clone());
             s.custom_until_day = Some(until_day.clone());
             s.window = WindowPreset::Custom;
-        });
+        }) {
+            self.custom_range_form.error = Some(
+                "Could not save settings.json — check file permissions and retry.".to_string(),
+            );
+            return;
+        }
         self.custom_range_form.open = false;
         self.custom_range_form.error = None;
         if self.demo_mode {
@@ -988,31 +1000,37 @@ impl UsageApp {
 
     pub fn toggle_project(&mut self, project_key: String) {
         let want_selected = !self.settings.selected_projects.contains(&project_key);
-        self.mutate_view_setting(true, |s| {
+        if !self.mutate_view_setting(true, |s| {
             if want_selected {
                 s.selected_projects.insert(project_key.clone());
             } else {
                 s.selected_projects.remove(&project_key);
             }
-        });
+        }) {
+            return;
+        }
         self.finish_project_selection();
     }
 
     pub fn solo_project(&mut self, project_key: String) {
         self.project_picker.close();
-        self.mutate_view_setting(true, |s| {
+        if !self.mutate_view_setting(true, |s| {
             s.selected_projects.clear();
             s.selected_projects.insert(project_key.clone());
-        });
+        }) {
+            return;
+        }
         self.finish_project_selection();
     }
 
     pub fn select_projects_many(&mut self, keys: Vec<String>) {
-        self.mutate_view_setting(true, |s| {
+        if !self.mutate_view_setting(true, |s| {
             for key in &keys {
                 s.selected_projects.insert(key.clone());
             }
-        });
+        }) {
+            return;
+        }
         self.finish_project_selection();
     }
 
@@ -1020,7 +1038,9 @@ impl UsageApp {
         if self.settings.selected_projects.is_empty() {
             return;
         }
-        self.mutate_view_setting(true, |s| s.selected_projects.clear());
+        if !self.mutate_view_setting(true, |s| s.selected_projects.clear()) {
+            return;
+        }
         self.finish_project_selection();
     }
 
@@ -1032,13 +1052,16 @@ impl UsageApp {
 
     pub fn select_tray_display(&mut self, mode: TrayDisplayMode) {
         self.env_menu_open = false;
-        self.mutate_view_setting(false, |s| s.tray_display = mode);
-        self.sync_tray();
+        if self.mutate_view_setting(false, |s| s.tray_display = mode) {
+            self.sync_tray();
+        }
     }
 
     pub fn select_auto_refresh(&mut self, interval: AutoRefreshInterval) {
         self.env_menu_open = false;
-        self.mutate_view_setting(false, |s| s.auto_refresh = interval);
+        if !self.mutate_view_setting(false, |s| s.auto_refresh = interval) {
+            return;
+        }
         if let Some(ref scanner) = self.scanner {
             scanner.configure(self.settings.auto_refresh, self.settings.retention_days);
         }
@@ -1047,7 +1070,9 @@ impl UsageApp {
 
     pub fn set_menu_bar_only(&mut self, menu_bar_only: bool) {
         self.env_menu_open = false;
-        self.mutate_view_setting(false, |s| s.menu_bar_only = menu_bar_only);
+        if !self.mutate_view_setting(false, |s| s.menu_bar_only = menu_bar_only) {
+            return;
+        }
         if !self.demo_mode && !rune::tooling::is_headless() {
             if let Some(ref handle) = self.app_handle {
                 handle.set_dock_icon(!self.settings.menu_bar_only);
@@ -1070,30 +1095,35 @@ impl UsageApp {
     }
 
     pub fn select_metric(&mut self, metric: UsageMetric) {
-        self.mutate_view_setting(false, |s| s.metric = metric);
-        self.sync_tray();
+        if self.mutate_view_setting(false, |s| s.metric = metric) {
+            self.sync_tray();
+        }
     }
 
     pub fn select_chart_mode(&mut self, mode: ChartMode) {
-        self.mutate_view_setting(false, |s| s.chart_mode = mode);
-        self.sync_popover(false);
+        if self.mutate_view_setting(false, |s| s.chart_mode = mode) {
+            self.sync_popover(false);
+        }
     }
 
     pub fn select_theme(&mut self, theme: ThemePreset) {
         self.theme_menu_open = false;
-        self.mutate_view_setting(false, |s| s.theme = theme);
-        self.sync_popover(false);
+        if self.mutate_view_setting(false, |s| s.theme = theme) {
+            self.sync_popover(false);
+        }
     }
 
     pub fn toggle_provider(&mut self, provider: UsageProviderKind) {
         let want_hidden = !self.settings.hidden_providers.contains(&provider);
-        self.mutate_view_setting(true, |s| {
+        if !self.mutate_view_setting(true, |s| {
             if want_hidden {
                 s.hidden_providers.insert(provider);
             } else {
                 s.hidden_providers.remove(&provider);
             }
-        });
+        }) {
+            return;
+        }
         if !self.demo_mode {
             self.remerge_current_buckets();
         }
@@ -1351,14 +1381,40 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
         .items_center()
         .child(content);
 
-    let shell = col()
+    let mut shell = col()
         .key("usage-shell")
         .w_full()
         .h_full()
         .min_h(0.0)
         .fill(theme.canvas)
-        .child(header)
-        .child(scroll_area);
+        .child(header);
+    if let Some(ref err_msg) = state.settings_save_error {
+        shell = shell.child(
+            row()
+                .key("settings-save-error")
+                .w_full()
+                .px(16.0)
+                .py(6.0)
+                .fill(theme.kit.c.danger.bg)
+                .justify_between()
+                .center_y()
+                .child(
+                    text(err_msg.clone())
+                        .font(tnum(12.0, 500.0, 16.0))
+                        .color(theme.kit.c.danger.fg),
+                )
+                .child(
+                    rune_kit::Button::new("Dismiss")
+                        .variant(rune_kit::ButtonVariant::Ghost)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .on_press(|s: &mut UsageApp| {
+                            s.settings_save_error = None;
+                        })
+                        .build(&theme.kit),
+                ),
+        );
+    }
+    shell = shell.child(scroll_area);
 
     kit_root(shell, layer)
 }

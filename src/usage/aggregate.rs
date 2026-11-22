@@ -89,7 +89,15 @@ pub fn resolve_model_aliases(aliases: &BTreeMap<String, String>) -> HashMap<Stri
 }
 
 fn valid_reported_cost(cost: Option<f64>) -> Option<f64> {
-    cost.filter(|v| v.is_finite() && *v >= 0.0)
+    cost.filter(|v| v.is_finite() && (0.0..=super::pricing::MAX_REPORTED_COST_USD).contains(v))
+}
+
+fn saturating_add_usd(acc: &mut f64, delta: f64) {
+    if !delta.is_finite() {
+        return;
+    }
+    let next = *acc + delta;
+    *acc = if next.is_finite() { next } else { f64::MAX };
 }
 
 const NONE_IDX: u32 = u32::MAX;
@@ -511,7 +519,10 @@ pub fn aggregate_records(
                     if *held_proj == NONE_IDX && project_idx != NONE_IDX {
                         *held_proj = project_idx;
                     }
-                    if held.raw_model_idx == NONE_IDX && compact.raw_model_idx != NONE_IDX {
+                    if held.raw_model_idx == NONE_IDX
+                        && compact.raw_model_idx != NONE_IDX
+                        && compact.model_idx == held.model_idx
+                    {
                         held.raw_model_idx = compact.raw_model_idx;
                     }
                     if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
@@ -535,12 +546,23 @@ pub fn aggregate_records(
                 } else if raw.provider == UsageProviderKind::OpenCode {
                     let a_tot = a.total_tokens();
                     let b_tot = b.total_tokens();
+                    let same_pricing_inputs = a == b
+                        && held.model_idx == compact.model_idx
+                        && held.rate_model_idx == compact.rate_model_idx
+                        && held.speed == compact.speed
+                        && held.cache_creation_1h_tokens == compact.cache_creation_1h_tokens;
                     if b_tot > a_tot || (b_tot == a_tot && compact.timestamp_ms > held.timestamp_ms)
                     {
                         let fallback_sess = held.session_idx;
+                        let fallback_cost = valid_reported_cost(held.reported_cost_usd);
                         *held = compact;
                         if held.session_idx == NONE_IDX {
                             held.session_idx = fallback_sess;
+                        }
+                        if same_pricing_inputs
+                            && valid_reported_cost(held.reported_cost_usd).is_none()
+                        {
+                            held.reported_cost_usd = fallback_cost;
                         }
                         if project_idx != NONE_IDX {
                             *held_proj = project_idx;
@@ -552,7 +574,9 @@ pub fn aggregate_records(
                         if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
                             held.session_idx = compact.session_idx;
                         }
-                        if a == b && valid_reported_cost(held.reported_cost_usd).is_none() {
+                        if same_pricing_inputs
+                            && valid_reported_cost(held.reported_cost_usd).is_none()
+                        {
                             held.reported_cost_usd = valid_reported_cost(compact.reported_cost_usd);
                         }
                     }
@@ -560,7 +584,10 @@ pub fn aggregate_records(
                     if *held_proj == NONE_IDX && project_idx != NONE_IDX {
                         *held_proj = project_idx;
                     }
-                    if held.raw_model_idx == NONE_IDX && compact.raw_model_idx != NONE_IDX {
+                    if held.raw_model_idx == NONE_IDX
+                        && compact.raw_model_idx != NONE_IDX
+                        && compact.model_idx == held.model_idx
+                    {
                         held.raw_model_idx = compact.raw_model_idx;
                     }
                     if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
@@ -708,18 +735,22 @@ fn accumulate_into_buckets<'a>(
     });
 
     bucket.totals.add_assign(rec.totals);
-    bucket.cost_usd += priced.cost_usd;
-    bucket.cache_savings_usd += savings;
+    saturating_add_usd(&mut bucket.cost_usd, priced.cost_usd);
+    saturating_add_usd(&mut bucket.cache_savings_usd, savings);
     match priced.category_cost_usd {
         Some(cat) => bucket.category_cost.add_assign(cat),
-        None => bucket.category_cost.unsplit += priced.cost_usd,
+        None => saturating_add_usd(&mut bucket.category_cost.unsplit, priced.cost_usd),
     }
     match rec.speed {
-        UsageSpeed::Standard => bucket.speed_cost.standard += priced.cost_usd,
-        UsageSpeed::Fast => bucket.speed_cost.fast += priced.cost_usd,
-        UsageSpeed::Ultrafast => bucket.speed_cost.ultrafast += priced.cost_usd,
+        UsageSpeed::Standard => {
+            saturating_add_usd(&mut bucket.speed_cost.standard, priced.cost_usd)
+        }
+        UsageSpeed::Fast => saturating_add_usd(&mut bucket.speed_cost.fast, priced.cost_usd),
+        UsageSpeed::Ultrafast => {
+            saturating_add_usd(&mut bucket.speed_cost.ultrafast, priced.cost_usd)
+        }
     }
-    bucket.speed_cost.premium += priced.speed_premium_usd;
+    saturating_add_usd(&mut bucket.speed_cost.premium, priced.speed_premium_usd);
 
     bucket.records += 1;
     match priced.cost_source {
@@ -794,12 +825,15 @@ where
         }
         let b_tokens = bucket.totals.total_tokens();
         totals.add_assign(bucket.totals);
-        cost_usd += bucket.cost_usd;
+        saturating_add_usd(&mut cost_usd, bucket.cost_usd);
         records += bucket.records;
         category_cost.add_assign(bucket.category_cost);
         speed_cost.add_assign(bucket.speed_cost);
 
-        cost_quality.cache_savings_usd += bucket.cache_savings_usd;
+        saturating_add_usd(
+            &mut cost_quality.cache_savings_usd,
+            bucket.cache_savings_usd,
+        );
         cost_quality.provider_reported_records += bucket.provider_reported_records;
         cost_quality.unpriced_records += bucket.unpriced_records;
         let priced_by_model = bucket
@@ -816,7 +850,7 @@ where
                 records: 0,
                 sessions: FxHashSet::default(),
             });
-        prov.cost_usd += bucket.cost_usd;
+        saturating_add_usd(&mut prov.cost_usd, bucket.cost_usd);
         prov.total_tokens = prov.total_tokens.saturating_add(b_tokens);
         prov.records += bucket.records;
         for s in &bucket.sessions {
@@ -1705,5 +1739,96 @@ mod tests {
         assert!(m_7d.speed_cost.fast > 0.0);
         assert!(m_7d.speed_cost.standard > 0.0);
         assert_eq!(m_7d.daily.iter().filter(|d| d.total_tokens > 0).count(), 1);
+    }
+
+    #[test]
+    fn opencode_duplicate_cost_order_independent_and_overflow_safe() {
+        let now_ms = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 20, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let window = make_window(WindowPreset::Days7, now_ms, None, None, None);
+        let rates = RateTable::built_in_fallback();
+        let mut resolver = ProjectRootResolver::pure();
+
+        let older_cost = UsageRecord {
+            provider: UsageProviderKind::OpenCode,
+            timestamp_ms: now_ms - 5_000,
+            model: "claude-sonnet-4-6".into(),
+            rate_model: None,
+            session_id: "oc-ord".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 1_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: Some(0.123),
+            speed: UsageSpeed::Standard,
+            dedupe_key: Some("opencode:msg-order".into()),
+        };
+        let newer_no_cost = UsageRecord {
+            timestamp_ms: now_ms - 1_000,
+            reported_cost_usd: None,
+            ..older_cost.clone()
+        };
+
+        let b_ab = aggregate_records(
+            &[older_cost.clone(), newer_no_cost.clone()],
+            &window,
+            &rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
+        let b_ba = aggregate_records(
+            &[newer_no_cost, older_cost],
+            &window,
+            &rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
+        let m_ab = merge_buckets(&b_ab, &BTreeSet::new(), |_| true);
+        let m_ba = merge_buckets(&b_ba, &BTreeSet::new(), |_| true);
+        assert!((m_ab.cost_usd - 0.123).abs() < 1e-9);
+        assert!((m_ba.cost_usd - 0.123).abs() < 1e-9);
+        assert_eq!(m_ab.cost_quality.provider_reported_records, 1);
+        assert_eq!(m_ba.cost_quality.provider_reported_records, 1);
+
+        let huge_a = UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: now_ms - 2_000,
+            model: "claude-sonnet-4-6".into(),
+            rate_model: None,
+            session_id: "s-ovf".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 1_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: Some(1e308),
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+        let b_huge = aggregate_records(
+            &[huge_a.clone(), huge_a],
+            &window,
+            &rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
+        let m_huge = merge_buckets(&b_huge, &BTreeSet::new(), |_| true);
+        assert!(m_huge.cost_usd.is_finite());
+        assert!(m_huge.cost_usd > 0.0);
+        assert_eq!(crate::usage::format::format_usd(f64::INFINITY), "$∞");
     }
 }
