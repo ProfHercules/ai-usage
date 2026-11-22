@@ -614,10 +614,8 @@ fn read_token_rates(
         if let Some(v) = finite_num(entry, &format!("{name}{suffix}")) {
             return v;
         }
-        if let Some(std_rate) = standard
-            && std_rate.input_cost_per_token > 0.0
-        {
-            return (field(std_rate) / std_rate.input_cost_per_token) * input;
+        if let Some(std_rate) = standard {
+            return scale_rate_field(input, std_rate.input_cost_per_token, field(std_rate));
         }
         fallback
     };
@@ -647,14 +645,18 @@ fn read_token_rates(
     })
 }
 
-fn scale_token_rates(rates: TokenRates, multiple: f64) -> TokenRates {
-    TokenRates {
-        input_cost_per_token: rates.input_cost_per_token * multiple,
-        output_cost_per_token: rates.output_cost_per_token * multiple,
-        cache_read_cost_per_token: rates.cache_read_cost_per_token * multiple,
-        cache_creation_cost_per_token: rates.cache_creation_cost_per_token * multiple,
-        cache_creation_1h_cost_per_token: rates.cache_creation_1h_cost_per_token * multiple,
-    }
+fn scale_token_rates(rates: TokenRates, multiple: f64) -> Option<TokenRates> {
+    let mul = |v: f64| -> Option<f64> {
+        let p = v * multiple;
+        (p.is_finite() && p >= 0.0).then_some(p)
+    };
+    Some(TokenRates {
+        input_cost_per_token: mul(rates.input_cost_per_token)?,
+        output_cost_per_token: mul(rates.output_cost_per_token)?,
+        cache_read_cost_per_token: mul(rates.cache_read_cost_per_token)?,
+        cache_creation_cost_per_token: mul(rates.cache_creation_cost_per_token)?,
+        cache_creation_1h_cost_per_token: mul(rates.cache_creation_1h_cost_per_token)?,
+    })
 }
 
 fn fast_multiplier(entry: &serde_json::Map<String, Value>) -> Option<f64> {
@@ -691,8 +693,8 @@ fn read_tiered_token_rates(
         if let Some(v) = explicit {
             return v;
         }
-        if explicit_input.is_some() && base.input_cost_per_token > 0.0 {
-            return (base_val / base.input_cost_per_token) * input;
+        if explicit_input.is_some() {
+            return scale_rate_field(input, base.input_cost_per_token, base_val);
         }
         base_val
     };
@@ -700,11 +702,18 @@ fn read_tiered_token_rates(
     let cache_read = scale_or_inherit(explicit_cr, base.cache_read_cost_per_token);
     let cache_creation_1h = if let Some(v) = explicit_cw1h {
         v
-    } else if explicit_cw.is_some() && base.cache_creation_cost_per_token > 0.0 {
-        (base.cache_creation_1h_cost_per_token / base.cache_creation_cost_per_token)
-            * cache_creation
-    } else if explicit_input.is_some() && base.input_cost_per_token > 0.0 {
-        (base.cache_creation_1h_cost_per_token / base.input_cost_per_token) * input
+    } else if explicit_cw.is_some() {
+        scale_rate_field(
+            cache_creation,
+            base.cache_creation_cost_per_token,
+            base.cache_creation_1h_cost_per_token,
+        )
+    } else if explicit_input.is_some() {
+        scale_rate_field(
+            input,
+            base.input_cost_per_token,
+            base.cache_creation_1h_cost_per_token,
+        )
     } else {
         base.cache_creation_1h_cost_per_token
     };
@@ -726,7 +735,7 @@ fn read_speed_rates(
     ultrafast_base: Option<TokenRates>,
 ) -> SpeedRates {
     let fast = match fast_multiplier(entry) {
-        Some(mult) => Some(scale_token_rates(standard, mult)),
+        Some(mult) => scale_token_rates(standard, mult),
         None => {
             if suffix.is_empty() {
                 read_token_rates(entry, "_priority", Some(standard), None)
@@ -793,34 +802,30 @@ fn read_context_tiers(
             let suffix = format!("_above_{k}k_tokens");
             let standard =
                 read_tiered_token_rates(entry, &suffix, prev_standard).unwrap_or(prev_standard);
-            let fast_base = if standard != prev_standard {
-                base_speeds
-                    .fast
-                    .map(|bf| scale_override_token_rates(base_speeds.standard, bf, standard))
-                    .or(prev_fast)
-            } else {
-                prev_fast.or_else(|| {
-                    base_speeds
-                        .fast
-                        .map(|bf| scale_override_token_rates(base_speeds.standard, bf, standard))
-                })
+            let inherit_speed = |prev_sp: Option<TokenRates>, base_sp: Option<TokenRates>| {
+                if standard != prev_standard {
+                    prev_sp
+                        .map(|p| scale_override_token_rates(prev_standard, p, standard))
+                        .or_else(|| {
+                            base_sp.map(|b| {
+                                scale_override_token_rates(base_speeds.standard, b, standard)
+                            })
+                        })
+                } else {
+                    prev_sp.or_else(|| {
+                        base_sp
+                            .map(|b| scale_override_token_rates(base_speeds.standard, b, standard))
+                    })
+                }
             };
-            let ultrafast_base = if standard != prev_standard {
-                base_speeds
-                    .ultrafast
-                    .map(|bu| scale_override_token_rates(base_speeds.standard, bu, standard))
-                    .or(prev_ultrafast)
-            } else {
-                prev_ultrafast.or_else(|| {
-                    base_speeds
-                        .ultrafast
-                        .map(|bu| scale_override_token_rates(base_speeds.standard, bu, standard))
-                })
-            };
-            let rate = read_speed_rates(entry, standard, &suffix, fast_base, ultrafast_base);
+            let fast_base = inherit_speed(prev_fast, base_speeds.fast);
+            let ultrafast_base = inherit_speed(prev_ultrafast, base_speeds.ultrafast);
+            let mut rate = read_speed_rates(entry, standard, &suffix, fast_base, ultrafast_base);
+            rate.fast = rate.fast.or(fast_base);
+            rate.ultrafast = rate.ultrafast.or(ultrafast_base);
             prev_standard = standard;
-            prev_fast = rate.fast.or(fast_base);
-            prev_ultrafast = rate.ultrafast.or(ultrafast_base);
+            prev_fast = rate.fast;
+            prev_ultrafast = rate.ultrafast;
             ContextTier {
                 threshold_tokens: k * 1_000,
                 rate,
@@ -1774,5 +1779,58 @@ mod tests {
         let huge_priced = price_usage(&table, &huge_rec, None);
         assert!((huge_priced.cost_usd - 1.0).abs() < 1e-6);
         assert_eq!(huge_priced.cost_source, CostSource::ModelPriced);
+    }
+
+    #[test]
+    fn context_tier_priority_carried_and_nonfinite_scale_rejected() {
+        let doc = json!({
+            "custom/tier-prio-model": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000004,
+                "input_cost_per_token_above_100k_tokens_priority": 0.000003,
+                "output_cost_per_token_above_100k_tokens_priority": 0.000012,
+                "output_cost_per_token_above_200k_tokens": 0.000008
+            }
+        });
+        let table = RateTable::parse_litellm_json(&doc);
+        let rate = table.lookup("tier-prio-model").unwrap();
+        assert_eq!(rate.context_tiers.len(), 2);
+        assert_eq!(rate.context_tiers[0].threshold_tokens, 200_000);
+        let tier200 = &rate.context_tiers[0].rate;
+        let fast200 = tier200.fast.expect("tier >200k preserves priority rates");
+        assert!((fast200.input_cost_per_token - 0.000003).abs() < 1e-12);
+        assert!((fast200.output_cost_per_token - 0.000024).abs() < 1e-12);
+
+        let rec = UsageRecord {
+            provider: UsageProviderKind::Codex,
+            timestamp_ms: 1_700_000_000_000,
+            model: "tier-prio-model".into(),
+            rate_model: None,
+            session_id: "s-prio".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 250_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100_000,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Fast,
+            dedupe_key: None,
+        };
+        let priced = price_usage(&table, &rec, None);
+        assert!((priced.cost_usd - 3.15).abs() < 1e-6);
+        assert!(priced.speed_premium_usd > 2.0);
+
+        let overflow_rates = TokenRates {
+            input_cost_per_token: 1e10,
+            output_cost_per_token: 1.0,
+            cache_read_cost_per_token: 0.0,
+            cache_creation_cost_per_token: 0.0,
+            cache_creation_1h_cost_per_token: 0.0,
+        };
+        assert!(scale_token_rates(overflow_rates, 1e308).is_none());
     }
 }

@@ -19,7 +19,7 @@ pub fn apply_chart_mode(values: &[f64], mode: ChartMode) -> Vec<f64> {
             values
                 .iter()
                 .map(|&v| {
-                    acc += v;
+                    crate::usage::types::saturating_add_f64(&mut acc, v);
                     acc
                 })
                 .collect()
@@ -641,7 +641,7 @@ pub fn render_provider_chart<S: 'static>(
                 .and_then(|vals| vals.get(hover.index))
                 .copied()
                 .unwrap_or(0.0);
-            total_at_idx += val;
+            crate::usage::types::saturating_add_f64(&mut total_at_idx, val);
             tip_rows = tip_rows.child(
                 row()
                     .w_full()

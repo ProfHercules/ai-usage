@@ -46,12 +46,12 @@ fn summarize_model_buckets(
         speed_cost.add_assign(b.speed_cost);
 
         let d = by_day.entry(b.day.as_str()).or_insert((0.0, 0));
-        d.0 += b.cost_usd;
+        crate::usage::types::saturating_add_f64(&mut d.0, b.cost_usd);
         d.1 = d.1.saturating_add(tokens);
 
         if let Some(hour_ms) = b.hour_start_ms {
             let h = by_hour.entry(hour_ms).or_insert((0.0, 0));
-            h.0 += b.cost_usd;
+            crate::usage::types::saturating_add_f64(&mut h.0, b.cost_usd);
             h.1 = h.1.saturating_add(tokens);
         }
     }

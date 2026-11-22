@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::usage::format::{normalize_project_path, parse_timestamp_str_or_num_ms};
 use crate::usage::transcript::expand_home_path;
@@ -21,6 +22,43 @@ const FORK_COPY_MAX_GAP_MS: i64 = 200;
 const FORK_COPY_BURST_STEP_MS: i64 = 200;
 const FORK_COPY_MAX_TOTAL_MS: i64 = 30_000;
 const MAX_SEEN_RESTART_SIGNATURES: usize = 64;
+const MAX_CODEX_META_BYTES: usize = 512;
+const MAX_CODEX_PATH_BYTES: usize = 4096;
+
+fn bounded_meta(val: Option<&str>, max_bytes: usize) -> Option<&str> {
+    val.filter(|s| !s.is_empty() && s.len() <= max_bytes)
+}
+
+mod arc_str_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(val: &Arc<str>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(val)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<str>, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(Arc::from(s))
+    }
+}
+
+mod opt_arc_str_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(val: &Option<Arc<str>>, s: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(v) => s.serialize_some(v.as_ref()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<str>>, D::Error> {
+        let opt = Option::<String>::deserialize(d)?;
+        Ok(opt.map(Arc::from))
+    }
+}
 
 pub fn resolve_codex_dirs(home: &Path) -> Vec<PathBuf> {
     let codex_env = std::env::var("CODEX_HOME").ok();
@@ -267,10 +305,15 @@ struct CodexRawInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodexUnreportedRequest {
     pub timestamp_ms: i64,
-    pub model: String,
+    #[serde(with = "arc_str_serde")]
+    pub model: Arc<str>,
     pub speed: UsageSpeed,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_arc_str_serde"
+    )]
+    pub cwd: Option<Arc<str>>,
     pub usage: CodexTokenUsage,
 }
 
@@ -417,9 +460,9 @@ fn codex_speed(service_tier: Option<&str>) -> UsageSpeed {
 
 fn codex_record(
     session_id: &str,
-    project: Option<String>,
+    project: Option<Arc<str>>,
     timestamp_ms: i64,
-    model: &str,
+    model: Arc<str>,
     speed: UsageSpeed,
     usage: CodexTokenUsage,
     dedupe_key: Option<String>,
@@ -427,10 +470,10 @@ fn codex_record(
     UsageRecord {
         provider: UsageProviderKind::Codex,
         timestamp_ms,
-        model: model.into(),
+        model,
         rate_model: None,
         session_id: session_id.into(),
-        project: project.map(Into::into),
+        project,
         totals: UsageTokenTotals {
             uncached_input_tokens: usage
                 .input_tokens
@@ -480,18 +523,47 @@ fn effective_baseline(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn consume_lagging_emitted_unreported(
+    state: &mut CodexScanState,
+    raw_previous: Option<CodexTokenUsage>,
+    previous: Option<CodexTokenUsage>,
+    emitted_unreported: Option<CodexTokenUsage>,
+    cumulative: Option<CodexTokenUsage>,
+    timestamp_ms: i64,
+    clear_sig: bool,
+    pending: &mut std::collections::VecDeque<CodexUnreportedRequest>,
+) -> bool {
+    let (Some(_), Some(cum), Some(prev)) = (emitted_unreported, cumulative, previous) else {
+        return false;
+    };
+    if raw_previous.is_some_and(|rp| cum.any_less_than(&rp)) {
+        return false;
+    }
+    let Some(rem) = prev.checked_sub(&cum) else {
+        return false;
+    };
+    state.last_cumulative_usage = Some(cum);
+    state.emitted_unreported_usage = (rem.input_tokens > 0 || rem.output_tokens > 0).then_some(rem);
+    state.unreported_requests = std::mem::take(pending);
+    date_baseline(state, timestamp_ms);
+    if clear_sig {
+        state.last_usage_signature = None;
+    }
+    true
+}
+
 fn bridge_unreported(
     previous: Option<CodexTokenUsage>,
     fork_copied: Option<CodexTokenUsage>,
     cumulative: CodexTokenUsage,
     last: CodexTokenUsage,
-    pending: &std::collections::VecDeque<CodexUnreportedRequest>,
+    pending: &mut std::collections::VecDeque<CodexUnreportedRequest>,
 ) -> Option<Vec<CodexUnreportedRequest>> {
     if pending.is_empty() {
         return None;
     }
     let prev = previous.unwrap_or_else(zero_codex_usage);
-    let sum = sum_pending_usage(pending)?;
     let matches_target = |target: CodexTokenUsage| -> bool {
         cumulative.checked_sub(&prev) == Some(target)
             || (previous.is_some()
@@ -501,42 +573,85 @@ fn bridge_unreported(
                         == Some(target)
                 }))
     };
-    if matches_target(sum) {
-        let final_req = pending.back()?;
-        let remainder = final_req.usage.checked_sub(&last)?;
-        let mut out: Vec<CodexUnreportedRequest> =
-            pending.iter().take(pending.len() - 1).cloned().collect();
-        if remainder.input_tokens > 0 || remainder.output_tokens > 0 {
-            out.push(CodexUnreportedRequest {
-                timestamp_ms: final_req.timestamp_ms,
-                model: final_req.model.clone(),
-                speed: final_req.speed,
-                cwd: final_req.cwd.clone(),
-                usage: remainder,
-            });
+    if let Some(sum) = sum_pending_usage(pending) {
+        if matches_target(sum) {
+            let final_req = pending.back()?;
+            let remainder = final_req.usage.checked_sub(&last)?;
+            let mut out: Vec<CodexUnreportedRequest> = Vec::with_capacity(pending.len());
+            while pending.len() > 1 {
+                if let Some(req) = pending.pop_front() {
+                    out.push(req);
+                }
+            }
+            if let Some(mut last_req) = pending.pop_front()
+                && (remainder.input_tokens > 0 || remainder.output_tokens > 0)
+            {
+                last_req.usage = remainder;
+                out.push(last_req);
+            }
+            return Some(out);
         }
-        return Some(out);
+        if let Some(total) = sum.checked_add(&last)
+            && matches_target(total)
+        {
+            return Some(pending.drain(..).collect());
+        }
     }
-    if let Some(total) = sum.checked_add(&last)
-        && matches_target(total)
-    {
-        return Some(pending.iter().cloned().collect());
+    if pending.len() > 1 {
+        let mut prefix_sum = zero_codex_usage();
+        for k in 1..pending.len() {
+            prefix_sum = prefix_sum.checked_add(&pending[k - 1].usage)?;
+            if matches_target(prefix_sum)
+                && let Some(remainder) = pending[k - 1].usage.checked_sub(&last)
+            {
+                let mut out: Vec<CodexUnreportedRequest> = Vec::with_capacity(k);
+                for _ in 0..k - 1 {
+                    if let Some(req) = pending.pop_front() {
+                        out.push(req);
+                    }
+                }
+                if let Some(mut tail_req) = pending.pop_front()
+                    && (remainder.input_tokens > 0 || remainder.output_tokens > 0)
+                {
+                    tail_req.usage = remainder;
+                    out.push(tail_req);
+                }
+                return Some(out);
+            }
+        }
     }
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_malformed_last(
     state: &mut CodexScanState,
+    raw_previous: Option<CodexTokenUsage>,
     previous: Option<CodexTokenUsage>,
+    emitted_unreported: Option<CodexTokenUsage>,
     latest_at_ms: Option<i64>,
     cumulative: Option<CodexTokenUsage>,
     timestamp_ms: i64,
-    pending: std::collections::VecDeque<CodexUnreportedRequest>,
+    mut pending: std::collections::VecDeque<CodexUnreportedRequest>,
 ) -> Vec<UsageRecord> {
+    if consume_lagging_emitted_unreported(
+        state,
+        raw_previous,
+        previous,
+        emitted_unreported,
+        cumulative,
+        timestamp_ms,
+        false,
+        &mut pending,
+    ) {
+        state.malformed_records += 1;
+        return Vec::new();
+    }
     let mut recovered = Vec::new();
     let mut dropped_pending = 0u64;
     if let Some(cum) = cumulative {
         if previous == Some(cum) {
+            state.unreported_requests = pending;
             date_baseline(state, timestamp_ms);
             state.malformed_records += 1;
             return Vec::new();
@@ -557,7 +672,7 @@ fn recover_malformed_last(
                                 &state.session_id,
                                 req.cwd,
                                 req.timestamp_ms,
-                                &req.model,
+                                req.model,
                                 req.speed,
                                 req.usage,
                                 None,
@@ -569,7 +684,11 @@ fn recover_malformed_last(
                 }
             }
             rebase_usage(state, cum, timestamp_ms);
+        } else {
+            state.unreported_requests = pending;
         }
+    } else {
+        state.unreported_requests = pending;
     }
     state.malformed_records += 1 + dropped_pending;
     recovered
@@ -590,13 +709,20 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
             return Vec::new();
         }
         state.saw_session_meta = true;
-        if let Some(id) = payload.id.as_deref().or(payload.session_id.as_deref()) {
+        if let Some(id) = bounded_meta(payload.id.as_deref(), MAX_CODEX_META_BYTES)
+            .or_else(|| bounded_meta(payload.session_id.as_deref(), MAX_CODEX_META_BYTES))
+        {
             state.session_id = id.to_string();
         }
-        if let Some(proj) = payload.cwd.as_deref().and_then(normalize_project_path) {
+        if let Some(proj) = bounded_meta(payload.cwd.as_deref(), MAX_CODEX_PATH_BYTES)
+            .and_then(normalize_project_path)
+            .filter(|p| p.len() <= MAX_CODEX_PATH_BYTES)
+        {
             state.cwd = Some(proj);
         }
-        if let Some(parent_id) = forked_parent_session_id(&payload) {
+        if let Some(parent_id) =
+            bounded_meta(forked_parent_session_id(&payload), MAX_CODEX_META_BYTES)
+        {
             state.parent_session_id = Some(parent_id.to_string());
             if let Some(meta_ts) = record
                 .timestamp
@@ -613,10 +739,13 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
 
     if rec_type == "turn_context" {
         state.request_ledger_active = false;
-        if let Some(model) = payload.model.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(model) = bounded_meta(payload.model.as_deref(), MAX_CODEX_META_BYTES) {
             state.model = model.to_string();
         }
-        if let Some(proj) = payload.cwd.as_deref().and_then(normalize_project_path) {
+        if let Some(proj) = bounded_meta(payload.cwd.as_deref(), MAX_CODEX_PATH_BYTES)
+            .and_then(normalize_project_path)
+            .filter(|p| p.len() <= MAX_CODEX_PATH_BYTES)
+        {
             state.cwd = Some(proj);
         }
         if state.suppressing_fork_copies
@@ -650,7 +779,17 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         if state.model.is_empty() || (usage.input_tokens == 0 && usage.output_tokens == 0) {
             return Vec::new();
         }
-        if let Some(response_id) = payload.response_id.as_deref().filter(|s| !s.is_empty()) {
+        if payload
+            .response_id
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_CODEX_META_BYTES)
+        {
+            state.malformed_records += 1;
+            return Vec::new();
+        }
+        if let Some(response_id) =
+            bounded_meta(payload.response_id.as_deref(), MAX_CODEX_META_BYTES)
+        {
             if state.suppressing_fork_copies && timestamp_ms <= state.fork_copy_anchor_ms {
                 let fresh_id = record_seen_response_id(state, response_id);
                 if fresh_id && state.last_cumulative_usage.is_some() {
@@ -683,7 +822,7 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                         &state.session_id,
                         req.cwd,
                         req.timestamp_ms,
-                        &req.model,
+                        req.model,
                         req.speed,
                         req.usage,
                         None,
@@ -693,9 +832,9 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
             let dedupe_key = format!("codex:{}:{response_id}", state.session_id);
             out.push(codex_record(
                 &state.session_id,
-                state.cwd.clone(),
+                state.cwd.as_deref().map(Arc::from),
                 timestamp_ms,
-                &state.model,
+                Arc::from(state.model.as_str()),
                 state.speed,
                 usage,
                 Some(dedupe_key),
@@ -719,17 +858,32 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                 &state.session_id,
                 evicted.cwd,
                 evicted.timestamp_ms,
-                &evicted.model,
+                evicted.model,
                 evicted.speed,
                 evicted.usage,
                 None,
             ));
         }
+        let model = state
+            .unreported_requests
+            .back()
+            .filter(|prev| prev.model.as_ref() == state.model.as_str())
+            .map(|prev| Arc::clone(&prev.model))
+            .unwrap_or_else(|| Arc::from(state.model.as_str()));
+        let cwd = state.cwd.as_deref().map(|c| {
+            state
+                .unreported_requests
+                .back()
+                .and_then(|prev| prev.cwd.as_ref())
+                .filter(|prev_cwd| prev_cwd.as_ref() == c)
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::from(c))
+        });
         state.unreported_requests.push_back(CodexUnreportedRequest {
             timestamp_ms,
-            model: state.model.clone(),
+            model,
             speed: state.speed,
-            cwd: state.cwd.clone(),
+            cwd,
             usage,
         });
         return evicted_out;
@@ -807,12 +961,14 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
     let emitted_unreported = state.emitted_unreported_usage;
     let previous = effective_baseline(raw_previous, emitted_unreported);
     let latest_at_ms = state.latest_cumulative_at_ms;
-    let pending = state.unreported_requests.clone();
+    let mut pending = std::mem::take(&mut state.unreported_requests);
     let fork_copied = state.fork_copied_usage;
     let Some(last) = last else {
         return recover_malformed_last(
             state,
+            raw_previous,
             previous,
+            emitted_unreported,
             latest_at_ms,
             cumulative,
             timestamp_ms,
@@ -823,9 +979,23 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         state.malformed_records += 1;
     }
 
+    if consume_lagging_emitted_unreported(
+        state,
+        raw_previous,
+        previous,
+        emitted_unreported,
+        cumulative,
+        timestamp_ms,
+        last.input_tokens == 0 && last.output_tokens == 0,
+        &mut pending,
+    ) {
+        return Vec::new();
+    }
+
     if let (Some(cum), Some(prev)) = (cumulative, previous)
         && cum == prev
     {
+        state.unreported_requests = pending;
         date_baseline(state, timestamp_ms);
         if last.input_tokens == 0 && last.output_tokens == 0 {
             state.last_usage_signature = None;
@@ -843,6 +1013,7 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                         && (cum.input_tokens > 0 || cum.output_tokens > 0))
             });
             if replayed {
+                state.unreported_requests = pending;
                 state.malformed_records += 1;
                 return Vec::new();
             }
@@ -876,7 +1047,7 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                                 &state.session_id,
                                 req.cwd,
                                 req.timestamp_ms,
-                                &req.model,
+                                req.model,
                                 req.speed,
                                 req.usage,
                                 None,
@@ -888,6 +1059,8 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                 return Vec::new();
             }
             rebase_usage(state, cum, timestamp_ms);
+        } else {
+            state.unreported_requests = pending;
         }
         state.last_usage_signature = None;
         return Vec::new();
@@ -930,9 +1103,30 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                     })
             }
         };
+        if reconciled
+            && !rewound
+            && pending.len() > 1
+            && pending.front().is_some_and(|r| r.usage == last)
+            && let Some(front) = pending.pop_front()
+        {
+            state.unreported_requests = pending;
+            state.last_usage_signature = Some(signature);
+            return vec![codex_record(
+                &state.session_id,
+                front.cwd,
+                front.timestamp_ms,
+                front.model,
+                front.speed,
+                front.usage,
+                None,
+            )];
+        }
         if !restarted && !reconciled {
-            match bridge_unreported(previous, fork_copied, cum, last, &pending) {
-                Some(bridged) => unreported = bridged,
+            match bridge_unreported(previous, fork_copied, cum, last, &mut pending) {
+                Some(bridged) => {
+                    unreported = bridged;
+                    state.unreported_requests = pending;
+                }
                 None if previous.is_none() && cum.checked_sub(&last).is_some() => {
                     let sum = sum_pending_usage(&pending);
                     let covered_including_last = sum.is_some_and(|s| cum.checked_sub(&s).is_some())
@@ -941,7 +1135,8 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                         .and_then(|s| s.checked_add(&last))
                         .is_some_and(|tot| cum.checked_sub(&tot).is_some());
                     if covered_including_last {
-                        unreported = pending.iter().take(pending.len() - 1).cloned().collect();
+                        let keep = pending.len() - 1;
+                        unreported = pending.drain(..keep).collect();
                     } else if covered_before_last {
                         unreported = pending.into_iter().collect();
                     } else {
@@ -976,8 +1171,8 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                                 .is_some_and(|sum| gap.checked_sub(&sum).is_some())
                                 && pending.back().is_some_and(|f| f.usage == last)
                             {
-                                unreported =
-                                    pending.iter().take(pending.len() - 1).cloned().collect();
+                                let keep = pending.len() - 1;
+                                unreported = pending.drain(..keep).collect();
                                 state.malformed_records += 1;
                             } else if sum_pending_usage(&pending)
                                 .and_then(|sum| sum.checked_add(&last))
@@ -1002,7 +1197,7 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                                         &state.session_id,
                                         req.cwd,
                                         req.timestamp_ms,
-                                        &req.model,
+                                        req.model,
                                         req.speed,
                                         req.usage,
                                         None,
@@ -1040,25 +1235,26 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         if pending.is_empty() && state.last_usage_signature.as_deref() == Some(&signature) {
             return Vec::new();
         }
-        if !pending.is_empty() {
-            if pending.back().is_some_and(|r| r.usage == last) {
-                unreported = pending.iter().take(pending.len() - 1).cloned().collect();
-            } else {
-                unreported = pending.into_iter().collect();
-            }
-        }
         let mut next_cum = previous;
-        for req in &unreported {
+        let skip_last_pending =
+            !pending.is_empty() && pending.back().is_some_and(|r| r.usage == last);
+        let emit_len = pending.len().saturating_sub(usize::from(skip_last_pending));
+        for req in pending.iter().take(emit_len) {
             let Some(adv) = advance_usage(next_cum, req.usage) else {
+                state.unreported_requests = pending;
                 state.malformed_records += 1;
                 return Vec::new();
             };
             next_cum = Some(adv);
         }
         let Some(advanced) = advance_usage(next_cum, last) else {
+            state.unreported_requests = pending;
             state.malformed_records += 1;
             return Vec::new();
         };
+        if emit_len > 0 {
+            unreported = pending.drain(..emit_len).collect();
+        }
         state.unreported_requests.clear();
         state.emitted_unreported_usage = None;
         state.fork_copied_usage = None;
@@ -1075,7 +1271,7 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                 &state.session_id,
                 req.cwd,
                 req.timestamp_ms,
-                &req.model,
+                req.model,
                 req.speed,
                 req.usage,
                 None,
@@ -1084,9 +1280,9 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         .collect();
     out.push(codex_record(
         &state.session_id,
-        state.cwd.clone(),
+        state.cwd.as_deref().map(Arc::from),
         timestamp_ms,
-        &state.model,
+        Arc::from(state.model.as_str()),
         state.speed,
         last,
         None,
@@ -2093,5 +2289,117 @@ mod tests {
         );
         assert_eq!(st_mal.last_cumulative_usage.unwrap().total_tokens, 110);
         assert_eq!(st_mal.unreported_requests.len(), 1);
+    }
+
+    #[test]
+    fn lagging_token_counts_after_eviction_preserve_pending_and_totals() {
+        let mut st = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-lag"}}"#,
+            &mut st,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex","cwd":"/Users/dev/app"}}"#,
+            &mut st,
+        );
+
+        let total_reqs = MAX_UNREPORTED_REQUESTS + 2;
+        let mut emitted = Vec::new();
+        let mut inputs = Vec::with_capacity(total_reqs);
+        for i in 0..total_reqs {
+            let inp = 10 + i as u64;
+            inputs.push(inp);
+            let tot = inp + 1;
+            let line = format!(
+                "{{\"type\":\"token_usage_record\",\"timestamp\":{},\"payload\":{{\"usage\":{{\"input_tokens\":{inp},\"cached_input_tokens\":0,\"output_tokens\":1,\"total_tokens\":{tot}}}}}}}",
+                1_795_000_000_000i64 + i as i64 * 10,
+            );
+            emitted.extend(parse_codex_line(&line, &mut st));
+        }
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(st.unreported_requests.len(), MAX_UNREPORTED_REQUESTS);
+        assert!(Arc::ptr_eq(
+            &st.unreported_requests[0].model,
+            &st.unreported_requests[1].model
+        ));
+
+        let r1_in = inputs[0];
+        let tc1 = format!(
+            "{{\"type\":\"event_msg\",\"timestamp\":1795000100000,\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":{r1_in},\"cached_input_tokens\":0,\"output_tokens\":1,\"total_tokens\":{}}},\"total_token_usage\":{{\"input_tokens\":{r1_in},\"cached_input_tokens\":0,\"output_tokens\":1,\"total_tokens\":{}}}}}}}}}",
+            r1_in + 1,
+            r1_in + 1
+        );
+        assert!(parse_codex_line(&tc1, &mut st).is_empty());
+        assert_eq!(st.unreported_requests.len(), MAX_UNREPORTED_REQUESTS);
+        assert_eq!(st.emitted_unreported_usage.unwrap().input_tokens, inputs[1]);
+        assert_eq!(st.malformed_records, 0);
+
+        let r12_in = inputs[0] + inputs[1];
+        let tc2 = format!(
+            "{{\"type\":\"event_msg\",\"timestamp\":1795000200000,\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":{},\"cached_input_tokens\":0,\"output_tokens\":1,\"total_tokens\":{}}},\"total_token_usage\":{{\"input_tokens\":{r12_in},\"cached_input_tokens\":0,\"output_tokens\":2,\"total_tokens\":{}}}}}}}}}",
+            inputs[1],
+            inputs[1] + 1,
+            r12_in + 2
+        );
+        assert!(parse_codex_line(&tc2, &mut st).is_empty());
+        assert_eq!(st.unreported_requests.len(), MAX_UNREPORTED_REQUESTS);
+        assert!(st.emitted_unreported_usage.is_none());
+        assert_eq!(st.malformed_records, 0);
+
+        let r123_in = r12_in + inputs[2];
+        let tc3 = format!(
+            "{{\"type\":\"event_msg\",\"timestamp\":1795000300000,\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":{},\"cached_input_tokens\":0,\"output_tokens\":1,\"total_tokens\":{}}},\"total_token_usage\":{{\"input_tokens\":{r123_in},\"cached_input_tokens\":0,\"output_tokens\":3,\"total_tokens\":{}}}}}}}}}",
+            inputs[2],
+            inputs[2] + 1,
+            r123_in + 3
+        );
+        let out3 = parse_codex_line(&tc3, &mut st);
+        assert_eq!(out3.len(), 1);
+        assert_eq!(out3[0].totals.uncached_input_tokens, inputs[2]);
+        assert_eq!(st.unreported_requests.len(), MAX_UNREPORTED_REQUESTS - 1);
+        emitted.extend(out3);
+
+        let sum_in: u64 = inputs.iter().sum();
+        let sum_out = total_reqs as u64;
+        let last_in = *inputs.last().unwrap();
+        let tc_final = format!(
+            "{{\"type\":\"event_msg\",\"timestamp\":1795000400000,\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":{last_in},\"cached_input_tokens\":0,\"output_tokens\":1,\"total_tokens\":{}}},\"total_token_usage\":{{\"input_tokens\":{sum_in},\"cached_input_tokens\":0,\"output_tokens\":{sum_out},\"total_tokens\":{}}}}}}}}}",
+            last_in + 1,
+            sum_in + sum_out
+        );
+        emitted.extend(parse_codex_line(&tc_final, &mut st));
+
+        assert_eq!(emitted.len(), total_reqs);
+        assert!(st.unreported_requests.is_empty());
+        assert_eq!(st.malformed_records, 0);
+        let got_tokens: u64 = emitted.iter().map(|r| r.totals.total_tokens()).sum();
+        assert_eq!(got_tokens, sum_in + sum_out);
+    }
+
+    #[test]
+    fn oversized_codex_metadata_ignored_cleanly() {
+        let mut st = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-bound"}}"#,
+            &mut st,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st,
+        );
+        let huge_model = "m".repeat(MAX_CODEX_META_BYTES + 64);
+        let line_huge_model = format!(
+            "{{\"type\":\"turn_context\",\"timestamp\":\"2026-11-18T10:00:02Z\",\"payload\":{{\"model\":\"{huge_model}\"}}}}"
+        );
+        parse_codex_line(&line_huge_model, &mut st);
+        assert_eq!(st.model, "gpt-5.3-codex");
+
+        let huge_resp = "r".repeat(MAX_CODEX_META_BYTES + 64);
+        let line_huge_resp = format!(
+            "{{\"type\":\"token_usage_record\",\"timestamp\":\"2026-11-18T10:00:03Z\",\"payload\":{{\"response_id\":\"{huge_resp}\",\"usage\":{{\"input_tokens\":50,\"cached_input_tokens\":0,\"output_tokens\":5,\"total_tokens\":55}}}}}}"
+        );
+        assert!(parse_codex_line(&line_huge_resp, &mut st).is_empty());
+        assert!(st.unreported_requests.is_empty());
+        assert_eq!(st.malformed_records, 1);
     }
 }

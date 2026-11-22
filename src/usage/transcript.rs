@@ -9,6 +9,7 @@ use super::types::UsageRecord;
 
 pub const MTIME_SLACK_MS: i64 = 36 * 60 * 60 * 1000;
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ZST_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct PrefixHasher {
@@ -102,6 +103,25 @@ fn hash_full_prefix(file: &mut File, offset: u64) -> Option<PrefixHasher> {
         remaining -= want as u64;
     }
     Some(hasher)
+}
+
+pub fn verify_prefix_guard(path: &Path, offset: u64, guard_hash: Option<u64>) -> bool {
+    let Some(expected) = guard_hash else {
+        return false;
+    };
+    if offset == 0 {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if offset > meta.len() {
+        return false;
+    }
+    hash_full_prefix(&mut file, offset).is_some_and(|h| h.finish() == expected)
 }
 
 fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -383,12 +403,21 @@ where
 
     if zst {
         let decoder = zstd::stream::read::Decoder::new(file)?;
-        let mut reader = BufReader::with_capacity(64 * 1024, decoder);
+        let limited = decoder.take(MAX_ZST_DECOMPRESSED_BYTES + 1);
+        let mut reader = BufReader::with_capacity(64 * 1024, limited);
+        let mut decompressed_bytes = 0u64;
         loop {
             let (n, _, truncated) =
                 read_line_bounded(&mut reader, &mut line_buf, MAX_LINE_BYTES, None)?;
             if n == 0 {
                 break;
+            }
+            decompressed_bytes = decompressed_bytes.saturating_add(n as u64);
+            if decompressed_bytes > MAX_ZST_DECOMPRESSED_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "compressed transcript exceeds decompressed size limit",
+                ));
             }
             if truncated {
                 oversized_lines += 1;

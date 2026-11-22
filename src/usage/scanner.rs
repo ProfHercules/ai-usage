@@ -681,7 +681,11 @@ impl PersistentScannerState {
         }
     }
 
-    fn flush_pending_dirty(&mut self, cache_path: &Path) -> (bool, bool) {
+    fn flush_pending_dirty(
+        &mut self,
+        cache_path: &Path,
+        min_retention_ms: Option<i64>,
+    ) -> (bool, bool) {
         if self.check_cache_file_replaced(cache_path) {
             return (false, false);
         }
@@ -707,7 +711,12 @@ impl PersistentScannerState {
         }
         let keys: Vec<String> = self.pending_dirty_keys.iter().cloned().collect();
         if let Some(ref mut cache) = self.sql_cache {
-            match cache.upsert_keys_checked(&keys, &mut self.entries, &mut self.known_disk_revs) {
+            match cache.upsert_keys_checked_with_cutoff(
+                &keys,
+                &mut self.entries,
+                &mut self.known_disk_revs,
+                min_retention_ms,
+            ) {
                 Ok(res) => {
                     let deferred: HashSet<String> = res.deferred_keys.into_iter().collect();
                     let oversized: HashSet<String> = res.oversized_keys.into_iter().collect();
@@ -1115,7 +1124,8 @@ fn run_scan_core(
     now_ms: i64,
     mut live: Option<&mut LiveStreamCtx<'_>>,
 ) -> ScanCycleSummary {
-    let scan_since_ms = retention_cutoff_ms(retention_days, now_ms).unwrap_or(0);
+    let min_retention_ms = retention_cutoff_ms(retention_days, now_ms);
+    let scan_since_ms = min_retention_ms.unwrap_or(0);
     let discovery_since_ms = if scan_since_ms > 0 {
         scan_since_ms.saturating_sub(5 * DAY_MS)
     } else {
@@ -1260,7 +1270,7 @@ fn run_scan_core(
         }
     }
 
-    let (mut flush_ok, flush_refreshed) = state.flush_pending_dirty(cache_path);
+    let (mut flush_ok, flush_refreshed) = state.flush_pending_dirty(cache_path, min_retention_ms);
     entries_refreshed_from_disk |= flush_refreshed;
 
     let (claude_disc, codex_disc, grok_disc, pi_disc, muse_disc, ag_disc, oc_targets) =
@@ -1305,10 +1315,13 @@ fn run_scan_core(
     let mut work_items: Vec<WorkItem> = Vec::new();
     let mut cached_hits = 0usize;
 
+    let silent_large_batch = live.as_ref().is_some_and(|ctx| ctx.silent);
     plan_transcript_provider(
         TaskKind::Claude,
         claude_disc,
         scan_since_ms,
+        silent_large_batch,
+        now_ms,
         &state.entries,
         &mut tracks,
         &mut work_items,
@@ -1318,6 +1331,8 @@ fn run_scan_core(
         TaskKind::Codex,
         codex_disc,
         scan_since_ms,
+        silent_large_batch,
+        now_ms,
         &state.entries,
         &mut tracks,
         &mut work_items,
@@ -1327,6 +1342,8 @@ fn run_scan_core(
         TaskKind::Grok,
         grok_disc,
         scan_since_ms,
+        silent_large_batch,
+        now_ms,
         &state.entries,
         &mut tracks,
         &mut work_items,
@@ -1336,6 +1353,8 @@ fn run_scan_core(
         TaskKind::Pi,
         pi_disc,
         scan_since_ms,
+        silent_large_batch,
+        now_ms,
         &state.entries,
         &mut tracks,
         &mut work_items,
@@ -1345,6 +1364,8 @@ fn run_scan_core(
         TaskKind::Muse,
         muse_disc,
         scan_since_ms,
+        silent_large_batch,
+        now_ms,
         &state.entries,
         &mut tracks,
         &mut work_items,
@@ -1464,11 +1485,102 @@ fn run_scan_core(
     }
 
     let mut pruned_oversized = false;
-    if let Some(cutoff) = retention_cutoff_ms(retention_days, now_ms)
+    if let Some(cutoff) = min_retention_ms
         && !state.oversized_keys.is_empty()
     {
         let over_keys: Vec<String> = state.oversized_keys.iter().cloned().collect();
+        let has_over_ag = over_keys.iter().any(|k| {
+            state
+                .entries
+                .get(k)
+                .is_some_and(|e| e.provider == UsageProviderKind::Antigravity)
+        });
+        let ag_info_by_key: HashMap<String, (bool, Vec<(i64, bool)>)> = if has_over_ag {
+            let mut ag_ordered: Vec<(
+                &str,
+                bool,
+                &crate::usage::providers::antigravity::AntigravityDbCacheUnit,
+            )> = state
+                .entries
+                .iter()
+                .filter(|(_, e)| e.provider == UsageProviderKind::Antigravity)
+                .filter_map(|(k, e)| {
+                    e.ag_unit
+                        .as_ref()
+                        .map(|u| (k.as_str(), Path::new(k).exists(), u))
+                })
+                .collect();
+            ag_ordered.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let ag_refs: Vec<(
+                &crate::usage::providers::antigravity::AntigravityDbCacheUnit,
+                bool,
+            )> = ag_ordered
+                .iter()
+                .map(|(_, exists, u)| (*u, *exists))
+                .collect();
+            let ag_resolved =
+                crate::usage::providers::antigravity::resolve_antigravity_candidate_timestamps(
+                    &ag_refs,
+                );
+            ag_ordered
+                .into_iter()
+                .map(|(k, exists, _)| (k.to_string(), exists))
+                .zip(ag_resolved)
+                .map(|((k, exists), info)| (k, (exists, info)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut deleted_over_keys: Vec<String> = Vec::new();
         for k in over_keys {
+            let Some(provider) = state.entries.get(&k).map(|e| e.provider) else {
+                state.oversized_keys.remove(&k);
+                continue;
+            };
+            if provider == UsageProviderKind::Antigravity {
+                let exists = ag_info_by_key
+                    .get(&k)
+                    .map(|(ex, _)| *ex)
+                    .unwrap_or_else(|| Path::new(&k).exists());
+                if exists {
+                    continue;
+                }
+                let mut should_remove = false;
+                let mut pruned_any = false;
+                if let Some(e) = state.entries.get_mut(&k) {
+                    if let Some(u) = e.ag_unit.as_mut() {
+                        if let Some((_, info_list)) = ag_info_by_key.get(&k) {
+                            let prev_len = u.candidates.len();
+                            let mut idx = 0usize;
+                            u.candidates.retain(|_| {
+                                let (resolved, in_live_group) =
+                                    info_list.get(idx).copied().unwrap_or((i64::MAX, false));
+                                idx += 1;
+                                resolved >= cutoff || in_live_group
+                            });
+                            pruned_any = u.candidates.len() < prev_len;
+                        }
+                        should_remove = u.candidates.is_empty();
+                    } else {
+                        should_remove = true;
+                    }
+                    if pruned_any {
+                        e.scanned_since_ms = e.scanned_since_ms.max(cutoff);
+                        pruned_oversized = true;
+                    }
+                }
+                if should_remove {
+                    state.entries.remove(&k);
+                    state.oversized_keys.remove(&k);
+                    state.known_disk_revs.remove(&k);
+                    deleted_over_keys.push(k);
+                    pruned_oversized = true;
+                } else if pruned_any {
+                    state.oversized_keys.remove(&k);
+                    state.pending_dirty_keys.insert(k);
+                }
+                continue;
+            }
             let Some(e) = state.entries.get_mut(&k) else {
                 state.oversized_keys.remove(&k);
                 continue;
@@ -1483,10 +1595,25 @@ fn run_scan_core(
                 state.entries.remove(&k);
                 state.oversized_keys.remove(&k);
                 state.known_disk_revs.remove(&k);
+                deleted_over_keys.push(k);
                 pruned_oversized = true;
             } else if had_expired {
                 state.oversized_keys.remove(&k);
                 state.pending_dirty_keys.insert(k);
+            }
+        }
+        if !deleted_over_keys.is_empty()
+            && let Some(ref mut cache) = state.sql_cache
+        {
+            match cache.delete_keys(&deleted_over_keys) {
+                Ok(()) => {}
+                Err(err) if is_corrupt_sqlite_error(&err) => {
+                    state.recover_corrupt_cache(cache_path);
+                }
+                Err(err) if is_db_moved_error(&err) => {
+                    state.handle_cache_file_replaced();
+                }
+                Err(_) => {}
             }
         }
         if pruned_oversized {
@@ -1620,7 +1747,7 @@ fn run_scan_core(
 
             if !flush_backed_off
                 && state.pending_dirty_keys.len() >= 256
-                && !state.flush_pending_dirty(cache_path).0
+                && !state.flush_pending_dirty(cache_path, min_retention_ms).0
             {
                 flush_backed_off = true;
             }
@@ -1649,7 +1776,9 @@ fn run_scan_core(
                     && dirty_since_snapshot
                     && last_snapshot_at.elapsed() >= snapshot_interval
                 {
-                    if !flush_backed_off && !state.flush_pending_dirty(cache_path).0 {
+                    if !flush_backed_off
+                        && !state.flush_pending_dirty(cache_path, min_retention_ms).0
+                    {
                         flush_backed_off = true;
                     }
                     let snapshot = assemble_all_records(&state.entries, scan_since_ms);
@@ -1663,12 +1792,12 @@ fn run_scan_core(
             }
         });
 
-        if !state.flush_pending_dirty(cache_path).0 {
+        if !state.flush_pending_dirty(cache_path, min_retention_ms).0 {
             flush_ok = false;
         }
     } else if pruned_oversized
         && !state.pending_dirty_keys.is_empty()
-        && !state.flush_pending_dirty(cache_path).0
+        && !state.flush_pending_dirty(cache_path, min_retention_ms).0
     {
         flush_ok = false;
     }
@@ -1848,10 +1977,29 @@ fn discover_transcript_dirs(
     out
 }
 
+const LARGE_ACTIVE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const LARGE_ACTIVE_APPEND_BURST_BYTES: u64 = 1024 * 1024;
+const LARGE_ACTIVE_BASE_BATCH_MS: i64 = 30_000;
+
+fn same_unix_file_id(a: Option<&str>, b: Option<&str>) -> bool {
+    fn parse(s: &str) -> Option<(&str, &str)> {
+        let mut it = s.split(':');
+        Some((it.next()?, it.next()?))
+    }
+    match (a.and_then(parse), b.and_then(parse)) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn plan_transcript_provider(
     kind: TaskKind,
     discovered: DiscoveredTranscripts,
     scan_since_ms: i64,
+    silent_large_batch: bool,
+    now_ms: i64,
     entries: &HashMap<String, CachedFileEntry>,
     tracks: &mut HashMap<UsageProviderKind, ProviderTrack>,
     work_items: &mut Vec<WorkItem>,
@@ -1877,8 +2025,24 @@ fn plan_transcript_provider(
                         .as_ref()
                         .is_none_or(|cf| Some(cf) == fp.as_ref())
             });
+        let batched_large_append = !unchanged
+            && silent_large_batch
+            && can_reuse_checkpoint
+            && existing.is_some_and(|c| {
+                size > LARGE_ACTIVE_FILE_BYTES
+                    && size > c.file_size
+                    && c.next_offset > 0
+                    && size.saturating_sub(c.file_size) < LARGE_ACTIVE_APPEND_BURST_BYTES
+                    && mtime >= c.mtime_ms
+                    && same_unix_file_id(c.fingerprint.as_deref(), fp.as_deref())
+                    && now_ms >= c.updated_at_ms
+                    && {
+                        let mult = (size / LARGE_ACTIVE_FILE_BYTES).clamp(1, 10) as i64;
+                        now_ms - c.updated_at_ms < mult * LARGE_ACTIVE_BASE_BATCH_MS
+                    }
+            });
 
-        if unchanged {
+        if unchanged || batched_large_append {
             if let Some(c) = existing {
                 if matches!(kind, TaskKind::Codex)
                     && let Some(st) = c.codex_state.as_ref()
@@ -3619,7 +3783,7 @@ mod tests {
         let live_key = canonical_key(&claude_path);
         st.entries.get_mut(&live_key).unwrap().oversized_lines = 1;
         st.pending_dirty_keys.insert(live_key.clone());
-        assert!(st.flush_pending_dirty(&cache_path).0);
+        assert!(st.flush_pending_dirty(&cache_path, None).0);
 
         let mut reopened = PersistentScannerState::new();
         let warm = reopened.scan_isolated(&cache_path, &dirs, None, now_ms + 1_000);
@@ -5173,6 +5337,229 @@ mod tests {
 
         let s3 = st.scan_isolated(&cache_path, &dirs, None, now_ms + 1_000);
         assert_eq!(s3.records.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_vanished_antigravity_entry_preserves_in_retention_candidates() {
+        let root = std::env::temp_dir().join(format!(
+            "ai_usage_oversized_ag_prune_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache_path = root.join("cache.db");
+        let now_ms = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 11, 20, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let ag_key = root
+            .join("vanished_state.vscdb")
+            .to_string_lossy()
+            .into_owned();
+        let ag_entry = CachedFileEntry {
+            key: ag_key.clone(),
+            provider: UsageProviderKind::Antigravity,
+            file_size: 4096,
+            mtime_ms: now_ms - DAY_MS,
+            next_offset: 4096,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: Some("4096:1/-".into()),
+            codex_state: None,
+            pi_state: None,
+            ag_unit: Some(
+                crate::usage::providers::antigravity::AntigravityDbCacheUnit {
+                    candidates: vec![
+                        crate::usage::providers::antigravity::AntigravityCandidate {
+                            record: UsageRecord {
+                                provider: UsageProviderKind::Antigravity,
+                                timestamp_ms: now_ms - 10 * DAY_MS,
+                                model: "gemini-3.5-flash".into(),
+                                rate_model: None,
+                                session_id: "ag-old".into(),
+                                project: None,
+                                totals: UsageTokenTotals {
+                                    uncached_input_tokens: 100,
+                                    cached_input_tokens: 0,
+                                    cache_creation_tokens: 0,
+                                    output_tokens: 10,
+                                    reasoning_tokens: 0,
+                                },
+                                cache_creation_1h_tokens: 0,
+                                reported_cost_usd: None,
+                                speed: UsageSpeed::Standard,
+                                dedupe_key: None,
+                            },
+                            model_id: 1,
+                            model_quality: 2,
+                            keys: vec!["ag-old-k".into()],
+                            timestamp_quality: 2,
+                        },
+                        crate::usage::providers::antigravity::AntigravityCandidate {
+                            record: UsageRecord {
+                                provider: UsageProviderKind::Antigravity,
+                                timestamp_ms: now_ms - DAY_MS,
+                                model: "gemini-3.5-flash".into(),
+                                rate_model: None,
+                                session_id: "ag-new".into(),
+                                project: None,
+                                totals: UsageTokenTotals {
+                                    uncached_input_tokens: 250,
+                                    cached_input_tokens: 0,
+                                    cache_creation_tokens: 0,
+                                    output_tokens: 25,
+                                    reasoning_tokens: 0,
+                                },
+                                cache_creation_1h_tokens: 0,
+                                reported_cost_usd: None,
+                                speed: UsageSpeed::Standard,
+                                dedupe_key: None,
+                            },
+                            model_id: 1,
+                            model_quality: 2,
+                            keys: vec!["ag-new-k".into()],
+                            timestamp_quality: 2,
+                        },
+                    ],
+                    models: HashMap::from([(1, Some("gemini-3.5-flash".into()))]),
+                    project: None,
+                },
+            ),
+            records: Vec::new(),
+            updated_at_ms: now_ms - DAY_MS,
+        };
+
+        let mut cache = UsageSqlCache::open_at(&cache_path).unwrap();
+        cache.upsert_batch(std::slice::from_ref(&ag_entry)).unwrap();
+        drop(cache);
+
+        let dirs = ProviderDirs::default();
+        let mut st = PersistentScannerState::new();
+        st.sql_cache = Some(UsageSqlCache::open_at(&cache_path).unwrap());
+        st.cache_loaded = true;
+        st.entries.insert(ag_key.clone(), ag_entry);
+        st.oversized_keys.insert(ag_key.clone());
+
+        let s1 = st.scan_isolated(&cache_path, &dirs, Some(7), now_ms);
+        assert_eq!(s1.records.len(), 1);
+        assert_eq!(s1.records[0].totals.uncached_input_tokens, 250);
+        assert!(st.entries.contains_key(&ag_key));
+        assert!(st.oversized_keys.is_empty());
+
+        st.oversized_keys.insert(ag_key.clone());
+        let s2 = st.scan_isolated(&cache_path, &dirs, Some(7), now_ms + 30 * DAY_MS);
+        assert!(s2.records.is_empty());
+        assert!(!st.entries.contains_key(&ag_key));
+        assert!(
+            !st.sql_cache
+                .as_ref()
+                .unwrap()
+                .load_all_entries()
+                .unwrap()
+                .contains_key(&ag_key)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_active_transcript_batches_silent_polls_but_scans_on_manual_refresh() {
+        let root =
+            std::env::temp_dir().join(format!("ai_usage_large_batch_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let claude_dir = root.join("claude").join("proj-big");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let cache_path = root.join("cache.db");
+        let transcript = claude_dir.join("big.jsonl");
+        let now_ms = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 11, 20, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        let pad_line = format!("{{\"type\":\"user\",\"text\":\"{}\"}}\n", "x".repeat(4000));
+        let mut content = String::with_capacity(5 * 1024 * 1024);
+        while content.len() < 4_500_000 {
+            content.push_str(&pad_line);
+        }
+        content.push_str(
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-11-20T11:59:00Z\",\"sessionId\":\"s-big\",\"cwd\":\"/Users/dev/app\",\"message\":{\"id\":\"m-1\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}}\n",
+        );
+        fs::write(&transcript, &content).unwrap();
+
+        let dirs = ProviderDirs {
+            claude: vec![root.join("claude")],
+            ..Default::default()
+        };
+        let mut st = PersistentScannerState::new();
+        let s1 = st.scan_isolated(&cache_path, &dirs, None, now_ms);
+        assert_eq!(s1.records.len(), 1);
+        assert_eq!(s1.work_items_executed, 1);
+
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"assistant\",\"timestamp\":\"2026-11-20T12:00:05Z\",\"sessionId\":\"s-big\",\"cwd\":\"/Users/dev/app\",\"message\":{{\"id\":\"m-2\",\"model\":\"claude-sonnet-4-6\",\"usage\":{{\"input_tokens\":200,\"output_tokens\":20}}}}}}"
+            )
+            .unwrap();
+        }
+        let key = st.entries.keys().next().unwrap().clone();
+        st.entries.get_mut(&key).unwrap().updated_at_ms = now_ms;
+
+        let (wtx, wrx) = mpsc::channel();
+        let mb = Arc::new(Mutex::new(UiMailbox::default()));
+        let waker: Waker = Arc::new(|| {});
+        let last_ref = Arc::new(AtomicI64::new(0));
+        let mut silent_ctx = LiveStreamCtx {
+            scan_id: 1,
+            silent: true,
+            worker_tx: &wtx,
+            mailbox: &mb,
+            waker: &waker,
+            last_refreshed_at_ms: &last_ref,
+        };
+        let s_silent = run_scan_core(
+            &mut st,
+            &cache_path,
+            &dirs,
+            None,
+            now_ms + 10_000,
+            Some(&mut silent_ctx),
+        );
+        assert_eq!(s_silent.work_items_executed, 0);
+        assert_eq!(s_silent.cached_hits, 1);
+
+        let mut manual_ctx = LiveStreamCtx {
+            scan_id: 2,
+            silent: false,
+            worker_tx: &wtx,
+            mailbox: &mb,
+            waker: &waker,
+            last_refreshed_at_ms: &last_ref,
+        };
+        let s_manual = run_scan_core(
+            &mut st,
+            &cache_path,
+            &dirs,
+            None,
+            now_ms + 10_000,
+            Some(&mut manual_ctx),
+        );
+        assert_eq!(s_manual.work_items_executed, 1);
+        let mut saw_two = false;
+        while let Ok(msg) = wrx.try_recv() {
+            if let WorkerMsg::ScanCompleted { records, .. } = msg
+                && records.len() == 2
+            {
+                saw_two = true;
+            }
+        }
+        assert!(saw_two);
 
         let _ = fs::remove_dir_all(&root);
     }

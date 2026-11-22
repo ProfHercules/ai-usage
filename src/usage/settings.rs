@@ -478,12 +478,13 @@ impl AppSettings {
         (mtime, 0)
     }
 
-    fn sync_parent_dir(path: &std::path::Path) {
-        if let Some(parent) = path.parent()
-            && let Ok(dir) = fs::File::open(parent)
-        {
-            let _ = dir.sync_all();
-        }
+    fn sync_parent_dir(path: &std::path::Path) -> bool {
+        let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return true;
+        };
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .is_ok()
     }
 
     fn acquire_settings_lock(target: &std::path::Path) -> std::io::Result<fs::File> {
@@ -562,11 +563,10 @@ impl AppSettings {
                 f.sync_all()
             })
             .is_ok();
-        if !ok {
+        if !ok || !Self::sync_parent_dir(&backup) {
             let _ = fs::remove_file(&backup);
             return false;
         }
-        Self::sync_parent_dir(&backup);
         if let (Some(parent), Some(base_name)) =
             (path.parent(), path.file_name().and_then(|n| n.to_str()))
             && let Ok(rd) = fs::read_dir(parent)
@@ -943,8 +943,7 @@ impl AppSettings {
                 let _ = fs::remove_file(&tmp);
                 return false;
             }
-            Self::sync_parent_dir(target);
-            true
+            Self::sync_parent_dir(target)
         } else {
             let _ = fs::remove_file(&tmp);
             false

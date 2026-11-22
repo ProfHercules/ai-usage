@@ -22,9 +22,11 @@ const MIN_RECORD_BYTES: usize = 8;
 const MAX_INITIAL_CAP: usize = 4096;
 
 pub fn retention_cutoff_ms(retention_days: Option<u32>, now_ms: i64) -> Option<i64> {
-    retention_days
-        .filter(|&days| days > 0)
-        .map(|days| now_ms.saturating_sub(i64::from(days) * DAY_MS))
+    retention_days.filter(|&days| days > 0).and_then(|days| {
+        let span = i64::from(days).saturating_mul(DAY_MS);
+        let cutoff = now_ms.saturating_sub(span);
+        (cutoff > 0).then_some(cutoff)
+    })
 }
 
 #[inline]
@@ -683,16 +685,23 @@ enum HealthCheckOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WalPart {
+    mtime_ms: i64,
+    unix_id: Option<(u64, u64)>,
+    mtime_nsec: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WalFingerprint {
-    main_len: u64,
-    main_mtime: i64,
-    wal: Option<(u64, i64)>,
+    main: WalPart,
+    wal: Option<WalPart>,
 }
 
 impl WalFingerprint {
-    fn effective_mtime(self) -> i64 {
+    fn effective_time(self) -> (i64, i64) {
+        let main = (self.main.mtime_ms, self.main.mtime_nsec);
         self.wal
-            .map_or(self.main_mtime, |(_, wm)| self.main_mtime.max(wm))
+            .map_or(main, |w| main.max((w.mtime_ms, w.mtime_nsec)))
     }
 }
 
@@ -740,42 +749,137 @@ fn read_disk_rev(stmt: &mut rusqlite::Statement<'_>, k: &str) -> rusqlite::Resul
     Ok(parsed.map_or(DiskRev::Malformed, |(prov, rev)| DiskRev::Valid(prov, rev)))
 }
 
-fn parse_wal_part(part: &str) -> Option<(u64, i64)> {
+fn parse_wal_part(part: &str) -> Option<WalPart> {
     let mut it = part.split(':');
-    let len = it.next()?.parse().ok()?;
-    let mtime = it.next()?.parse().ok()?;
-    Some((len, mtime))
+    let _len: u64 = it.next()?.parse().ok()?;
+    let mtime_ms: i64 = it.next()?.parse().ok()?;
+    let unix_id = match (it.next(), it.next()) {
+        (Some(d), Some(i)) => Some((d.parse().ok()?, i.parse().ok()?)),
+        _ => None,
+    };
+    let mtime_nsec = it.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    Some(WalPart {
+        mtime_ms,
+        unix_id,
+        mtime_nsec,
+    })
 }
 
 fn parse_wal_fingerprint(fp: &str) -> Option<WalFingerprint> {
     let (main_part, wal_part) = fp.split_once('/')?;
-    let (main_len, main_mtime) = parse_wal_part(main_part)?;
+    let main = parse_wal_part(main_part)?;
     let wal = if wal_part == "-" {
         None
     } else {
         Some(parse_wal_part(wal_part)?)
     };
-    Some(WalFingerprint {
-        main_len,
-        main_mtime,
-        wal,
-    })
+    Some(WalFingerprint { main, wal })
+}
+
+fn parse_unix_file_fp(fp: &str) -> Option<(u64, u64, i64, i64)> {
+    let mut it = fp.split(':');
+    let dev = it.next()?.parse().ok()?;
+    let ino = it.next()?.parse().ok()?;
+    let sec = it.next()?.parse().ok()?;
+    let nsec = it.next()?.parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((dev, ino, sec, nsec))
+}
+
+fn can_safely_merge_older_history(
+    older_wider: &CachedFileEntry,
+    newer: &CachedFileEntry,
+    source_exists: bool,
+) -> bool {
+    let older_wal = older_wider
+        .fingerprint
+        .as_deref()
+        .and_then(parse_wal_fingerprint);
+    let newer_wal = newer.fingerprint.as_deref().and_then(parse_wal_fingerprint);
+    if older_wal.is_some() || newer_wal.is_some() {
+        let (Some(ow), Some(nw)) = (older_wal, newer_wal) else {
+            return false;
+        };
+        if let (Some(oi), Some(ni)) = (ow.main.unix_id, nw.main.unix_id)
+            && oi != ni
+        {
+            return false;
+        }
+        if source_exists
+            && let Some(live_id) = super::transcript::db_wal_fingerprint(Path::new(&newer.key))
+                .as_deref()
+                .and_then(parse_wal_fingerprint)
+                .and_then(|lw| lw.main.unix_id)
+            && (ow.main.unix_id.is_some_and(|oi| oi != live_id)
+                || nw.main.unix_id.is_some_and(|ni| ni != live_id))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    let older_unix = older_wider
+        .fingerprint
+        .as_deref()
+        .and_then(parse_unix_file_fp)
+        .map(|(d, i, _, _)| (d, i));
+    let newer_unix = newer
+        .fingerprint
+        .as_deref()
+        .and_then(parse_unix_file_fp)
+        .map(|(d, i, _, _)| (d, i));
+    if let (Some(oi), Some(ni)) = (older_unix, newer_unix)
+        && oi != ni
+    {
+        return false;
+    }
+
+    if source_exists {
+        if let Some(live_id) = file_identity(Path::new(&newer.key))
+            && (older_unix.is_some_and(|oi| oi != live_id)
+                || newer_unix.is_some_and(|ni| ni != live_id))
+        {
+            return false;
+        }
+        if older_wider.provider == UsageProviderKind::OpenCode {
+            return older_wider.file_size == newer.file_size
+                && older_wider.next_offset == newer.next_offset
+                && older_wider.fingerprint == newer.fingerprint;
+        }
+        return older_wider.next_offset > 0
+            && older_wider.next_offset <= newer.next_offset
+            && super::transcript::verify_prefix_guard(
+                Path::new(&newer.key),
+                older_wider.next_offset,
+                older_wider.guard_hash,
+            );
+    }
+
+    if older_wider.next_offset > 0 && newer.next_offset > 0 {
+        older_wider.next_offset <= newer.next_offset
+    } else {
+        older_wider.file_size <= newer.file_size
+    }
 }
 
 fn merge_deferred_peer_entries(
     mut newer: CachedFileEntry,
     wider: &CachedFileEntry,
     source_exists: bool,
+    min_retention_ms: Option<i64>,
 ) -> CachedFileEntry {
     let newer_cutoff = newer.scanned_since_ms;
+    let min_keep = min_retention_ms.unwrap_or(i64::MIN);
     if wider.scanned_since_ms < newer_cutoff && newer_cutoff != i64::MAX {
         let min_newer_rec_ts = newer.records.iter().map(|r| r.timestamp_ms).min();
         let splice_cutoff = min_newer_rec_ts.map_or(newer_cutoff, |m| newer_cutoff.min(m));
-        if !wider.records.is_empty() {
+        if !wider.records.is_empty() && min_keep < splice_cutoff {
             let mut merged_recs: Vec<UsageRecord> = wider
                 .records
                 .iter()
-                .filter(|r| r.timestamp_ms < splice_cutoff)
+                .filter(|r| r.timestamp_ms >= min_keep && r.timestamp_ms < splice_cutoff)
                 .cloned()
                 .collect();
             merged_recs.extend(newer.records);
@@ -796,7 +900,8 @@ fn merge_deferred_peer_entries(
                 .flat_map(|c| c.keys.iter().cloned())
                 .collect();
             for cand in &wider_ag.candidates {
-                if cand.record.timestamp_ms < ag_splice_cutoff
+                if cand.record.timestamp_ms >= min_keep
+                    && cand.record.timestamp_ms < ag_splice_cutoff
                     && !cand.keys.iter().any(|k| seen_keys.contains(k))
                 {
                     for k in &cand.keys {
@@ -811,7 +916,7 @@ fn merge_deferred_peer_entries(
         }
         let rec_complete = min_newer_rec_ts.is_none_or(|m| m >= newer_cutoff);
         if !source_exists || (rec_complete && ag_complete) {
-            newer.scanned_since_ms = wider.scanned_since_ms;
+            newer.scanned_since_ms = wider.scanned_since_ms.max(min_keep).min(newer_cutoff);
         }
     }
     newer.updated_at_ms = newer
@@ -864,11 +969,21 @@ fn compare_peer_conflict(
         if live_fp.as_deref() == e_fp {
             return local_win;
         }
-        if live_fp.is_some() {
-            return PeerConflictDecision::Defer;
+        if let Some(ref lf_str) = live_fp {
+            let live_moved_ahead = parse_wal_fingerprint(lf_str).is_some_and(|lf| {
+                let live_t = lf.effective_time();
+                lf.main.unix_id.is_some()
+                    && lf.main.unix_id == df.main.unix_id
+                    && lf.main.unix_id == ef.main.unix_id
+                    && live_t > df.effective_time()
+                    && live_t > ef.effective_time()
+            });
+            if !live_moved_ahead {
+                return PeerConflictDecision::Defer;
+            }
         }
-        let db_eff = df.effective_mtime();
-        let e_eff = ef.effective_mtime();
+        let db_eff = df.effective_time();
+        let e_eff = ef.effective_time();
         if db_eff > e_eff {
             return if db_covers_horizon {
                 PeerConflictDecision::DiskWins
@@ -886,9 +1001,37 @@ fn compare_peer_conflict(
         };
     }
 
-    let db_file_newer = db_mtime > entry.mtime_ms
-        || (db_mtime == entry.mtime_ms && db_size > entry.file_size)
-        || (db_mtime == entry.mtime_ms && db_size == entry.file_size && db_off > entry.next_offset);
+    if db_fp != e_fp
+        && (db_fp.is_some() || e_fp.is_some())
+        && let Some(live_fp) = fs::metadata(&entry.key)
+            .ok()
+            .and_then(|m| super::transcript::file_identity_fingerprint(&m))
+    {
+        if Some(live_fp.as_str()) == db_fp {
+            return if db_covers_horizon {
+                PeerConflictDecision::DiskWins
+            } else {
+                PeerConflictDecision::Defer
+            };
+        }
+        if Some(live_fp.as_str()) == e_fp {
+            return local_win;
+        }
+    }
+
+    let db_ts = db_fp
+        .and_then(parse_unix_file_fp)
+        .map(|(_, _, sec, nsec)| (sec, nsec));
+    let e_ts = e_fp
+        .and_then(parse_unix_file_fp)
+        .map(|(_, _, sec, nsec)| (sec, nsec));
+    let db_time_cmp = match (db_ts, e_ts) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        _ => db_mtime.cmp(&entry.mtime_ms),
+    };
+    let db_file_newer = db_time_cmp.is_gt()
+        || (db_time_cmp.is_eq() && db_size > entry.file_size)
+        || (db_time_cmp.is_eq() && db_size == entry.file_size && db_off > entry.next_offset);
     if db_file_newer {
         return if db_covers_horizon {
             PeerConflictDecision::DiskWins
@@ -896,7 +1039,7 @@ fn compare_peer_conflict(
             PeerConflictDecision::Defer
         };
     }
-    let same_file = db_mtime == entry.mtime_ms
+    let same_file = db_time_cmp.is_eq()
         && db_size == entry.file_size
         && db_off == entry.next_offset
         && db_fp == e_fp;
@@ -1874,7 +2017,12 @@ fn backup_before_schema_migration(
             Some(format!("failed to finalize pre-migration backup: {e}")),
         ));
     }
-    sync_parent_dir(path);
+    if let Err(e) = sync_parent_dir(path) {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+            Some(format!("failed to sync pre-migration backup dir: {e}")),
+        ));
+    }
     if let Some(keep) = dst.file_name().and_then(|n| n.to_str()) {
         prune_old_version_backups(path, keep);
     }
@@ -2020,11 +2168,22 @@ fn acquire_recovery_lock(path: &Path, exclusive: bool) -> std::io::Result<fs::Fi
 fn portable_file_signature(path: &Path) -> Option<String> {
     use std::io::Read;
     let mut f = fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let mut buf = [0u8; 4096];
-    let n = f.read(&mut buf).ok()?;
-    let h = super::transcript::fnv1a_64(&buf[..n]);
-    Some(format!("p:{len}:{h:016x}"))
+    let meta = f.metadata().ok()?;
+    let len = meta.len();
+    let mtime = super::transcript::file_mtime_ms(&meta);
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    Some(format!("p:{len}:{mtime}:{hash:016x}"))
 }
 
 fn staged_file_identity(path: &Path) -> String {
@@ -2054,12 +2213,24 @@ fn staged_id_matches(path: &Path, expected: &str) -> bool {
     false
 }
 
-fn sync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    fs::File::open(parent)?.sync_all()
+}
+
+fn remove_sqlite_sidecars(path: &Path) -> bool {
+    let mut all_ok = true;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let p = sqlite_sidecar_path(path, suffix);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => all_ok = false,
+        }
     }
+    all_ok
 }
 
 fn recovery_pending_marker_path(path: &Path) -> PathBuf {
@@ -2086,31 +2257,35 @@ fn finalize_interrupted_recovery_locked(path: &Path) {
         && staged.exists()
     {
         if fs::rename(staged, path).is_ok() {
-            for suffix in ["-journal", "-wal", "-shm"] {
-                let _ = fs::remove_file(sqlite_sidecar_path(path, suffix));
-            }
-            sync_parent_dir(path);
+            let sidecars_ok = remove_sqlite_sidecars(path);
+            let synced = sync_parent_dir(path).is_ok();
             for suffix in ["-wal", "-shm", "-journal"] {
                 let _ = fs::remove_file(sqlite_sidecar_path(staged, suffix));
             }
-            if !backup_name.is_empty() {
-                prune_old_corrupt_sqlite_backups(path, Some(backup_name));
+            if sidecars_ok && synced {
+                if !backup_name.is_empty() {
+                    prune_old_corrupt_sqlite_backups(path, Some(backup_name));
+                }
+                let _ = fs::remove_file(&marker);
+                prune_stale_temp_files_locked(path);
             }
-            let _ = fs::remove_file(&marker);
-            prune_stale_temp_files_locked(path);
         }
         return;
     }
 
     if path.exists() {
         if staged_id_matches(path, staged_id) {
-            for suffix in ["-journal", "-wal", "-shm"] {
-                let _ = fs::remove_file(sqlite_sidecar_path(path, suffix));
+            let sidecars_ok = remove_sqlite_sidecars(path);
+            let synced = sync_parent_dir(path).is_ok();
+            if !sidecars_ok || !synced {
+                return;
             }
-            sync_parent_dir(path);
             if !backup_name.is_empty() {
                 prune_old_corrupt_sqlite_backups(path, Some(backup_name));
             }
+            let _ = fs::remove_file(&marker);
+            prune_stale_temp_files_locked(path);
+            return;
         }
         let _ = fs::remove_file(&marker);
         return;
@@ -2122,24 +2297,32 @@ fn finalize_interrupted_recovery_locked(path: &Path) {
         let mut all_restored = true;
         for suffix in ["-wal", "-shm", "-journal"] {
             let src = sqlite_sidecar_path(bak, suffix);
+            let dst = sqlite_sidecar_path(path, suffix);
             match src.try_exists() {
-                Ok(false) => continue,
+                Ok(false) => match fs::remove_file(&dst) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        all_restored = false;
+                        break;
+                    }
+                },
                 Err(_) => {
                     all_restored = false;
                     break;
                 }
-                Ok(true) => {}
-            }
-            let dst = sqlite_sidecar_path(path, suffix);
-            let restored = fs::copy(&src, &dst).and_then(|_| {
-                fs::OpenOptions::new()
-                    .read(true)
-                    .open(&dst)
-                    .and_then(|f| f.sync_all())
-            });
-            if restored.is_err() {
-                all_restored = false;
-                break;
+                Ok(true) => {
+                    let restored = fs::copy(&src, &dst).and_then(|_| {
+                        fs::OpenOptions::new()
+                            .read(true)
+                            .open(&dst)
+                            .and_then(|f| f.sync_all())
+                    });
+                    if restored.is_err() {
+                        all_restored = false;
+                        break;
+                    }
+                }
             }
         }
         if all_restored {
@@ -2158,8 +2341,7 @@ fn finalize_interrupted_recovery_locked(path: &Path) {
                 all_restored = false;
             }
         }
-        sync_parent_dir(path);
-        if !all_restored {
+        if !all_restored || sync_parent_dir(path).is_err() {
             return;
         }
     }
@@ -2294,7 +2476,13 @@ fn backup_and_replace_sqlite_files(path: &Path, staged_path: &Path) -> std::io::
         }
         return Err(e);
     }
-    sync_parent_dir(path);
+    if let Err(e) = sync_parent_dir(path) {
+        let _ = fs::remove_file(&marker);
+        for (_, bak, _) in backed_up.into_iter().rev() {
+            let _ = fs::remove_file(&bak);
+        }
+        return Err(e);
+    }
 
     if let Err(e) = fs::rename(staged_path, path) {
         let _ = fs::remove_file(&marker);
@@ -2304,11 +2492,13 @@ fn backup_and_replace_sqlite_files(path: &Path, staged_path: &Path) -> std::io::
         return Err(e);
     }
 
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let _ = fs::remove_file(sqlite_sidecar_path(path, suffix));
+    let sidecars_ok = remove_sqlite_sidecars(path);
+    let synced = sync_parent_dir(path).is_ok();
+    if !sidecars_ok || !synced {
+        return Err(std::io::Error::other(
+            "failed to clear old sqlite sidecars after replacement",
+        ));
     }
-
-    sync_parent_dir(path);
     let _ = fs::remove_file(&marker);
     if !backed_up.is_empty() {
         let keep_stem = backup_base.file_name().and_then(|n| n.to_str());
@@ -2348,11 +2538,6 @@ impl UsageSqlCache {
         let _shared_lock = self.acquire_shared_op_lock()?;
         let ver = read_data_version(self.conn());
         Ok(ver.is_some() && ver != self.last_data_version)
-    }
-
-    pub fn open() -> rusqlite::Result<Self> {
-        let path = usage_cache_db_path();
-        Self::open_with_recovery(&path)
     }
 
     pub fn matches_path_identity(&self, path: &Path) -> bool {
@@ -2495,7 +2680,8 @@ impl UsageSqlCache {
         }
     }
 
-    pub fn open_with_recovery(path: &Path) -> rusqlite::Result<Self> {
+    #[cfg(test)]
+    fn open_with_recovery(path: &Path) -> rusqlite::Result<Self> {
         match Self::open_with_recovery_salvaged(path)? {
             OpenRecoveryOutcome::Opened(cache)
             | OpenRecoveryOutcome::OpenedWithOversized(cache, _, _) => Ok(cache),
@@ -2506,11 +2692,13 @@ impl UsageSqlCache {
         }
     }
 
-    pub fn reset_and_open(path: &Path) -> rusqlite::Result<Self> {
+    #[cfg(test)]
+    fn reset_and_open(path: &Path) -> rusqlite::Result<Self> {
         Self::reset_and_open_with_entries(path, &[])
     }
 
-    pub fn reset_and_open_with_entries(
+    #[cfg(test)]
+    fn reset_and_open_with_entries(
         path: &Path,
         entries: &[CachedFileEntry],
     ) -> rusqlite::Result<Self> {
@@ -2603,18 +2791,31 @@ impl UsageSqlCache {
                             }
                             PeerConflictDecision::Defer => {
                                 let source_exists = Path::new(&salv.key).exists();
-                                let merged =
-                                    merge_deferred_peer_entries(salv, slot.get(), source_exists);
-                                slot.insert(merged);
+                                if can_safely_merge_older_history(slot.get(), &salv, source_exists)
+                                {
+                                    let merged = merge_deferred_peer_entries(
+                                        salv,
+                                        slot.get(),
+                                        source_exists,
+                                        None,
+                                    );
+                                    slot.insert(merged);
+                                } else {
+                                    slot.insert(salv);
+                                }
                             }
                             PeerConflictDecision::MergeLocalOverDisk => {
                                 let source_exists = Path::new(&salv.key).exists();
-                                let merged = merge_deferred_peer_entries(
-                                    slot.get().clone(),
-                                    &salv,
-                                    source_exists,
-                                );
-                                slot.insert(merged);
+                                if can_safely_merge_older_history(&salv, slot.get(), source_exists)
+                                {
+                                    let merged = merge_deferred_peer_entries(
+                                        slot.get().clone(),
+                                        &salv,
+                                        source_exists,
+                                        None,
+                                    );
+                                    slot.insert(merged);
+                                }
                             }
                             PeerConflictDecision::LocalWins => {}
                         }
@@ -2883,11 +3084,15 @@ impl UsageSqlCache {
 
     pub fn load_all_entries_and_purge_corrupt(&mut self) -> rusqlite::Result<CacheLoadResult> {
         let _shared_lock = self.acquire_shared_op_lock()?;
-        self.conn().execute_batch("BEGIN DEFERRED")?;
-        let ver_snapshot = read_data_version(self.conn());
-        let scan_res = self.load_all_entries_inner_unlocked();
-        let _ = self.conn().execute_batch("COMMIT");
-        let (entries, bad_rowids, repaired_keys, hit_corrupt) = scan_res?;
+        let tx = self.conn().unchecked_transaction()?;
+        let ver_snapshot = read_data_version(&tx);
+        let (entries, bad_rowids, repaired_keys, hit_corrupt) =
+            self.load_all_entries_inner_unlocked()?;
+        if hit_corrupt {
+            let _ = tx.rollback();
+        } else {
+            tx.commit()?;
+        }
         if !hit_corrupt {
             self.last_data_version = ver_snapshot;
         }
@@ -3132,22 +3337,51 @@ impl UsageSqlCache {
         self.upsert_refs(&refs)
     }
 
-    pub fn upsert_keys(
-        &mut self,
-        keys: &[String],
-        entries: &HashMap<String, CachedFileEntry>,
-    ) -> rusqlite::Result<()> {
-        let refs: Vec<&CachedFileEntry> = keys.iter().filter_map(|k| entries.get(k)).collect();
-        self.upsert_refs(&refs)
-    }
-
     pub fn upsert_keys_checked(
         &mut self,
         keys: &[String],
         entries: &mut HashMap<String, CachedFileEntry>,
         known_disk_revs: &mut HashMap<String, Option<CacheRowRev>>,
     ) -> rusqlite::Result<UpsertCheckedResult> {
-        self.upsert_keys_checked_limited(keys, entries, known_disk_revs, MAX_DECODE_ITEMS)
+        self.upsert_keys_checked_limited(keys, entries, known_disk_revs, MAX_DECODE_ITEMS, None)
+    }
+
+    pub fn upsert_keys_checked_with_cutoff(
+        &mut self,
+        keys: &[String],
+        entries: &mut HashMap<String, CachedFileEntry>,
+        known_disk_revs: &mut HashMap<String, Option<CacheRowRev>>,
+        min_retention_ms: Option<i64>,
+    ) -> rusqlite::Result<UpsertCheckedResult> {
+        self.upsert_keys_checked_limited(
+            keys,
+            entries,
+            known_disk_revs,
+            MAX_DECODE_ITEMS,
+            min_retention_ms,
+        )
+    }
+
+    fn upsert_refreshed_entry(
+        ins_stmt: &mut rusqlite::Statement<'_>,
+        k: &str,
+        entry: CachedFileEntry,
+        max_items: usize,
+        refreshed: &mut Vec<(String, CachedFileEntry, CacheRowRev)>,
+        oversized: &mut Vec<String>,
+    ) -> rusqlite::Result<()> {
+        match execute_upsert_limited(ins_stmt, &entry, max_items) {
+            Ok(()) => {
+                let rev = entry.row_rev();
+                refreshed.push((k.to_string(), entry, rev));
+                Ok(())
+            }
+            Err(err) if is_too_big_error(&err) => {
+                oversized.push(k.to_string());
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn upsert_keys_checked_limited(
@@ -3156,6 +3390,7 @@ impl UsageSqlCache {
         entries: &mut HashMap<String, CachedFileEntry>,
         known_disk_revs: &mut HashMap<String, Option<CacheRowRev>>,
         max_items: usize,
+        min_retention_ms: Option<i64>,
     ) -> rusqlite::Result<UpsertCheckedResult> {
         if keys.is_empty() {
             return Ok(UpsertCheckedResult {
@@ -3221,22 +3456,15 @@ impl UsageSqlCache {
                                     {
                                         fresh.updated_at_ms =
                                             fresh.updated_at_ms.max(actual.0.saturating_add(1));
-                                        match execute_upsert_limited(
+                                        Self::upsert_refreshed_entry(
                                             &mut ins_stmt,
-                                            &fresh,
+                                            k,
+                                            fresh,
                                             max_items,
-                                        ) {
-                                            Ok(()) => {
-                                                let rev = fresh.row_rev();
-                                                refreshed.push((k.clone(), fresh, rev));
-                                                continue;
-                                            }
-                                            Err(err) if is_too_big_error(&err) => {
-                                                oversized.push(k.clone());
-                                                continue;
-                                            }
-                                            Err(err) => return Err(err),
-                                        }
+                                            &mut refreshed,
+                                            &mut oversized,
+                                        )?;
+                                        continue;
                                     }
                                     Some(RowDecodeOutcome::Repaired(_))
                                     | Some(RowDecodeOutcome::Unrecoverable)
@@ -3256,24 +3484,25 @@ impl UsageSqlCache {
                                     .optional()?
                                 {
                                     Some(RowDecodeOutcome::Clean(fresh)) => {
-                                        let merged =
-                                            merge_deferred_peer_entries(fresh, entry, false);
-                                        match execute_upsert_limited(
-                                            &mut ins_stmt,
-                                            &merged,
-                                            max_items,
-                                        ) {
-                                            Ok(()) => {
-                                                let rev = merged.row_rev();
-                                                refreshed.push((k.clone(), merged, rev));
-                                                continue;
-                                            }
-                                            Err(err) if is_too_big_error(&err) => {
-                                                oversized.push(k.clone());
-                                                continue;
-                                            }
-                                            Err(err) => return Err(err),
+                                        if can_safely_merge_older_history(entry, &fresh, false) {
+                                            let merged = merge_deferred_peer_entries(
+                                                fresh,
+                                                entry,
+                                                false,
+                                                min_retention_ms,
+                                            );
+                                            Self::upsert_refreshed_entry(
+                                                &mut ins_stmt,
+                                                k,
+                                                merged,
+                                                max_items,
+                                                &mut refreshed,
+                                                &mut oversized,
+                                            )?;
+                                        } else {
+                                            refreshed.push((k.clone(), fresh, actual.clone()));
                                         }
+                                        continue;
                                     }
                                     Some(RowDecodeOutcome::Repaired(_))
                                     | Some(RowDecodeOutcome::Unrecoverable)
@@ -3289,28 +3518,27 @@ impl UsageSqlCache {
                                     .optional()?
                                 {
                                     Some(RowDecodeOutcome::Clean(disk_wider)) => {
-                                        let mut merged = merge_deferred_peer_entries(
-                                            entry.clone(),
+                                        let source_exists = Path::new(k).exists();
+                                        if can_safely_merge_older_history(
                                             &disk_wider,
-                                            Path::new(k).exists(),
-                                        );
-                                        merged.updated_at_ms =
-                                            merged.updated_at_ms.max(actual.0.saturating_add(1));
-                                        match execute_upsert_limited(
-                                            &mut ins_stmt,
-                                            &merged,
-                                            max_items,
+                                            entry,
+                                            source_exists,
                                         ) {
-                                            Ok(()) => {
-                                                let rev = merged.row_rev();
-                                                refreshed.push((k.clone(), merged, rev));
-                                                continue;
-                                            }
-                                            Err(err) if is_too_big_error(&err) => {
-                                                oversized.push(k.clone());
-                                                continue;
-                                            }
-                                            Err(err) => return Err(err),
+                                            let merged = merge_deferred_peer_entries(
+                                                entry.clone(),
+                                                &disk_wider,
+                                                source_exists,
+                                                min_retention_ms,
+                                            );
+                                            Self::upsert_refreshed_entry(
+                                                &mut ins_stmt,
+                                                k,
+                                                merged,
+                                                max_items,
+                                                &mut refreshed,
+                                                &mut oversized,
+                                            )?;
+                                            continue;
                                         }
                                     }
                                     Some(RowDecodeOutcome::Repaired(_))
@@ -3407,7 +3635,8 @@ impl UsageSqlCache {
         Ok(())
     }
 
-    pub fn prune_expired(
+    #[cfg(test)]
+    fn prune_expired(
         &mut self,
         entries: &mut HashMap<String, CachedFileEntry>,
         retention_days: Option<u32>,
@@ -5807,8 +6036,8 @@ mod tests {
             .unwrap();
         let live_with_wal_fp = super::super::transcript::db_wal_fingerprint(&src_oc).unwrap();
         assert_eq!(
-            parse_wal_fingerprint(&live_with_wal_fp),
-            parse_wal_fingerprint(&same_ms_wal_fp)
+            parse_wal_fingerprint(&live_with_wal_fp).map(WalFingerprint::effective_time),
+            parse_wal_fingerprint(&same_ms_wal_fp).map(WalFingerprint::effective_time)
         );
         let local_live_wal = CachedFileEntry {
             key: oc_key.clone(),
@@ -6594,6 +6823,7 @@ mod tests {
                 &mut entries,
                 &mut revs,
                 3,
+                None,
             )
             .unwrap();
         assert_eq!(res.oversized_keys, vec![big_key]);
@@ -6771,7 +7001,8 @@ mod tests {
             records: vec![sample_record(1_794_000_000_000)],
             ..disk_wider.clone()
         };
-        let no_dup_mig = merge_deferred_peer_entries(migrated_placeholder, &disk_wider, false);
+        let no_dup_mig =
+            merge_deferred_peer_entries(migrated_placeholder, &disk_wider, false, None);
         assert_eq!(no_dup_mig.records.len(), 1);
 
         let overlap_newer = CachedFileEntry {
@@ -6782,7 +7013,7 @@ mod tests {
             ],
             ..disk_wider.clone()
         };
-        let no_dup_overlap = merge_deferred_peer_entries(overlap_newer, &disk_wider, true);
+        let no_dup_overlap = merge_deferred_peer_entries(overlap_newer, &disk_wider, true, None);
         assert_eq!(no_dup_overlap.records.len(), 3);
         assert_eq!(no_dup_overlap.scanned_since_ms, 1_795_050_000_000);
     }
@@ -6896,5 +7127,290 @@ mod tests {
         let disk = rebuilt.load_all_entries().unwrap();
         assert_eq!(disk.len(), 1);
         assert!(disk.contains_key(&ok_key));
+    }
+
+    #[test]
+    fn merge_local_over_disk_verifies_live_prefix_and_respects_retention_cutoff() {
+        let dir = TestTempDir::new("merge_verified_prefix");
+        let db_path = dir.path().join("usage-cache.db");
+        let live_path = dir.path().join("live.jsonl");
+        let prefix_bytes = b"{\"line\":\"old-history-record-1\"}\n";
+        fs::write(&live_path, prefix_bytes).unwrap();
+        let meta1 = fs::metadata(&live_path).unwrap();
+        let fp1 = super::super::transcript::file_identity_fingerprint(&meta1);
+        let read1 =
+            super::super::transcript::read_transcript_file(&live_path, &[], 0, None, |_| {
+                Vec::new()
+            })
+            .unwrap();
+        let key = live_path.to_string_lossy().into_owned();
+
+        let disk_wider = CachedFileEntry {
+            key: key.clone(),
+            provider: UsageProviderKind::Claude,
+            file_size: meta1.len(),
+            mtime_ms: 1_795_000_000_000,
+            next_offset: read1.next_offset,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: read1.guard_hash,
+            fingerprint: fp1.clone(),
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: vec![
+                sample_record(1_794_000_000_000),
+                sample_record(1_794_800_000_000),
+            ],
+            updated_at_ms: 1_795_000_000_000,
+        };
+
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&live_path)
+                .unwrap();
+            f.write_all(b"{\"line\":\"new-record-2\"}\n").unwrap();
+        }
+        let meta2 = fs::metadata(&live_path).unwrap();
+        let fp2 = super::super::transcript::file_identity_fingerprint(&meta2);
+        let read2 = super::super::transcript::read_transcript_file(
+            &live_path,
+            &[],
+            read1.next_offset,
+            read1.guard_hash,
+            |_| Vec::new(),
+        )
+        .unwrap();
+        let local_grown = CachedFileEntry {
+            file_size: meta2.len(),
+            mtime_ms: 1_795_100_000_000,
+            next_offset: read2.next_offset,
+            scanned_since_ms: 1_795_050_000_000,
+            guard_hash: read2.guard_hash,
+            fingerprint: fp2,
+            records: vec![sample_record(1_795_100_000_000)],
+            updated_at_ms: 1_795_100_000_000,
+            ..disk_wider.clone()
+        };
+
+        let mut cache = UsageSqlCache::open_at(&db_path).unwrap();
+        cache
+            .upsert_batch(std::slice::from_ref(&disk_wider))
+            .unwrap();
+        let mut mem_cut = HashMap::from([(key.clone(), local_grown.clone())]);
+        let mut revs_cut = HashMap::new();
+        let cutoff = 1_794_500_000_000i64;
+        let res_cut = cache
+            .upsert_keys_checked_with_cutoff(
+                std::slice::from_ref(&key),
+                &mut mem_cut,
+                &mut revs_cut,
+                Some(cutoff),
+            )
+            .unwrap();
+        assert_eq!(res_cut.refreshed_keys, vec![key.clone()]);
+        assert_eq!(mem_cut[&key].records.len(), 2);
+        assert!(
+            mem_cut[&key]
+                .records
+                .iter()
+                .all(|r| r.timestamp_ms >= cutoff)
+        );
+        assert_eq!(mem_cut[&key].scanned_since_ms, cutoff);
+
+        cache
+            .upsert_batch(std::slice::from_ref(&disk_wider))
+            .unwrap();
+        let mut mem_full = HashMap::from([(key.clone(), local_grown)]);
+        let mut revs_full = HashMap::new();
+        let res_full = cache
+            .upsert_keys_checked(std::slice::from_ref(&key), &mut mem_full, &mut revs_full)
+            .unwrap();
+        assert_eq!(res_full.refreshed_keys, vec![key.clone()]);
+        assert_eq!(mem_full[&key].records.len(), 3);
+        assert_eq!(mem_full[&key].scanned_since_ms, 0);
+
+        fs::write(
+            &live_path,
+            b"{\"line\":\"COMPLETELY-REPLACED-CONTENT-1234567890\"}\n",
+        )
+        .unwrap();
+        let meta3 = fs::metadata(&live_path).unwrap();
+        let fp3 = super::super::transcript::file_identity_fingerprint(&meta3);
+        let read3 =
+            super::super::transcript::read_transcript_file(&live_path, &[], 0, None, |_| {
+                Vec::new()
+            })
+            .unwrap();
+        let local_replaced = CachedFileEntry {
+            file_size: meta3.len(),
+            mtime_ms: 1_795_200_000_000,
+            next_offset: read3.next_offset,
+            scanned_since_ms: 1_795_050_000_000,
+            guard_hash: read3.guard_hash,
+            fingerprint: fp3,
+            records: vec![sample_record(1_795_200_000_000)],
+            updated_at_ms: 1_795_200_000_000,
+            ..disk_wider.clone()
+        };
+
+        cache
+            .upsert_batch(std::slice::from_ref(&disk_wider))
+            .unwrap();
+        let mut mem_rep = HashMap::from([(key.clone(), local_replaced)]);
+        let mut revs_rep = HashMap::new();
+        let res_rep = cache
+            .upsert_keys_checked(std::slice::from_ref(&key), &mut mem_rep, &mut revs_rep)
+            .unwrap();
+        assert!(res_rep.refreshed_keys.is_empty());
+        assert_eq!(mem_rep[&key].records.len(), 1);
+        assert_eq!(mem_rep[&key].records[0].timestamp_ms, 1_795_200_000_000);
+        assert_eq!(mem_rep[&key].scanned_since_ms, 1_795_050_000_000);
+        let on_disk = cache.load_all_entries().unwrap();
+        assert_eq!(on_disk[&key].records.len(), 1);
+        assert_eq!(on_disk[&key].scanned_since_ms, 1_795_050_000_000);
+    }
+
+    #[test]
+    fn recovery_keeps_marker_on_sidecar_unlink_failure_and_backup_restore_clears_orphan_wal() {
+        let dir = TestTempDir::new("sidecar_unlink_and_orphan_wal");
+        let db_path = dir.path().join("usage-cache.db");
+        let staged_path = sqlite_sidecar_path(&db_path, ".rebuild-999-0000.tmp");
+
+        let staged_entry = CachedFileEntry {
+            key: "/nonexistent/staged_ok.jsonl".into(),
+            provider: UsageProviderKind::Claude,
+            file_size: 100,
+            mtime_ms: 1_795_000_000_000,
+            next_offset: 100,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: vec![sample_record(1_795_000_000_000)],
+            updated_at_ms: 1_795_000_000_000,
+        };
+        {
+            let mut staged = UsageSqlCache::open_at(&staged_path).unwrap();
+            staged
+                .upsert_batch(std::slice::from_ref(&staged_entry))
+                .unwrap();
+            staged
+                .conn_mut()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                .unwrap();
+        }
+        let staged_id = staged_file_identity(&staged_path);
+        fs::write(&db_path, b"old-corrupt-db").unwrap();
+        let wal_dir = sqlite_sidecar_path(&db_path, "-wal");
+        fs::create_dir(&wal_dir).unwrap();
+
+        let marker = recovery_pending_marker_path(&db_path);
+        let staged_name = staged_path.file_name().unwrap().to_str().unwrap();
+        fs::write(&marker, format!("{staged_name}\n\n{staged_id}\n")).unwrap();
+
+        finalize_interrupted_recovery_locked(&db_path);
+        assert!(!staged_path.exists());
+        assert!(db_path.exists());
+        assert!(marker.exists());
+        assert!(UsageSqlCache::open_at(&db_path).is_err());
+
+        fs::remove_dir(&wal_dir).unwrap();
+        let reopened = UsageSqlCache::open_at(&db_path).unwrap();
+        assert!(!marker.exists());
+        let loaded = reopened.load_all_entries().unwrap();
+        assert!(loaded.contains_key(&staged_entry.key));
+        drop(reopened);
+
+        let db2 = dir.path().join("restore-orphan.db");
+        let bak2 = sqlite_sidecar_path(&db2, ".corrupt-0000000000000001-1-0000");
+        {
+            let mut bak_cache = UsageSqlCache::open_at(&bak2).unwrap();
+            bak_cache
+                .upsert_batch(std::slice::from_ref(&staged_entry))
+                .unwrap();
+            bak_cache
+                .conn_mut()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                .unwrap();
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let _ = fs::remove_file(sqlite_sidecar_path(&bak2, suffix));
+        }
+        let orphan_wal = sqlite_sidecar_path(&db2, "-wal");
+        fs::write(&orphan_wal, b"stale-incompatible-wal-garbage-bytes").unwrap();
+        let marker2 = recovery_pending_marker_path(&db2);
+        let bak2_name = bak2.file_name().unwrap().to_str().unwrap();
+        fs::write(&marker2, format!("missing.tmp\n{bak2_name}\nu:0:0\n")).unwrap();
+
+        let restored = UsageSqlCache::open_at(&db2).unwrap();
+        assert!(!marker2.exists());
+        let loaded2 = restored.load_all_entries().unwrap();
+        assert!(loaded2.contains_key(&staged_entry.key));
+    }
+
+    #[test]
+    fn retention_cutoff_guards_nonpositive_and_busy_wal_db_resolves_without_livelock() {
+        assert_eq!(retention_cutoff_ms(Some(u32::MAX), 1_700_000_000_000), None);
+        assert_eq!(retention_cutoff_ms(Some(10), DAY_MS), None);
+        assert!(retention_cutoff_ms(Some(7), 1_700_000_000_000).is_some());
+
+        #[cfg(unix)]
+        {
+            let dir = TestTempDir::new("busy_wal_occ");
+            let provider_db = dir.path().join("busy.db");
+            fs::write(&provider_db, b"v1").unwrap();
+            let t1 = std::time::UNIX_EPOCH + Duration::from_millis(1_795_000_001_000);
+            let t2 = std::time::UNIX_EPOCH + Duration::from_millis(1_795_000_002_000);
+            let t3 = std::time::UNIX_EPOCH + Duration::from_millis(1_795_000_003_000);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&provider_db)
+                .unwrap()
+                .set_modified(t1)
+                .unwrap();
+            let fp1 = super::super::transcript::db_wal_fingerprint(&provider_db).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&provider_db)
+                .unwrap()
+                .set_modified(t2)
+                .unwrap();
+            let fp2 = super::super::transcript::db_wal_fingerprint(&provider_db).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&provider_db)
+                .unwrap()
+                .set_modified(t3)
+                .unwrap();
+
+            let key = provider_db.to_string_lossy().into_owned();
+            let local_entry = CachedFileEntry {
+                key,
+                provider: UsageProviderKind::OpenCode,
+                file_size: 2,
+                mtime_ms: 1_795_000_002_000,
+                next_offset: 2,
+                scanned_since_ms: 0,
+                oversized_lines: 0,
+                guard_hash: None,
+                fingerprint: Some(fp2),
+                codex_state: None,
+                pi_state: None,
+                ag_unit: None,
+                records: Vec::new(),
+                updated_at_ms: 1_795_000_002_000,
+            };
+            let disk_rev: CacheRowRev = (1_795_000_001_000, 2, 1_795_000_001_000, 2, 0, Some(fp1));
+            assert_eq!(
+                compare_peer_conflict("opencode", &disk_rev, &local_entry),
+                PeerConflictDecision::LocalWins
+            );
+        }
     }
 }

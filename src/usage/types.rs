@@ -281,7 +281,7 @@ pub struct CategoryCost {
     pub unsplit: f64,
 }
 
-fn saturating_add_f64(acc: &mut f64, delta: f64) {
+pub(crate) fn saturating_add_f64(acc: &mut f64, delta: f64) {
     if !delta.is_finite() {
         return;
     }

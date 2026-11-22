@@ -13,7 +13,7 @@ use super::types::{
     CategoryCost, ChartResolution, CostQuality, DailyTotals, HourlyTotals, MergedUsage,
     ModelTotals, PeriodProviderValue, ProjectTotals, ProviderTotals, SpeedCost,
     UNASSIGNED_PROJECT_KEY, UsageBucket, UsageProviderKind, UsageRecord, UsageSpeed,
-    UsageTokenTotals, UsageWindow,
+    UsageTokenTotals, UsageWindow, saturating_add_f64,
 };
 use super::{FxHashMap, FxHashSet};
 
@@ -90,14 +90,6 @@ pub fn resolve_model_aliases(aliases: &BTreeMap<String, String>) -> HashMap<Stri
 
 fn valid_reported_cost(cost: Option<f64>) -> Option<f64> {
     cost.filter(|v| v.is_finite() && (0.0..=super::pricing::MAX_REPORTED_COST_USD).contains(v))
-}
-
-fn saturating_add_usd(acc: &mut f64, delta: f64) {
-    if !delta.is_finite() {
-        return;
-    }
-    let next = *acc + delta;
-    *acc = if next.is_finite() { next } else { f64::MAX };
 }
 
 const NONE_IDX: u32 = u32::MAX;
@@ -316,24 +308,42 @@ pub fn aggregate_records(
         (cmin, cmax)
     };
 
-    let dedupe_min_ms = coarse_min_ms.saturating_sub(crate::usage::format::DAY_MS);
-    let dedupe_max_ms = coarse_max_ms.saturating_add(crate::usage::format::DAY_MS);
-
+    let has_bounds = coarse_min_ms != i64::MIN || coarse_max_ms != i64::MAX;
     let mut in_win_total = 0usize;
     let mut in_win_dedupe = 0usize;
+    let mut any_out_of_win_keyed = false;
     for raw in records {
+        let in_coarse = raw.timestamp_ms >= coarse_min_ms && raw.timestamp_ms < coarse_max_ms;
         if raw.dedupe_key.is_some() {
-            if raw.timestamp_ms >= dedupe_min_ms && raw.timestamp_ms < dedupe_max_ms {
+            if in_coarse {
                 in_win_total += 1;
                 in_win_dedupe += 1;
+            } else {
+                any_out_of_win_keyed = true;
             }
-        } else if raw.timestamp_ms >= coarse_min_ms && raw.timestamp_ms < coarse_max_ms {
+        } else if in_coarse {
             in_win_total += 1;
         }
     }
     if in_win_total == 0 {
         return Vec::new();
     }
+
+    let in_window_keys: Option<FxHashSet<(UsageProviderKind, &str)>> =
+        if has_bounds && any_out_of_win_keyed && in_win_dedupe > 0 {
+            let mut set = FxHashSet::with_capacity_and_hasher(in_win_dedupe, Default::default());
+            for raw in records {
+                if raw.timestamp_ms >= coarse_min_ms
+                    && raw.timestamp_ms < coarse_max_ms
+                    && let Some(ref key) = raw.dedupe_key
+                {
+                    set.insert((raw.provider, key.as_ref()));
+                }
+            }
+            Some(set)
+        } else {
+            None
+        };
 
     let mut buckets: FxHashMap<BucketKey, MutableBucket> = FxHashMap::with_capacity_and_hasher(
         (in_win_total / 8).clamp(16, 16384),
@@ -420,8 +430,14 @@ pub fn aggregate_records(
     };
 
     for raw in records {
-        let non_dedup_period = if raw.dedupe_key.is_some() {
-            if raw.timestamp_ms < dedupe_min_ms || raw.timestamp_ms >= dedupe_max_ms {
+        let non_dedup_period = if let Some(ref key) = raw.dedupe_key {
+            if in_win_dedupe == 0 {
+                continue;
+            }
+            if let Some(ref active_keys) = in_window_keys
+                && (raw.timestamp_ms < coarse_min_ms || raw.timestamp_ms >= coarse_max_ms)
+                && !active_keys.contains(&(raw.provider, key.as_ref()))
+            {
                 continue;
             }
             None
@@ -735,22 +751,22 @@ fn accumulate_into_buckets<'a>(
     });
 
     bucket.totals.add_assign(rec.totals);
-    saturating_add_usd(&mut bucket.cost_usd, priced.cost_usd);
-    saturating_add_usd(&mut bucket.cache_savings_usd, savings);
+    saturating_add_f64(&mut bucket.cost_usd, priced.cost_usd);
+    saturating_add_f64(&mut bucket.cache_savings_usd, savings);
     match priced.category_cost_usd {
         Some(cat) => bucket.category_cost.add_assign(cat),
-        None => saturating_add_usd(&mut bucket.category_cost.unsplit, priced.cost_usd),
+        None => saturating_add_f64(&mut bucket.category_cost.unsplit, priced.cost_usd),
     }
     match rec.speed {
         UsageSpeed::Standard => {
-            saturating_add_usd(&mut bucket.speed_cost.standard, priced.cost_usd)
+            saturating_add_f64(&mut bucket.speed_cost.standard, priced.cost_usd)
         }
-        UsageSpeed::Fast => saturating_add_usd(&mut bucket.speed_cost.fast, priced.cost_usd),
+        UsageSpeed::Fast => saturating_add_f64(&mut bucket.speed_cost.fast, priced.cost_usd),
         UsageSpeed::Ultrafast => {
-            saturating_add_usd(&mut bucket.speed_cost.ultrafast, priced.cost_usd)
+            saturating_add_f64(&mut bucket.speed_cost.ultrafast, priced.cost_usd)
         }
     }
-    saturating_add_usd(&mut bucket.speed_cost.premium, priced.speed_premium_usd);
+    saturating_add_f64(&mut bucket.speed_cost.premium, priced.speed_premium_usd);
 
     bucket.records += 1;
     match priced.cost_source {
@@ -825,12 +841,12 @@ where
         }
         let b_tokens = bucket.totals.total_tokens();
         totals.add_assign(bucket.totals);
-        saturating_add_usd(&mut cost_usd, bucket.cost_usd);
+        saturating_add_f64(&mut cost_usd, bucket.cost_usd);
         records += bucket.records;
         category_cost.add_assign(bucket.category_cost);
         speed_cost.add_assign(bucket.speed_cost);
 
-        saturating_add_usd(
+        saturating_add_f64(
             &mut cost_quality.cache_savings_usd,
             bucket.cache_savings_usd,
         );
@@ -850,7 +866,7 @@ where
                 records: 0,
                 sessions: FxHashSet::default(),
             });
-        saturating_add_usd(&mut prov.cost_usd, bucket.cost_usd);
+        saturating_add_f64(&mut prov.cost_usd, bucket.cost_usd);
         prov.total_tokens = prov.total_tokens.saturating_add(b_tokens);
         prov.records += bucket.records;
         for s in &bucket.sessions {
@@ -868,7 +884,7 @@ where
                 unpriced_records: 0,
                 unpriced_tokens: 0,
             });
-        m_acc.cost_usd += bucket.cost_usd;
+        saturating_add_f64(&mut m_acc.cost_usd, bucket.cost_usd);
         m_acc.tokens.add_assign(bucket.totals);
         m_acc.records += bucket.records;
         m_acc.unpriced_records += bucket.unpriced_records;
@@ -888,7 +904,7 @@ where
             sessions: FxHashSet::default(),
             provider_tokens: FxHashMap::default(),
         });
-        p_acc.cost_usd += bucket.cost_usd;
+        saturating_add_f64(&mut p_acc.cost_usd, bucket.cost_usd);
         p_acc.tokens.add_assign(bucket.totals);
         p_acc.records += bucket.records;
         for s in &bucket.sessions {
@@ -900,20 +916,20 @@ where
         let d_entry = by_day
             .entry(bucket.day.as_str())
             .or_insert_with(|| (0.0, 0, BTreeMap::new()));
-        d_entry.0 += bucket.cost_usd;
+        saturating_add_f64(&mut d_entry.0, bucket.cost_usd);
         d_entry.1 = d_entry.1.saturating_add(b_tokens);
         let d_prov = d_entry.2.entry(bucket.provider).or_default();
-        d_prov.cost_usd += bucket.cost_usd;
+        saturating_add_f64(&mut d_prov.cost_usd, bucket.cost_usd);
         d_prov.total_tokens = d_prov.total_tokens.saturating_add(b_tokens);
 
         if let Some(hour_ms) = bucket.hour_start_ms {
             let h_entry = by_hour
                 .entry(hour_ms)
                 .or_insert_with(|| (0.0, 0, BTreeMap::new()));
-            h_entry.0 += bucket.cost_usd;
+            saturating_add_f64(&mut h_entry.0, bucket.cost_usd);
             h_entry.1 = h_entry.1.saturating_add(b_tokens);
             let h_prov = h_entry.2.entry(bucket.provider).or_default();
-            h_prov.cost_usd += bucket.cost_usd;
+            saturating_add_f64(&mut h_prov.cost_usd, bucket.cost_usd);
             h_prov.total_tokens = h_prov.total_tokens.saturating_add(b_tokens);
         }
     }
@@ -1799,12 +1815,107 @@ mod tests {
         assert_eq!(m_ab.cost_quality.provider_reported_records, 1);
         assert_eq!(m_ba.cost_quality.provider_reported_records, 1);
 
-        let huge_a = UsageRecord {
+        let huge_rates = RateTable::parse_litellm_json(&serde_json::json!({
+            "custom/ovf-model": {
+                "input_cost_per_token": 1e304,
+                "output_cost_per_token": 1e304
+            }
+        }));
+        let huge_rec = UsageRecord {
             provider: UsageProviderKind::Claude,
             timestamp_ms: now_ms - 2_000,
-            model: "claude-sonnet-4-6".into(),
+            model: "ovf-model".into(),
             rate_model: None,
             session_id: "s-ovf".into(),
+            project: Some("/tmp/ovf-proj".into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 10_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+        let b_huge = aggregate_records(
+            &[huge_rec.clone(), huge_rec],
+            &window,
+            &huge_rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
+        let m_huge = merge_buckets(&b_huge, &BTreeSet::new(), |_| true);
+        assert!(m_huge.cost_usd.is_finite() && m_huge.cost_usd == f64::MAX);
+        assert!(m_huge.providers[0].cost_usd.is_finite());
+        assert!(m_huge.models[0].cost_usd.is_finite());
+        assert!(m_huge.projects[0].cost_usd.is_finite());
+        assert!(m_huge.daily.iter().all(|d| d.cost_usd.is_finite()));
+
+        let bucket_ovf = UsageBucket {
+            provider: UsageProviderKind::Claude,
+            day: "2026-11-20".into(),
+            hour_start_ms: Some(now_ms - 3_600_000),
+            model: "ovf-model".into(),
+            project: Some("ovf-proj".into()),
+            totals: UsageTokenTotals::default(),
+            cost_usd: 1e308,
+            cache_savings_usd: 1e308,
+            category_cost: CategoryCost {
+                input: 1e308,
+                ..CategoryCost::default()
+            },
+            speed_cost: SpeedCost {
+                standard: 1e308,
+                ..SpeedCost::default()
+            },
+            records: 1,
+            unpriced_records: 0,
+            unpriced_tokens: 0,
+            provider_reported_records: 0,
+            sessions: vec!["s1".into()],
+        };
+        let m_pair = merge_buckets(&[bucket_ovf.clone(), bucket_ovf], &BTreeSet::new(), |_| {
+            true
+        });
+        assert!(m_pair.cost_usd.is_finite() && m_pair.cost_usd == f64::MAX);
+        assert!(m_pair.cost_quality.cache_savings_usd.is_finite());
+        assert!(m_pair.category_cost.input.is_finite());
+        assert!(m_pair.speed_cost.standard.is_finite());
+        assert!(m_pair.providers[0].cost_usd.is_finite());
+        assert!(m_pair.models[0].cost_usd.is_finite());
+        assert!(m_pair.projects[0].cost_usd.is_finite());
+        assert!(m_pair.daily[0].cost_usd.is_finite());
+        assert!(m_pair.hourly[0].cost_usd.is_finite());
+        assert_eq!(crate::usage::format::format_usd(f64::INFINITY), "$∞");
+    }
+
+    #[test]
+    fn opencode_duplicates_more_than_48h_apart_respect_final_day() {
+        let day1_ms = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 15, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let day4_ms = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 18, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let now_ms = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 20, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let rates = RateTable::built_in_fallback();
+        let mut resolver = ProjectRootResolver::pure();
+
+        let rec_day1 = UsageRecord {
+            provider: UsageProviderKind::OpenCode,
+            timestamp_ms: day1_ms,
+            model: "claude-sonnet-4-6".into(),
+            rate_model: None,
+            session_id: "oc-far".into(),
             project: None,
             totals: UsageTokenTotals {
                 uncached_input_tokens: 1_000,
@@ -1814,21 +1925,76 @@ mod tests {
                 reasoning_tokens: 0,
             },
             cache_creation_1h_tokens: 0,
-            reported_cost_usd: Some(1e308),
+            reported_cost_usd: None,
             speed: UsageSpeed::Standard,
-            dedupe_key: None,
+            dedupe_key: Some("opencode:msg-far-apart".into()),
         };
-        let b_huge = aggregate_records(
-            &[huge_a.clone(), huge_a],
-            &window,
-            &rates,
+        let rec_day4 = UsageRecord {
+            timestamp_ms: day4_ms,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 4_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 400,
+                reasoning_tokens: 0,
+            },
+            ..rec_day1.clone()
+        };
+        let recs = [rec_day1, rec_day4];
+
+        let day1_str = crate::usage::format::local_day_string(day1_ms);
+        let day4_str = crate::usage::format::local_day_string(day4_ms);
+        let win_day1 = make_window(
+            WindowPreset::Custom,
+            now_ms,
             None,
-            &HashMap::new(),
-            &mut resolver,
+            Some(&day1_str),
+            Some(&day1_str),
         );
-        let m_huge = merge_buckets(&b_huge, &BTreeSet::new(), |_| true);
-        assert!(m_huge.cost_usd.is_finite());
-        assert!(m_huge.cost_usd > 0.0);
-        assert_eq!(crate::usage::format::format_usd(f64::INFINITY), "$∞");
+        let win_day4 = make_window(
+            WindowPreset::Custom,
+            now_ms,
+            None,
+            Some(&day4_str),
+            Some(&day4_str),
+        );
+        let win_7d = make_window(WindowPreset::Days7, now_ms, None, None, None);
+
+        let m_day1 = merge_buckets(
+            &aggregate_records(
+                &recs,
+                &win_day1,
+                &rates,
+                None,
+                &HashMap::new(),
+                &mut resolver,
+            ),
+            &BTreeSet::new(),
+            |_| true,
+        );
+        let m_day4 = merge_buckets(
+            &aggregate_records(
+                &recs,
+                &win_day4,
+                &rates,
+                None,
+                &HashMap::new(),
+                &mut resolver,
+            ),
+            &BTreeSet::new(),
+            |_| true,
+        );
+        let m_7d = merge_buckets(
+            &aggregate_records(&recs, &win_7d, &rates, None, &HashMap::new(), &mut resolver),
+            &BTreeSet::new(),
+            |_| true,
+        );
+
+        assert_eq!(m_day1.records, 0);
+        assert_eq!(m_day1.total_tokens, 0);
+        assert_eq!(m_day4.records, 1);
+        assert_eq!(m_day4.total_tokens, 4_400);
+        assert_eq!(m_7d.records, 1);
+        assert_eq!(m_7d.total_tokens, 4_400);
     }
 }

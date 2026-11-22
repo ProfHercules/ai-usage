@@ -307,7 +307,7 @@ impl UsageApp {
     fn mutate_view_setting(
         &mut self,
         caller_recomputes: bool,
-        mut apply: impl FnMut(&mut AppSettings),
+        apply: impl FnOnce(&mut AppSettings),
     ) -> bool {
         let saved = self
             .try_update_settings_inner(caller_recomputes, |s| {
@@ -958,6 +958,7 @@ impl UsageApp {
             s.custom_until_day = Some(until_day.clone());
             s.window = WindowPreset::Custom;
         }) {
+            self.settings_save_error = None;
             self.custom_range_form.error = Some(
                 "Could not save settings.json — check file permissions and retry.".to_string(),
             );
