@@ -205,20 +205,39 @@ impl UsageApp {
         self.pending_query_gen > self.applied_query_gen
     }
 
-    pub(super) fn save_settings_if_live(&self) -> bool {
+    pub(super) fn update_settings_if_live(&mut self, apply: impl FnOnce(&mut AppSettings)) -> bool {
         if !self.demo_mode && !rune::tooling::is_headless() {
-            self.settings.save()
+            let prev_auto_refresh = self.settings.auto_refresh;
+            let prev_retention = self.settings.retention_days;
+            let prev_menu_bar_only = self.settings.menu_bar_only;
+            let saved = self.settings.update_and_save(apply);
+            if saved {
+                if (self.settings.auto_refresh != prev_auto_refresh
+                    || self.settings.retention_days != prev_retention)
+                    && let Some(ref scanner) = self.scanner
+                {
+                    scanner.configure(self.settings.auto_refresh, self.settings.retention_days);
+                }
+                if self.settings.menu_bar_only != prev_menu_bar_only {
+                    if let Some(ref handle) = self.app_handle {
+                        handle.set_dock_icon(!self.settings.menu_bar_only);
+                    }
+                    MacTrayController::apply_activation_policy(
+                        self.settings.menu_bar_only,
+                        crate::APP_ICON_PNG,
+                    );
+                }
+            }
+            saved
         } else {
+            apply(&mut self.settings);
             true
         }
     }
 
-    pub(super) fn update_settings_if_live(&mut self, apply: impl FnOnce(&mut AppSettings)) -> bool {
-        if !self.demo_mode && !rune::tooling::is_headless() {
-            self.settings.update_and_save(apply)
-        } else {
+    fn mutate_view_setting(&mut self, mut apply: impl FnMut(&mut AppSettings)) {
+        if !self.update_settings_if_live(&mut apply) {
             apply(&mut self.settings);
-            true
         }
     }
 
@@ -246,8 +265,9 @@ impl UsageApp {
             maximized: p.maximized,
         };
         if self.settings.window_placement != Some(saved) {
-            self.settings.window_placement = Some(saved);
-            self.save_settings_if_live();
+            self.update_settings_if_live(|settings| {
+                settings.window_placement = Some(saved);
+            });
         }
     }
 
@@ -834,14 +854,14 @@ impl UsageApp {
                 .open_with(&self.view.window.since_day, &self.view.window.until_day);
             return;
         }
-        self.settings.window = preset;
-        if !self.demo_mode {
-            self.save_settings_if_live();
-        } else if preset == WindowPreset::Days7 {
-            self.view.window = demo_window();
-        } else {
-            let now_ms = self.reference_now_ms();
-            self.rebuild_demo_window(now_ms);
+        self.mutate_view_setting(|s| s.window = preset);
+        if self.demo_mode {
+            if preset == WindowPreset::Days7 {
+                self.view.window = demo_window();
+            } else {
+                let now_ms = self.reference_now_ms();
+                self.rebuild_demo_window(now_ms);
+            }
         }
         self.main_chart_hover = None;
         self.recompute();
@@ -849,12 +869,13 @@ impl UsageApp {
     }
 
     pub fn apply_custom_range(&mut self, since_day: String, until_day: String) {
-        self.settings.custom_since_day = Some(since_day);
-        self.settings.custom_until_day = Some(until_day);
-        self.settings.window = WindowPreset::Custom;
+        self.mutate_view_setting(|s| {
+            s.custom_since_day = Some(since_day.clone());
+            s.custom_until_day = Some(until_day.clone());
+            s.window = WindowPreset::Custom;
+        });
         self.custom_range_form.open = false;
         self.custom_range_form.error = None;
-        self.save_settings_if_live();
         if self.demo_mode {
             let now_ms = self.reference_now_ms();
             self.rebuild_demo_window(now_ms);
@@ -878,8 +899,8 @@ impl UsageApp {
         }
     }
 
-    fn commit_project_selection(&mut self) {
-        self.save_settings_if_live();
+    fn commit_project_selection(&mut self, next_selected: BTreeSet<String>) {
+        self.mutate_view_setting(|s| s.selected_projects = next_selected.clone());
         self.main_chart_hover = None;
         if !self.demo_mode {
             self.remerge_current_buckets();
@@ -890,75 +911,74 @@ impl UsageApp {
     }
 
     pub fn toggle_project(&mut self, project_key: String) {
-        if !self.settings.selected_projects.remove(&project_key) {
-            self.settings.selected_projects.insert(project_key);
+        let mut next = self.settings.selected_projects.clone();
+        if !next.remove(&project_key) {
+            next.insert(project_key);
         }
-        self.commit_project_selection();
+        self.commit_project_selection(next);
     }
 
     pub fn solo_project(&mut self, project_key: String) {
-        self.settings.selected_projects.clear();
-        self.settings.selected_projects.insert(project_key);
+        let mut next = BTreeSet::new();
+        next.insert(project_key);
         self.project_picker.close();
-        self.commit_project_selection();
+        self.commit_project_selection(next);
     }
 
     pub fn select_projects_many(&mut self, keys: Vec<String>) {
+        let mut next = self.settings.selected_projects.clone();
         for key in keys {
-            self.settings.selected_projects.insert(key);
+            next.insert(key);
         }
-        self.commit_project_selection();
+        self.commit_project_selection(next);
     }
 
     pub fn clear_projects(&mut self) {
         if self.settings.selected_projects.is_empty() {
             return;
         }
-        self.settings.selected_projects.clear();
-        self.commit_project_selection();
+        self.commit_project_selection(BTreeSet::new());
     }
 
     pub fn select_breakdown(&mut self, mode: BreakdownMode) {
         if self.settings.breakdown != mode {
-            self.settings.breakdown = mode;
-            self.save_settings_if_live();
+            self.mutate_view_setting(|s| s.breakdown = mode);
         }
     }
 
     pub fn select_tray_display(&mut self, mode: TrayDisplayMode) {
-        self.settings.tray_display = mode;
         self.env_menu_open = false;
-        self.save_settings_if_live();
+        self.mutate_view_setting(|s| s.tray_display = mode);
         self.sync_tray();
     }
 
     pub fn select_auto_refresh(&mut self, interval: AutoRefreshInterval) {
-        self.settings.auto_refresh = interval;
         self.env_menu_open = false;
-        self.save_settings_if_live();
+        self.mutate_view_setting(|s| s.auto_refresh = interval);
         if let Some(ref scanner) = self.scanner {
-            scanner.configure(interval, self.settings.retention_days);
+            scanner.configure(self.settings.auto_refresh, self.settings.retention_days);
         }
         self.sync_tray();
     }
 
     pub fn set_menu_bar_only(&mut self, menu_bar_only: bool) {
-        self.settings.menu_bar_only = menu_bar_only;
         self.env_menu_open = false;
-        self.save_settings_if_live();
+        self.mutate_view_setting(|s| s.menu_bar_only = menu_bar_only);
         if !self.demo_mode && !rune::tooling::is_headless() {
             if let Some(ref handle) = self.app_handle {
-                handle.set_dock_icon(!menu_bar_only);
+                handle.set_dock_icon(!self.settings.menu_bar_only);
             }
-            MacTrayController::apply_activation_policy(menu_bar_only, crate::APP_ICON_PNG);
+            MacTrayController::apply_activation_policy(
+                self.settings.menu_bar_only,
+                crate::APP_ICON_PNG,
+            );
         }
         self.sync_tray();
     }
 
     pub fn set_zoom(&mut self, scale: f32) {
         let clamped = (scale.clamp(0.85, 1.60) * 100.0).round() / 100.0;
-        self.settings.ui_scale = clamped;
-        self.save_settings_if_live();
+        self.mutate_view_setting(|s| s.ui_scale = clamped);
     }
 
     pub fn adjust_zoom(&mut self, delta: f32) {
@@ -966,29 +986,27 @@ impl UsageApp {
     }
 
     pub fn select_metric(&mut self, metric: UsageMetric) {
-        self.settings.metric = metric;
-        self.save_settings_if_live();
+        self.mutate_view_setting(|s| s.metric = metric);
         self.sync_tray();
     }
 
     pub fn select_chart_mode(&mut self, mode: ChartMode) {
-        self.settings.chart_mode = mode;
-        self.save_settings_if_live();
+        self.mutate_view_setting(|s| s.chart_mode = mode);
         self.sync_popover(false);
     }
 
     pub fn select_theme(&mut self, theme: ThemePreset) {
-        self.settings.theme = theme;
         self.theme_menu_open = false;
-        self.save_settings_if_live();
+        self.mutate_view_setting(|s| s.theme = theme);
         self.sync_popover(false);
     }
 
     pub fn toggle_provider(&mut self, provider: UsageProviderKind) {
-        if !self.settings.hidden_providers.remove(&provider) {
-            self.settings.hidden_providers.insert(provider);
+        let mut next = self.settings.hidden_providers.clone();
+        if !next.remove(&provider) {
+            next.insert(provider);
         }
-        self.save_settings_if_live();
+        self.mutate_view_setting(|s| s.hidden_providers = next.clone());
         if !self.demo_mode {
             self.remerge_current_buckets();
         }

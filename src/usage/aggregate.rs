@@ -1325,7 +1325,7 @@ mod tests {
             .unwrap()
             .cost_usd;
         assert!((claude_cost - 100.0).abs() < 1e-9);
-        assert!((codex_cost - 5.0).abs() < 1e-9);
+        assert!((codex_cost - 10.0).abs() < 1e-9);
     }
 
     #[test]

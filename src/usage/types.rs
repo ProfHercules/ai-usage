@@ -74,7 +74,7 @@ pub enum UsageSpeed {
     Ultrafast,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct UsageTokenTotals {
     pub uncached_input_tokens: u64,
     pub cached_input_tokens: u64,

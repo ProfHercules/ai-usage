@@ -80,6 +80,50 @@ pub struct PricedUsage {
     pub speed_premium_usd: f64,
 }
 
+fn scale_rate_field(ov_std: f64, base_std: f64, base_val: f64) -> f64 {
+    if base_std > 0.0 {
+        let scaled = ov_std * (base_val / base_std);
+        if scaled.is_finite() && scaled >= 0.0 {
+            return scaled;
+        }
+    }
+    ov_std
+}
+
+fn scale_override_token_rates(
+    base_std: TokenRates,
+    base_target: TokenRates,
+    ov_std: TokenRates,
+) -> TokenRates {
+    TokenRates {
+        input_cost_per_token: scale_rate_field(
+            ov_std.input_cost_per_token,
+            base_std.input_cost_per_token,
+            base_target.input_cost_per_token,
+        ),
+        output_cost_per_token: scale_rate_field(
+            ov_std.output_cost_per_token,
+            base_std.output_cost_per_token,
+            base_target.output_cost_per_token,
+        ),
+        cache_read_cost_per_token: scale_rate_field(
+            ov_std.cache_read_cost_per_token,
+            base_std.cache_read_cost_per_token,
+            base_target.cache_read_cost_per_token,
+        ),
+        cache_creation_cost_per_token: scale_rate_field(
+            ov_std.cache_creation_cost_per_token,
+            base_std.cache_creation_cost_per_token,
+            base_target.cache_creation_cost_per_token,
+        ),
+        cache_creation_1h_cost_per_token: scale_rate_field(
+            ov_std.cache_creation_1h_cost_per_token,
+            base_std.cache_creation_1h_cost_per_token,
+            base_target.cache_creation_1h_cost_per_token,
+        ),
+    }
+}
+
 impl RateTable {
     pub fn from_overrides(overrides: &BTreeMap<String, ModelPriceOverride>) -> Self {
         Self::from_overrides_with_base(overrides, &Self::default())
@@ -95,7 +139,12 @@ impl RateTable {
             if key.is_empty() || !prices.is_valid() {
                 continue;
             }
-            let base_std = base.lookup(&key).map(|r| r.speeds.standard);
+            let ag_key = crate::usage::providers::antigravity::antigravity_rate_model(&key);
+            let base_rate = base
+                .lookup(&key)
+                .or_else(|| base.lookup(&ag_key))
+                .or_else(|| base.lookup(bare_model_name(&key)));
+            let base_std = base_rate.map(|r| r.speeds.standard);
             let input_per_tok = prices.input_per_million / 1_000_000.0;
             let cache_read = match prices.cache_read_per_million {
                 Some(v) => v / 1_000_000.0,
@@ -108,7 +157,18 @@ impl RateTable {
             let (cache_write, cache_write_1h) = match prices.cache_write_per_million {
                 Some(v) => {
                     let rate = v / 1_000_000.0;
-                    (rate, rate)
+                    let rate_1h = base_std
+                        .filter(|b| {
+                            b.cache_creation_cost_per_token > 0.0
+                                && b.cache_creation_1h_cost_per_token > 0.0
+                        })
+                        .map(|b| {
+                            rate * (b.cache_creation_1h_cost_per_token
+                                / b.cache_creation_cost_per_token)
+                        })
+                        .filter(|x| x.is_finite() && *x >= 0.0)
+                        .unwrap_or(rate);
+                    (rate, rate_1h)
                 }
                 None => base_std
                     .filter(|b| b.input_cost_per_token > 0.0)
@@ -139,15 +199,51 @@ impl RateTable {
                 cache_creation_cost_per_token: cache_write,
                 cache_creation_1h_cost_per_token: cache_write_1h,
             };
+            let (fast, ultrafast, context_tiers) =
+                match base_rate {
+                    Some(br) => {
+                        let b_std = br.speeds.standard;
+                        let fast = br
+                            .speeds
+                            .fast
+                            .map(|t| scale_override_token_rates(b_std, t, standard));
+                        let ultrafast = br
+                            .speeds
+                            .ultrafast
+                            .map(|t| scale_override_token_rates(b_std, t, standard));
+                        let tiers =
+                            br.context_tiers
+                                .iter()
+                                .map(|tier| ContextTier {
+                                    threshold_tokens: tier.threshold_tokens,
+                                    rate: SpeedRates {
+                                        standard: scale_override_token_rates(
+                                            b_std,
+                                            tier.rate.standard,
+                                            standard,
+                                        ),
+                                        fast: tier.rate.fast.map(|t| {
+                                            scale_override_token_rates(b_std, t, standard)
+                                        }),
+                                        ultrafast: tier.rate.ultrafast.map(|t| {
+                                            scale_override_token_rates(b_std, t, standard)
+                                        }),
+                                    },
+                                })
+                                .collect();
+                        (fast, ultrafast, tiers)
+                    }
+                    None => (None, None, Vec::new()),
+                };
             entries.insert(
                 key,
                 ModelRate {
                     speeds: SpeedRates {
                         standard,
-                        fast: None,
-                        ultrafast: None,
+                        fast,
+                        ultrafast,
                     },
-                    context_tiers: Vec::new(),
+                    context_tiers,
                 },
             );
         }
@@ -185,42 +281,72 @@ impl RateTable {
     /// Embedded baseline rates for popular models so first-launch offline mode still produces accurate estimates.
     pub fn built_in_fallback() -> Self {
         let mut entries = HashMap::new();
-        let mut add =
-            |names: &[&str], input: f64, output: f64, cache_read: f64, cache_write: f64| {
-                let standard = TokenRates {
-                    input_cost_per_token: input / 1_000_000.0,
-                    output_cost_per_token: output / 1_000_000.0,
-                    cache_read_cost_per_token: cache_read / 1_000_000.0,
-                    cache_creation_cost_per_token: cache_write / 1_000_000.0,
-                    cache_creation_1h_cost_per_token: (cache_write * 1.6) / 1_000_000.0,
-                };
-                let rate = ModelRate {
-                    speeds: SpeedRates {
-                        standard,
+        fn insert_rate(
+            entries: &mut HashMap<String, ModelRate>,
+            names: &[&str],
+            input: f64,
+            output: f64,
+            cache_read: f64,
+            cache_write: f64,
+            tier_200k: Option<(f64, f64, f64, f64)>,
+        ) {
+            let standard = TokenRates {
+                input_cost_per_token: input / 1_000_000.0,
+                output_cost_per_token: output / 1_000_000.0,
+                cache_read_cost_per_token: cache_read / 1_000_000.0,
+                cache_creation_cost_per_token: cache_write / 1_000_000.0,
+                cache_creation_1h_cost_per_token: (cache_write * 1.6) / 1_000_000.0,
+            };
+            let context_tiers = match tier_200k {
+                Some((ti, to, tcr, tcw)) => vec![ContextTier {
+                    threshold_tokens: 200_000,
+                    rate: SpeedRates {
+                        standard: TokenRates {
+                            input_cost_per_token: ti / 1_000_000.0,
+                            output_cost_per_token: to / 1_000_000.0,
+                            cache_read_cost_per_token: tcr / 1_000_000.0,
+                            cache_creation_cost_per_token: tcw / 1_000_000.0,
+                            cache_creation_1h_cost_per_token: (tcw * 1.6) / 1_000_000.0,
+                        },
                         fast: None,
                         ultrafast: None,
                     },
-                    context_tiers: Vec::new(),
-                };
-                for &name in names {
-                    entries.insert(name.to_string(), rate.clone());
-                }
+                }],
+                None => Vec::new(),
             };
+            let rate = ModelRate {
+                speeds: SpeedRates {
+                    standard,
+                    fast: None,
+                    ultrafast: None,
+                },
+                context_tiers,
+            };
+            for &name in names {
+                entries.insert(name.to_string(), rate.clone());
+            }
+        }
 
-        // Anthropic Claude models
-        add(
-            &[
-                "claude-opus-4-6",
-                "claude-opus-4-5",
-                "claude-opus-4-5-20251101",
-                "claude-opus-5-5",
-            ],
+        insert_rate(
+            &mut entries,
+            &["claude-opus-4-6", "claude-opus-5-5"],
             5.0,
             25.0,
             0.5,
             6.25,
+            Some((10.0, 37.5, 1.0, 12.5)),
         );
-        add(
+        insert_rate(
+            &mut entries,
+            &["claude-opus-4-5", "claude-opus-4-5-20251101"],
+            5.0,
+            25.0,
+            0.5,
+            6.25,
+            None,
+        );
+        insert_rate(
+            &mut entries,
             &[
                 "claude-opus-4",
                 "claude-opus-4-1",
@@ -231,34 +357,55 @@ impl RateTable {
             75.0,
             1.5,
             18.75,
+            None,
         );
-        add(
+        insert_rate(
+            &mut entries,
             &[
                 "claude-sonnet-4-6",
                 "claude-sonnet-4-5",
                 "claude-sonnet-4-5-20250929",
                 "claude-sonnet-4",
                 "claude-sonnet-4-20250514",
-                "claude-3-7-sonnet-20250219",
-                "claude-3-5-sonnet-20241022",
                 "claude-sonnet-5-5",
             ],
             3.0,
             15.0,
             0.3,
             3.75,
+            Some((6.0, 22.5, 0.6, 7.5)),
         );
-        add(
+        insert_rate(
+            &mut entries,
+            &["claude-3-7-sonnet-20250219", "claude-3-5-sonnet-20241022"],
+            3.0,
+            15.0,
+            0.3,
+            3.75,
+            None,
+        );
+        insert_rate(
+            &mut entries,
             &["claude-haiku-4-5", "claude-haiku-4-5-20251001"],
             1.0,
             5.0,
             0.1,
             1.25,
+            None,
         );
-        add(&["claude-3-5-haiku-20241022"], 0.8, 4.0, 0.08, 1.0);
+        insert_rate(
+            &mut entries,
+            &["claude-3-5-haiku-20241022"],
+            0.8,
+            4.0,
+            0.08,
+            1.0,
+            None,
+        );
 
         // OpenAI / Codex models
-        add(
+        insert_rate(
+            &mut entries,
             &[
                 "gpt-5",
                 "gpt-5-codex",
@@ -273,23 +420,43 @@ impl RateTable {
             10.0,
             0.125,
             1.25,
+            None,
         );
-        add(
+        insert_rate(
+            &mut entries,
             &["gpt-5-mini", "gpt-5.1-codex-mini"],
             0.25,
             2.0,
             0.025,
             0.25,
+            None,
         );
-        add(&["gpt-5-nano"], 0.05, 0.4, 0.005, 0.05);
-        add(&["gpt-4.1"], 2.0, 8.0, 0.5, 2.0);
-        add(&["gpt-4.1-mini"], 0.4, 1.6, 0.1, 0.4);
-        add(&["gpt-4o"], 2.5, 10.0, 1.25, 2.5);
-        add(&["o3", "o3-2025-04-16"], 2.0, 8.0, 0.5, 2.0);
-        add(&["o4-mini", "o4-mini-2025-04-16"], 1.1, 4.4, 0.275, 1.1);
+        insert_rate(&mut entries, &["gpt-5-nano"], 0.05, 0.4, 0.005, 0.05, None);
+        insert_rate(&mut entries, &["gpt-4.1"], 2.0, 8.0, 0.5, 2.0, None);
+        insert_rate(&mut entries, &["gpt-4.1-mini"], 0.4, 1.6, 0.1, 0.4, None);
+        insert_rate(&mut entries, &["gpt-4o"], 2.5, 10.0, 1.25, 2.5, None);
+        insert_rate(
+            &mut entries,
+            &["o3", "o3-2025-04-16"],
+            2.0,
+            8.0,
+            0.5,
+            2.0,
+            None,
+        );
+        insert_rate(
+            &mut entries,
+            &["o4-mini", "o4-mini-2025-04-16"],
+            1.1,
+            4.4,
+            0.275,
+            1.1,
+            None,
+        );
 
         // Google Gemini models
-        add(
+        insert_rate(
+            &mut entries,
             &[
                 "gemini-2.5-pro",
                 "gemini-3-pro-preview",
@@ -300,8 +467,10 @@ impl RateTable {
             10.0,
             0.125,
             1.25,
+            Some((2.5, 15.0, 0.25, 2.5)),
         );
-        add(
+        insert_rate(
+            &mut entries,
             &[
                 "gemini-2.5-flash",
                 "gemini-2.5-flash-thinking",
@@ -312,18 +481,37 @@ impl RateTable {
             2.5,
             0.03,
             0.3,
+            None,
         );
-        add(
+        insert_rate(
+            &mut entries,
             &["gemini-2.5-flash-lite", "gemini-3.1-flash-lite"],
             0.1,
             0.4,
             0.01,
             0.1,
+            None,
         );
 
         // xAI Grok models
-        add(&["grok-code-fast-1"], 0.2, 1.5, 0.02, 0.2);
-        add(&["grok-4", "grok-4-0709"], 3.0, 15.0, 0.75, 3.0);
+        insert_rate(
+            &mut entries,
+            &["grok-code-fast-1"],
+            0.2,
+            1.5,
+            0.02,
+            0.2,
+            None,
+        );
+        insert_rate(
+            &mut entries,
+            &["grok-4", "grok-4-0709"],
+            3.0,
+            15.0,
+            0.75,
+            3.0,
+            None,
+        );
 
         Self { entries }
     }
@@ -840,27 +1028,59 @@ pub fn rates_cache_path() -> PathBuf {
     app_data_dir().join("usage-model-rates.json")
 }
 
-/// Loads cached LiteLLM rates from disk merged with built-in fallback rates.
+fn rates_disk_stamp(path: &std::path::Path) -> Option<(i64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let unix_ms = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
+    Some((unix_ms, meta.len()))
+}
+
+fn sync_parent_dir(path: &std::path::Path) {
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
 pub fn load_cached_rates() -> (RateTable, Option<i64>) {
+    let (table, fresh_ms, _) = load_cached_rates_with_stamp();
+    (table, fresh_ms)
+}
+
+pub fn load_cached_rates_with_stamp() -> (RateTable, Option<i64>, Option<(i64, u64)>) {
     load_cached_rates_from(&rates_cache_path())
 }
 
-fn load_cached_rates_from(path: &std::path::Path) -> (RateTable, Option<i64>) {
-    let fresh_mtime_ms = fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| {
-            let age = SystemTime::now().duration_since(t).ok()?;
-            if age >= RATES_CACHE_TTL {
-                return None;
-            }
-            let unix_ms = t
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_millis()
-                .min(i64::MAX as u128) as i64;
-            Some(unix_ms)
-        });
+fn load_cached_rates_from(path: &std::path::Path) -> (RateTable, Option<i64>, Option<(i64, u64)>) {
+    let meta = fs::metadata(path).ok();
+    let disk_stamp = meta.as_ref().and_then(|m| {
+        let unix_ms = m
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        Some((unix_ms, m.len()))
+    });
+    let fresh_mtime_ms = meta.and_then(|m| m.modified().ok()).and_then(|t| {
+        let age = SystemTime::now().duration_since(t).ok()?;
+        if age >= RATES_CACHE_TTL {
+            return None;
+        }
+        let unix_ms = t
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        Some(unix_ms)
+    });
 
     if let Ok(raw) = fs::read_to_string(path)
         && let Ok(json) = serde_json::from_str::<Value>(&raw)
@@ -870,14 +1090,14 @@ fn load_cached_rates_from(path: &std::path::Path) -> (RateTable, Option<i64>) {
             return (
                 parsed.merge_fallback(RateTable::built_in_fallback()),
                 fresh_mtime_ms,
+                disk_stamp,
             );
         }
     }
-    (RateTable::built_in_fallback(), None)
+    (RateTable::built_in_fallback(), None, None)
 }
 
-/// Fetches latest LiteLLM pricing table over HTTPS on a background thread and updates disk cache.
-pub fn fetch_remote_rates() -> Option<RateTable> {
+pub fn fetch_remote_rates() -> Option<(RateTable, Option<(i64, u64)>)> {
     let resp = ureq::get(LITELLM_RAW_URL)
         .timeout(Duration::from_secs(12))
         .call()
@@ -903,11 +1123,16 @@ pub fn fetch_remote_rates() -> Option<RateTable> {
     if wrote.is_ok() {
         if fs::rename(&tmp, &path).is_err() {
             let _ = fs::remove_file(&tmp);
+        } else {
+            sync_parent_dir(&path);
         }
     } else {
         let _ = fs::remove_file(&tmp);
     }
-    Some(parsed.merge_fallback(RateTable::built_in_fallback()))
+    Some((
+        parsed.merge_fallback(RateTable::built_in_fallback()),
+        rates_disk_stamp(&path),
+    ))
 }
 
 #[cfg(test)]
@@ -1078,7 +1303,7 @@ mod tests {
             model: "claude-opus-4-6".into(),
             totals: UsageTokenTotals {
                 uncached_input_tokens: 0,
-                cached_input_tokens: 1_000_000,
+                cached_input_tokens: 100_000,
                 cache_creation_tokens: 0,
                 output_tokens: 0,
                 reasoning_tokens: 0,
@@ -1087,7 +1312,7 @@ mod tests {
             ..rec.clone()
         };
         let ratio_priced = price_usage(&base_table, &ratio_rec, Some(&ratio_overrides));
-        assert!((ratio_priced.cost_usd - 1.0).abs() < 1e-6);
+        assert!((ratio_priced.cost_usd - 0.1).abs() < 1e-6);
 
         let extreme_rep = UsageRecord {
             model: "claude-opus-4-6".into(),
@@ -1125,19 +1350,116 @@ mod tests {
 
         let empty_path = dir.join("empty-rates.json");
         fs::write(&empty_path, "{}").unwrap();
-        let (_, fresh_empty) = load_cached_rates_from(&empty_path);
+        let (_, fresh_empty, stamp_empty) = load_cached_rates_from(&empty_path);
         assert!(fresh_empty.is_none());
+        assert!(stamp_empty.is_none());
 
         let valid_path = dir.join("valid-rates.json");
         fs::write(
             &valid_path,
-            r#"{"anthropic/claude-sonnet-4-5":{"input_cost_per_token":0.000003,"output_cost_per_token":0.000015}}"#,
+            r#"{"custom/unit-test-only-model-999":{"input_cost_per_token":0.000003,"output_cost_per_token":0.000015}}"#,
         )
         .unwrap();
-        let (table, fresh_valid) = load_cached_rates_from(&valid_path);
+        let (table, fresh_valid, stamp_valid) = load_cached_rates_from(&valid_path);
         assert!(fresh_valid.is_some());
-        assert!(table.lookup("claude-sonnet-4-5").is_some());
+        assert!(stamp_valid.is_some());
+        assert!(table.lookup("unit-test-only-model-999").is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overrides_preserve_speeds_context_tiers_cw1h_and_ag_base_ratios() {
+        let doc = json!({
+            "anthropic/claude-opus-4-6": {
+                "input_cost_per_token": 0.000005,
+                "output_cost_per_token": 0.000025,
+                "cache_read_input_token_cost": 0.0000005,
+                "cache_creation_input_token_cost": 0.00000625,
+                "cache_creation_input_token_cost_above_1hr": 0.00001,
+                "input_cost_per_token_above_200k_tokens": 0.00001,
+                "output_cost_per_token_above_200k_tokens": 0.0000375,
+                "provider_specific_entry": { "fast": 6.0 }
+            }
+        });
+        let base =
+            RateTable::parse_litellm_json(&doc).merge_fallback(RateTable::built_in_fallback());
+        let mut overrides_map = BTreeMap::new();
+        overrides_map.insert(
+            "claude-opus-4-6".into(),
+            ModelPriceOverride {
+                input_per_million: 10.0,
+                output_per_million: 50.0,
+                cache_read_per_million: None,
+                cache_write_per_million: Some(12.5),
+            },
+        );
+        overrides_map.insert(
+            "gemini-3.5-flash-high".into(),
+            ModelPriceOverride {
+                input_per_million: 0.6,
+                output_per_million: 5.0,
+                cache_read_per_million: None,
+                cache_write_per_million: None,
+            },
+        );
+        let overrides = RateTable::from_overrides_with_base(&overrides_map, &base);
+
+        let fast_rec = UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: 1_700_000_000_000,
+            model: "claude-opus-4-6".into(),
+            rate_model: None,
+            session_id: "s1".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 100_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 100_000,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 100_000,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Fast,
+            dedupe_key: None,
+        };
+        let fast_priced = price_usage(&base, &fast_rec, Some(&overrides));
+        assert!((fast_priced.cost_usd - 18.0).abs() < 1e-6);
+        assert!((fast_priced.speed_premium_usd - 15.0).abs() < 1e-6);
+
+        let long_ctx_rec = UsageRecord {
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 300_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100_000,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            speed: UsageSpeed::Standard,
+            ..fast_rec.clone()
+        };
+        let long_ctx_priced = price_usage(&base, &long_ctx_rec, Some(&overrides));
+        assert!((long_ctx_priced.cost_usd - 13.5).abs() < 1e-6);
+
+        let fallback_long_ctx = price_usage(&RateTable::built_in_fallback(), &long_ctx_rec, None);
+        assert!((fallback_long_ctx.cost_usd - 6.75).abs() < 1e-6);
+
+        let ag_rec = UsageRecord {
+            model: "gemini-3.5-flash-high".into(),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 0,
+                cached_input_tokens: 1_000_000,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            speed: UsageSpeed::Standard,
+            ..fast_rec
+        };
+        let ag_priced = price_usage(&base, &ag_rec, Some(&overrides));
+        assert!((ag_priced.cost_usd - 0.06).abs() < 1e-6);
     }
 }

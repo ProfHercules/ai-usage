@@ -18,6 +18,9 @@ pub const CODEX_MARKERS: &[&str] = &[
 ];
 
 const FORK_COPY_MAX_GAP_MS: i64 = 1000;
+const FORK_COPY_BURST_STEP_MS: i64 = 200;
+const FORK_COPY_MAX_TOTAL_MS: i64 = 30_000;
+const MAX_SEEN_RESTART_SIGNATURES: usize = 64;
 
 pub fn resolve_codex_dirs(home: &Path) -> Vec<PathBuf> {
     let codex_env = std::env::var("CODEX_HOME").ok();
@@ -289,13 +292,32 @@ pub struct CodexScanState {
     pub saw_session_meta: bool,
     pub suppressing_fork_copies: bool,
     pub fork_copy_anchor_ms: i64,
+    #[serde(default)]
+    pub fork_copy_last_ts_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_copied_usage: Option<CodexTokenUsage>,
     #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
     pub seen_response_ids: std::collections::VecDeque<String>,
+    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
+    pub seen_restart_signatures: std::collections::VecDeque<String>,
 }
 
 const MAX_SEEN_RESPONSE_IDS: usize = 512;
+
+fn record_seen_restart_signature(state: &mut CodexScanState, sig: String) {
+    if !state.seen_restart_signatures.iter().any(|s| s == &sig) {
+        if state.seen_restart_signatures.len() >= MAX_SEEN_RESTART_SIGNATURES {
+            state.seen_restart_signatures.pop_front();
+        }
+        state.seen_restart_signatures.push_back(sig.clone());
+    }
+    state.sequence_start_signature = Some(sig);
+}
+
+fn has_seen_restart_signature(state: &CodexScanState, sig: &str) -> bool {
+    state.sequence_start_signature.as_deref() == Some(sig)
+        || state.seen_restart_signatures.iter().any(|s| s == sig)
+}
 
 fn record_seen_response_id(state: &mut CodexScanState, id: &str) -> bool {
     if state
@@ -357,11 +379,21 @@ fn is_forked_session_meta(payload: &CodexRawPayload<'_>) -> bool {
         .is_some()
 }
 
+fn in_fork_copy_window(state: &CodexScanState, timestamp_ms: i64) -> bool {
+    let from_meta = timestamp_ms.saturating_sub(state.fork_copy_anchor_ms);
+    let last = state.fork_copy_last_ts_ms.max(state.fork_copy_anchor_ms);
+    let from_last = timestamp_ms.saturating_sub(last);
+    from_meta < FORK_COPY_MAX_GAP_MS
+        || (from_meta < FORK_COPY_MAX_TOTAL_MS && from_last <= FORK_COPY_BURST_STEP_MS)
+}
+
 fn is_fork_copy(state: &mut CodexScanState, timestamp_ms: i64) -> bool {
     if !state.suppressing_fork_copies {
         return false;
     }
-    if timestamp_ms.saturating_sub(state.fork_copy_anchor_ms) < FORK_COPY_MAX_GAP_MS {
+    if in_fork_copy_window(state, timestamp_ms) {
+        let last = state.fork_copy_last_ts_ms.max(state.fork_copy_anchor_ms);
+        state.fork_copy_last_ts_ms = last.max(timestamp_ms);
         return true;
     }
     state.suppressing_fork_copies = false;
@@ -546,6 +578,7 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         {
             state.suppressing_fork_copies = true;
             state.fork_copy_anchor_ms = meta_ts;
+            state.fork_copy_last_ts_ms = meta_ts;
         }
         return Vec::new();
     }
@@ -557,6 +590,16 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
         }
         if let Some(proj) = payload.cwd.as_deref().and_then(normalize_project_path) {
             state.cwd = Some(proj);
+        }
+        if state.suppressing_fork_copies
+            && let Some(ts) = record
+                .timestamp
+                .as_ref()
+                .and_then(parse_timestamp_str_or_num_ms)
+            && in_fork_copy_window(state, ts)
+        {
+            let last = state.fork_copy_last_ts_ms.max(state.fork_copy_anchor_ms);
+            state.fork_copy_last_ts_ms = last.max(ts);
         }
         return Vec::new();
     }
@@ -791,11 +834,16 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
     if let Some(cum) = cumulative {
         let restarted = cum == last;
         let seq_start = format!("{timestamp_ms}:{signature}");
-        if restarted && state.sequence_start_signature.as_deref() == Some(&seq_start) {
+        let seen_restart = has_seen_restart_signature(state, &seq_start);
+        let older_than_baseline = latest_at_ms.is_some_and(|t| timestamp_ms < t);
+        if restarted && (seen_restart || older_than_baseline) {
             state.last_cumulative_usage = previous;
             state.latest_cumulative_at_ms = latest_at_ms;
             state.unreported_requests = pending;
             state.fork_copied_usage = fork_copied;
+            if !seen_restart {
+                state.malformed_records += 1;
+            }
             return Vec::new();
         }
         let lowered = previous.is_some_and(|prev| cum.any_less_than(&prev));
@@ -849,28 +897,59 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                     if let Some(gap) = previous
                         .filter(|_| !lowered)
                         .and_then(|prev| cum.checked_sub(&prev))
-                        .filter(|gap| gap.checked_sub(&last).is_some())
                     {
-                        if pending.is_empty() {
-                            state.malformed_records += 1;
-                        } else if sum_pending_usage(&pending)
-                            .is_some_and(|sum| gap.checked_sub(&sum).is_some())
-                            && pending.last().is_some_and(|f| f.usage == last)
+                        if gap.checked_sub(&last).is_some() {
+                            if pending.is_empty() {
+                                state.malformed_records += 1;
+                            } else if sum_pending_usage(&pending)
+                                .is_some_and(|sum| gap.checked_sub(&sum).is_some())
+                                && pending.last().is_some_and(|f| f.usage == last)
+                            {
+                                unreported = pending[..pending.len() - 1].to_vec();
+                                state.malformed_records += 1;
+                            } else if sum_pending_usage(&pending)
+                                .and_then(|sum| sum.checked_add(&last))
+                                .is_some_and(|tot| gap.checked_sub(&tot).is_some())
+                            {
+                                unreported = pending;
+                                state.malformed_records += 1;
+                            } else {
+                                let reported = pending.last().is_some_and(|f| f.usage == last);
+                                state.malformed_records +=
+                                    (pending.len() - usize::from(reported)) as u64 + 1;
+                            }
+                        } else if !pending.is_empty()
+                            && sum_pending_usage(&pending)
+                                .is_some_and(|sum| gap.checked_sub(&sum).is_some())
                         {
-                            unreported = pending[..pending.len() - 1].to_vec();
                             state.malformed_records += 1;
-                        } else if sum_pending_usage(&pending)
-                            .and_then(|sum| sum.checked_add(&last))
-                            .is_some_and(|tot| gap.checked_sub(&tot).is_some())
-                        {
-                            unreported = pending;
-                            state.malformed_records += 1;
+                            return pending
+                                .into_iter()
+                                .map(|req| {
+                                    codex_record(
+                                        &state.session_id,
+                                        req.cwd,
+                                        req.timestamp_ms,
+                                        &req.model,
+                                        req.speed,
+                                        req.usage,
+                                        None,
+                                    )
+                                })
+                                .collect();
                         } else {
-                            let reported = pending.last().is_some_and(|f| f.usage == last);
-                            state.malformed_records +=
-                                (pending.len() - usize::from(reported)) as u64 + 1;
+                            state.last_cumulative_usage = previous;
+                            state.latest_cumulative_at_ms = latest_at_ms;
+                            state.unreported_requests = pending;
+                            state.fork_copied_usage = fork_copied;
+                            state.malformed_records += 1;
+                            return Vec::new();
                         }
                     } else {
+                        state.last_cumulative_usage = previous;
+                        state.latest_cumulative_at_ms = latest_at_ms;
+                        state.unreported_requests = pending;
+                        state.fork_copied_usage = fork_copied;
                         state.malformed_records += 1;
                         return Vec::new();
                     }
@@ -881,7 +960,7 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
             state.malformed_records += (pending.len() - usize::from(reported)) as u64;
         }
         if restarted {
-            state.sequence_start_signature = Some(seq_start);
+            record_seen_restart_signature(state, seq_start);
         }
     } else {
         if state.last_usage_signature.as_deref() == Some(&signature) {
@@ -1534,5 +1613,91 @@ mod tests {
             assert_eq!(parse_codex_line(&line, &mut st_bound).len(), 1);
         }
         assert_eq!(st_bound.seen_response_ids.len(), MAX_SEEN_RESPONSE_IDS);
+
+        let mut st_multi_restart = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-mr"}}"#,
+            &mut st_multi_restart,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st_multi_restart,
+        );
+        let r_t1 = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:02Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100},"total_token_usage":{"input_tokens":90,"cached_input_tokens":0,"output_tokens":10,"total_tokens":100}}}}"#;
+        let r_t2 = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:05Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":180,"cached_input_tokens":0,"output_tokens":20,"total_tokens":200},"total_token_usage":{"input_tokens":180,"cached_input_tokens":0,"output_tokens":20,"total_tokens":200}}}}"#;
+        assert_eq!(parse_codex_line(r_t1, &mut st_multi_restart).len(), 1);
+        assert_eq!(parse_codex_line(r_t2, &mut st_multi_restart).len(), 1);
+        assert!(parse_codex_line(r_t1, &mut st_multi_restart).is_empty());
+        assert_eq!(
+            st_multi_restart.last_cumulative_usage.unwrap().total_tokens,
+            200
+        );
+        let r_older_unseen = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:03Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":120,"cached_input_tokens":0,"output_tokens":15,"total_tokens":135},"total_token_usage":{"input_tokens":120,"cached_input_tokens":0,"output_tokens":15,"total_tokens":135}}}}"#;
+        assert!(parse_codex_line(r_older_unseen, &mut st_multi_restart).is_empty());
+        assert_eq!(
+            st_multi_restart.last_cumulative_usage.unwrap().total_tokens,
+            200
+        );
+
+        let mut st_inflated = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-inf"}}"#,
+            &mut st_inflated,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st_inflated,
+        );
+        assert_eq!(parse_codex_line(r_t1, &mut st_inflated).len(), 1);
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":"2026-11-18T10:00:03Z","payload":{"usage":{"input_tokens":50,"cached_input_tokens":0,"output_tokens":5,"total_tokens":55}}}"#,
+                &mut st_inflated,
+            )
+            .is_empty()
+        );
+        let inflated_last_covers_pending = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:04Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":400,"cached_input_tokens":0,"output_tokens":40,"total_tokens":440},"total_token_usage":{"input_tokens":150,"cached_input_tokens":0,"output_tokens":15,"total_tokens":165}}}}"#;
+        let rescued = parse_codex_line(inflated_last_covers_pending, &mut st_inflated);
+        assert_eq!(rescued.len(), 1);
+        assert_eq!(rescued[0].totals.total_tokens(), 55);
+        assert!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":"2026-11-18T10:00:05Z","payload":{"usage":{"input_tokens":80,"cached_input_tokens":0,"output_tokens":8,"total_tokens":88}}}"#,
+                &mut st_inflated,
+            )
+            .is_empty()
+        );
+        let inflated_uncovered = r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:06Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":400,"cached_input_tokens":0,"output_tokens":40,"total_tokens":440},"total_token_usage":{"input_tokens":160,"cached_input_tokens":0,"output_tokens":16,"total_tokens":176}}}}"#;
+        assert!(parse_codex_line(inflated_uncovered, &mut st_inflated).is_empty());
+        assert_eq!(st_inflated.last_cumulative_usage.unwrap().total_tokens, 165);
+        assert_eq!(st_inflated.unreported_requests.len(), 1);
+
+        let mut st_long_fork = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00.000Z","payload":{"id":"s-long-fork","forked_from_id":"s-parent"}}"#,
+            &mut st_long_fork,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:00.050Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st_long_fork,
+        );
+        for i in 1..=25u64 {
+            let ms = (i as i64) * 80;
+            let sec = ms / 1000;
+            let rem = ms % 1000;
+            let line = format!(
+                "{{\"type\":\"event_msg\",\"timestamp\":\"2026-11-18T10:00:{sec:02}.{rem:03}Z\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":100,\"cached_input_tokens\":0,\"output_tokens\":10,\"total_tokens\":110}},\"total_token_usage\":{{\"input_tokens\":{},\"cached_input_tokens\":0,\"output_tokens\":{},\"total_tokens\":{}}}}}}}}}",
+                100 * i,
+                10 * i,
+                110 * i
+            );
+            assert!(parse_codex_line(&line, &mut st_long_fork).is_empty());
+        }
+        let first_real = parse_codex_line(
+            r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:05.000Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":200,"cached_input_tokens":0,"output_tokens":20,"total_tokens":220},"total_token_usage":{"input_tokens":2700,"cached_input_tokens":0,"output_tokens":270,"total_tokens":2970}}}}"#,
+            &mut st_long_fork,
+        );
+        assert_eq!(first_real.len(), 1);
+        assert_eq!(first_real[0].totals.total_tokens(), 220);
     }
 }

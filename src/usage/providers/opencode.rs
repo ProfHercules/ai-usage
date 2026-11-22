@@ -487,7 +487,7 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
         }
     }
 
-    let mut forks: HashMap<String, (String, i64, i64)> = HashMap::new();
+    let mut forks: HashMap<String, (String, Option<i64>, i64)> = HashMap::new();
     if tables.contains("session_v2") && tables.contains("session_message") {
         let sm_cols = table_columns(&tx, "session_message")?;
         let sv2_cols = table_columns(&tx, "session_v2")?;
@@ -500,17 +500,24 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             && sv2_cols.contains("fork_boundary")
         {
             let q = "SELECT fork.id, fork.fork_session_id, fork.time_created,
-                     (SELECT MAX(copied.seq) FROM session_message AS copied
-                      WHERE copied.session_id = fork.fork_session_id
-                        AND CASE json_extract(fork.fork_boundary, '$.type')
-                          WHEN 'through' THEN copied.seq <= boundary.seq
-                          WHEN 'before' THEN copied.seq < boundary.seq
-                        END) AS last_copied_seq
+                     CASE
+                       WHEN boundary.seq IS NOT NULL THEN
+                         (SELECT MAX(copied.seq) FROM session_message AS copied
+                          WHERE copied.session_id = fork.fork_session_id
+                            AND CASE json_extract(fork.fork_boundary, '$.type')
+                              WHEN 'through' THEN copied.seq <= boundary.seq
+                              WHEN 'before' THEN copied.seq < boundary.seq
+                            END)
+                       ELSE NULL
+                     END AS last_copied_seq,
+                     boundary.seq IS NOT NULL AS has_boundary
                      FROM session_v2 AS fork
-                     JOIN session_message AS boundary
+                     LEFT JOIN session_message AS boundary
                        ON boundary.session_id = fork.fork_session_id
                       AND boundary.id = json_extract(fork.fork_boundary, '$.messageID')
-                     WHERE fork.fork_session_id IS NOT NULL AND json_valid(fork.fork_boundary)";
+                     WHERE fork.fork_session_id IS NOT NULL
+                       AND json_valid(fork.fork_boundary)
+                       AND json_extract(fork.fork_boundary, '$.type') IN ('through', 'before')";
             let mut stmt = tx.prepare(q)?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -522,8 +529,15 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
                 };
                 let created_ms = row.get_ref(2).ok().and_then(sqlite_value_to_ts_ms);
                 let last_seq = row.get::<_, Option<i64>>(3).ok().flatten();
-                if let (Some(seq), Some(created_ms)) = (last_seq, created_ms) {
-                    forks.insert(id, (parent, seq, created_ms));
+                let has_boundary = row.get::<_, i64>(4).unwrap_or(0) != 0;
+                if let Some(created_ms) = created_ms {
+                    if has_boundary {
+                        if let Some(seq) = last_seq {
+                            forks.insert(id, (parent, Some(seq), created_ms));
+                        }
+                    } else {
+                        forks.insert(id, (parent, None, created_ms));
+                    }
                 }
             }
         }
@@ -537,22 +551,29 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
     let mut fork_related_sorted: Vec<String> = fork_related.iter().cloned().collect();
     fork_related_sorted.sort();
 
-    let resolve_original = |session_id: &str, seq: i64, created: i64| -> (String, usize) {
+    let resolve_original = |session_id: &str, seq: i64, created: i64| -> (String, usize, bool) {
         let mut visited = HashSet::new();
         let mut session = session_id.to_string();
         let mut hops = 0usize;
+        let mut used_fallback = false;
         while let Some((parent, last_copied, fork_created)) = forks.get(&session) {
-            if seq <= *last_copied && created <= *fork_created && visited.insert(session.clone()) {
+            let within_seq = last_copied.is_none_or(|limit| seq <= limit);
+            if within_seq && created <= *fork_created && visited.insert(session.clone()) {
+                if last_copied.is_none() {
+                    used_fallback = true;
+                }
                 session = parent.clone();
                 hops += 1;
             } else {
                 break;
             }
         }
-        (format!("{session}:{seq}"), hops)
+        (format!("{session}:{seq}"), hops, used_fallback)
     };
 
+    type FallbackMsgKey = (String, i64, std::sync::Arc<str>, UsageTokenTotals);
     let mut originals: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut fallback_originals: HashMap<FallbackMsgKey, (usize, usize)> = HashMap::new();
     let mut out: Vec<UsageRecord> = Vec::new();
 
     for table in ["message", "session_message"] {
@@ -649,21 +670,70 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
                 rec.project = Some(dir.as_str().into());
             }
             if is_fork_row && let Some(seq_num) = seq {
-                let (copy_of, hops) = resolve_original(&rec.session_id, seq_num, rec.timestamp_ms);
-                if let Some((existing_idx, existing_hops)) = originals.get_mut(&copy_of) {
-                    if hops < *existing_hops {
-                        let fallback_proj = out[*existing_idx].project.clone();
-                        if rec.project.is_none() {
-                            rec.project = fallback_proj;
+                let (copy_of, hops, used_fallback) =
+                    resolve_original(&rec.session_id, seq_num, rec.timestamp_ms);
+                let fb_key: FallbackMsgKey = (
+                    copy_of.clone(),
+                    rec.timestamp_ms,
+                    rec.model.clone(),
+                    rec.totals,
+                );
+                if used_fallback {
+                    if let Some(&(existing_idx, _)) = originals.get(&copy_of)
+                        && out[existing_idx].timestamp_ms == rec.timestamp_ms
+                        && out[existing_idx].model == rec.model
+                        && out[existing_idx].totals == rec.totals
+                    {
+                        if out[existing_idx].project.is_none() && rec.project.is_some() {
+                            out[existing_idx].project = rec.project;
                         }
-                        out[*existing_idx] = rec;
-                        *existing_hops = hops;
-                    } else if out[*existing_idx].project.is_none() && rec.project.is_some() {
-                        out[*existing_idx].project = rec.project;
+                        continue;
                     }
-                    continue;
+                    if let Some((existing_idx, existing_hops)) = fallback_originals.get_mut(&fb_key)
+                    {
+                        if hops < *existing_hops {
+                            let fallback_proj = out[*existing_idx].project.clone();
+                            if rec.project.is_none() {
+                                rec.project = fallback_proj;
+                            }
+                            out[*existing_idx] = rec;
+                            *existing_hops = hops;
+                        } else if out[*existing_idx].project.is_none() && rec.project.is_some() {
+                            out[*existing_idx].project = rec.project;
+                        }
+                        continue;
+                    }
+                    fallback_originals.insert(fb_key, (out.len(), hops));
+                } else {
+                    if let Some((existing_idx, existing_hops)) = originals.get_mut(&copy_of) {
+                        if hops < *existing_hops {
+                            let fallback_proj = out[*existing_idx].project.clone();
+                            if rec.project.is_none() {
+                                rec.project = fallback_proj;
+                            }
+                            out[*existing_idx] = rec;
+                            *existing_hops = hops;
+                        } else if out[*existing_idx].project.is_none() && rec.project.is_some() {
+                            out[*existing_idx].project = rec.project;
+                        }
+                        continue;
+                    }
+                    if let Some(&(existing_idx, existing_hops)) = fallback_originals.get(&fb_key) {
+                        if hops <= existing_hops {
+                            let fallback_proj = out[existing_idx].project.clone();
+                            if rec.project.is_none() {
+                                rec.project = fallback_proj;
+                            }
+                            out[existing_idx] = rec;
+                            fallback_originals.insert(fb_key, (existing_idx, hops));
+                        } else if out[existing_idx].project.is_none() && rec.project.is_some() {
+                            out[existing_idx].project = rec.project;
+                        }
+                        originals.insert(copy_of, (existing_idx, hops));
+                        continue;
+                    }
+                    originals.insert(copy_of, (out.len(), hops));
                 }
-                originals.insert(copy_of, (out.len(), hops));
             }
             out.push(rec);
         }
@@ -1088,6 +1158,56 @@ mod tests {
         let cutoff_recs = read_opencode_db_records(&cutoff_db, since_ms).unwrap();
         assert_eq!(cutoff_recs.len(), 1);
         assert_eq!(cutoff_recs[0].totals.total_tokens(), 220);
+
+        let orphan_forks_db = dir.join("opencode_missing_parent_boundary.db");
+        {
+            let conn = Connection::open(&orphan_forks_db).unwrap();
+            conn.execute(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, fork_session_id TEXT, time_created INTEGER, fork_boundary TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE session_message (id TEXT, session_id TEXT, seq INTEGER, time_created INTEGER, type TEXT, data TEXT)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 VALUES ('fork-a', '/Users/alice/dev/p', 'deleted-parent', ?1, '{\"type\":\"through\",\"messageID\":\"gone-boundary\"}')",
+                [base_sec + 100],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 VALUES ('fork-b', '/Users/alice/dev/p', 'deleted-parent', ?1, '{\"type\":\"through\",\"messageID\":\"gone-boundary\"}')",
+                [base_sec + 120],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message VALUES ('fa-m1', 'fork-a', 1, ?1, 'assistant', ?2)",
+                rusqlite::params![base_sec + 60, no_json_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message VALUES ('fb-m1', 'fork-b', 1, ?1, 'assistant', ?2)",
+                rusqlite::params![base_sec + 60, no_json_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_message VALUES ('fa-new', 'fork-a', 2, ?1, 'assistant', ?2)",
+                rusqlite::params![base_sec + 150, eq_sec_msg],
+            )
+            .unwrap();
+            let fb_new_json = r#"{"role":"assistant","model":{"id":"claude-sonnet-4-6"},"tokens":{"input":300,"output":40}}"#;
+            conn.execute(
+                "INSERT INTO session_message VALUES ('fb-new', 'fork-b', 2, ?1, 'assistant', ?2)",
+                rusqlite::params![base_sec + 160, fb_new_json],
+            )
+            .unwrap();
+        }
+        let orphan_recs = read_opencode_db_records(&orphan_forks_db, 0).unwrap();
+        assert_eq!(orphan_recs.len(), 3);
+        let orphan_tokens: u64 = orphan_recs.iter().map(|r| r.totals.total_tokens()).sum();
+        assert_eq!(orphan_tokens, 120 + 175 + 340);
 
         let _ = fs::remove_dir_all(&dir);
     }

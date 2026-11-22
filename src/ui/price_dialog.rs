@@ -11,6 +11,7 @@ use super::theme::{UsageTheme, tnum};
 #[derive(Default)]
 pub struct PriceDialogForm {
     pub open: bool,
+    pub editing_model: Option<String>,
     pub model: TextEdit,
     pub alias_target: TextEdit,
     pub input_per_m: TextEdit,
@@ -30,6 +31,7 @@ impl PriceDialogForm {
         self.open = true;
         self.error = None;
         let name = model_name.unwrap_or("").trim();
+        self.editing_model = (!name.is_empty()).then(|| name.to_string());
         let norm_key = name.to_ascii_lowercase();
         self.model = TextEdit::new(name);
         if let Some(ov) = overrides.get(&norm_key).or_else(|| overrides.get(name)) {
@@ -135,6 +137,36 @@ impl PriceDialogForm {
             return Err("Enter an alias target or input/output USD per 1M rates.".to_string());
         }
         Ok((model, alias, price))
+    }
+}
+
+fn apply_price_dialog_submission(
+    settings: &mut crate::usage::settings::AppSettings,
+    editing_model: Option<&str>,
+    model: &str,
+    alias: Option<String>,
+    price: Option<ModelPriceOverride>,
+) {
+    let editing_same = editing_model.is_some_and(|m| m.eq_ignore_ascii_case(model));
+    match alias {
+        Some(target) => {
+            settings.model_aliases.insert(model.to_string(), target);
+        }
+        None if editing_same => {
+            settings.model_aliases.remove(model);
+        }
+        None => {}
+    }
+    let override_key = model.to_ascii_lowercase();
+    if let Some(ov) = price {
+        settings
+            .price_overrides
+            .retain(|k, _| !k.eq_ignore_ascii_case(&override_key));
+        settings.price_overrides.insert(override_key, ov);
+    } else if editing_same {
+        settings
+            .price_overrides
+            .retain(|k, _| !k.eq_ignore_ascii_case(&override_key));
     }
 }
 
@@ -272,22 +304,15 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                 .on_press(|s: &mut UsageApp| {
                     match s.price_form.parse_submission(&s.settings.model_aliases) {
                         Ok((model, alias, price)) => {
+                            let editing_model = s.price_form.editing_model.clone();
                             let saved = s.update_settings_if_live(|settings| {
-                                match alias {
-                                    Some(target) => {
-                                        settings.model_aliases.insert(model.clone(), target);
-                                    }
-                                    None => {
-                                        settings.model_aliases.remove(&model);
-                                    }
-                                }
-                                let override_key = model.to_ascii_lowercase();
-                                settings
-                                    .price_overrides
-                                    .retain(|k, _| !k.eq_ignore_ascii_case(&override_key));
-                                if let Some(ov) = price {
-                                    settings.price_overrides.insert(override_key, ov);
-                                }
+                                apply_price_dialog_submission(
+                                    settings,
+                                    editing_model.as_deref(),
+                                    &model,
+                                    alias,
+                                    price,
+                                );
                             });
                             if saved {
                                 s.price_form.error = None;
@@ -505,11 +530,32 @@ mod tests {
         assert!(form.parse_submission(&aliases).is_err());
 
         let mut overrides = BTreeMap::new();
-        overrides.insert("m1".to_string(), ov);
+        overrides.insert("m1".to_string(), ov.clone());
         let mut loaded = PriceDialogForm::default();
         loaded.open_for(Some("m1"), &overrides, &aliases);
         assert!(loaded.open);
+        assert_eq!(loaded.editing_model.as_deref(), Some("m1"));
         assert_eq!(loaded.input_per_m.text, "5");
         assert_eq!(loaded.output_per_m.text, "25");
+
+        let mut settings = crate::usage::settings::AppSettings::default();
+        settings
+            .price_overrides
+            .insert("m1".to_string(), ov.clone());
+        apply_price_dialog_submission(
+            &mut settings,
+            None,
+            "m1",
+            Some("claude-opus-4-6".to_string()),
+            None,
+        );
+        assert!(settings.price_overrides.contains_key("m1"));
+        assert_eq!(
+            settings.model_aliases.get("m1").map(String::as_str),
+            Some("claude-opus-4-6")
+        );
+        apply_price_dialog_submission(&mut settings, Some("m1"), "m1", None, Some(ov));
+        assert!(!settings.model_aliases.contains_key("m1"));
+        assert!(settings.price_overrides.contains_key("m1"));
     }
 }

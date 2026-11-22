@@ -8,8 +8,84 @@ use walkdir::WalkDir;
 use super::types::UsageRecord;
 
 pub const MTIME_SLACK_MS: i64 = 36 * 60 * 60 * 1000;
-const GUARD_BYTES: usize = 4096;
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct PrefixHasher {
+    s0: u64,
+    s1: u64,
+    tail: [u8; 8],
+    tail_len: usize,
+    total_len: u64,
+}
+
+impl PrefixHasher {
+    const fn new() -> Self {
+        Self {
+            s0: 0x9e37_79b9_7f4a_7c15,
+            s1: 0xbf58_476d_1ce4_e5b9,
+            tail: [0; 8],
+            tail_len: 0,
+            total_len: 0,
+        }
+    }
+
+    #[inline]
+    fn mix_word(&mut self, word: u64) {
+        self.s0 = (self.s0 ^ word)
+            .wrapping_mul(0x94d0_49bb_1331_11eb)
+            .rotate_left(27);
+        self.s1 = (self.s1 ^ word.rotate_left(31))
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            .rotate_left(33);
+        self.s0 = self.s0.wrapping_add(self.s1);
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.total_len = self.total_len.wrapping_add(bytes.len() as u64);
+        if self.tail_len > 0 {
+            let need = 8 - self.tail_len;
+            if bytes.len() < need {
+                self.tail[self.tail_len..self.tail_len + bytes.len()].copy_from_slice(bytes);
+                self.tail_len += bytes.len();
+                return;
+            }
+            self.tail[self.tail_len..8].copy_from_slice(&bytes[..need]);
+            let word = u64::from_le_bytes(self.tail);
+            self.mix_word(word);
+            self.tail_len = 0;
+            bytes = &bytes[need..];
+        }
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix_word(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
+        }
+    }
+
+    fn finish(mut self) -> u64 {
+        if self.tail_len > 0 {
+            for b in &mut self.tail[self.tail_len..] {
+                *b = 0;
+            }
+            let word = u64::from_le_bytes(self.tail);
+            self.mix_word(word);
+        }
+        let mut h =
+            self.s0 ^ self.s1.rotate_left(17) ^ self.total_len.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+}
 
 fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -120,31 +196,28 @@ pub fn collect_transcript_files(
     Ok((out, had_error))
 }
 
-fn compute_guard_hash_from_file(file: &mut File, offset: u64) -> Option<u64> {
+fn hash_file_prefix(file: &mut File, offset: u64) -> Option<PrefixHasher> {
     if offset == 0 {
-        return None;
+        return Some(PrefixHasher::new());
     }
-    if offset <= GUARD_BYTES as u64 {
-        let len = offset as usize;
-        file.seek(SeekFrom::Start(0)).ok()?;
-        let mut buf = vec![0u8; len];
-        file.read_exact(&mut buf).ok()?;
-        return Some(fnv1a_64(&buf));
-    }
-    let half = GUARD_BYTES / 2;
-    let mut buf = [0u8; GUARD_BYTES / 2];
     file.seek(SeekFrom::Start(0)).ok()?;
-    file.read_exact(&mut buf).ok()?;
-    let h = fnv1a_64(&buf);
-    file.seek(SeekFrom::Start(offset - half as u64)).ok()?;
-    file.read_exact(&mut buf).ok()?;
-    Some(fnv1a_64_update(h, &buf))
+    let mut hasher = PrefixHasher::new();
+    let mut remaining = offset;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        file.read_exact(&mut buf[..want]).ok()?;
+        hasher.update(&buf[..want]);
+        remaining -= want as u64;
+    }
+    Some(hasher)
 }
 
 fn read_line_bounded<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
+    mut hasher: Option<&mut PrefixHasher>,
 ) -> io::Result<(usize, bool, bool)> {
     buf.clear();
     let mut total = 0usize;
@@ -162,6 +235,9 @@ fn read_line_bounded<R: BufRead>(
             Some(pos) => (pos + 1, true),
             None => (available.len(), false),
         };
+        if let Some(ref mut h) = hasher {
+            h.update(&available[..consume]);
+        }
         if !truncated {
             if buf.len() + consume <= max_bytes {
                 buf.extend_from_slice(&available[..consume]);
@@ -231,13 +307,16 @@ where
     let mtime_ms = file_mtime_ms(&meta);
 
     let mut can_resume = false;
+    let mut hasher = PrefixHasher::new();
     if !zst
         && resume_offset > 0
         && resume_offset <= file_len
         && let Some(expected_hash) = resume_guard
-        && compute_guard_hash_from_file(&mut file, resume_offset) == Some(expected_hash)
+        && let Some(prefix_hasher) = hash_file_prefix(&mut file, resume_offset)
+        && prefix_hasher.finish() == expected_hash
     {
         can_resume = true;
+        hasher = prefix_hasher;
     }
 
     let reset_occurred = zst || (resume_offset > 0 && !can_resume);
@@ -245,7 +324,9 @@ where
         on_reset(state);
     }
     let start_offset = if can_resume { resume_offset } else { 0 };
-    file.seek(SeekFrom::Start(start_offset))?;
+    if !can_resume {
+        file.seek(SeekFrom::Start(0))?;
+    }
 
     let mut records = Vec::new();
     let mut line_buf = Vec::with_capacity(8192);
@@ -256,7 +337,8 @@ where
         let decoder = zstd::stream::read::Decoder::new(file)?;
         let mut reader = BufReader::with_capacity(64 * 1024, decoder);
         loop {
-            let (n, _, truncated) = read_line_bounded(&mut reader, &mut line_buf, MAX_LINE_BYTES)?;
+            let (n, _, truncated) =
+                read_line_bounded(&mut reader, &mut line_buf, MAX_LINE_BYTES, None)?;
             if n == 0 {
                 break;
             }
@@ -285,8 +367,13 @@ where
 
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     loop {
-        let (n, ended_with_nl, truncated) =
-            read_line_bounded(&mut reader, &mut line_buf, MAX_LINE_BYTES)?;
+        let mut line_hasher = hasher;
+        let (n, ended_with_nl, truncated) = read_line_bounded(
+            &mut reader,
+            &mut line_buf,
+            MAX_LINE_BYTES,
+            Some(&mut line_hasher),
+        )?;
         if n == 0 {
             break;
         }
@@ -296,6 +383,7 @@ where
             }
             oversized_lines += 1;
             next_offset += n as u64;
+            hasher = line_hasher;
             continue;
         }
         let parsed = std::str::from_utf8(&line_buf).ok().map(str::trim);
@@ -304,10 +392,12 @@ where
                 break;
             }
             next_offset += n as u64;
+            hasher = line_hasher;
             continue;
         };
         if trimmed.is_empty() {
             next_offset += n as u64;
+            hasher = line_hasher;
             continue;
         }
         if !ended_with_nl && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_err() {
@@ -317,10 +407,10 @@ where
             records.extend(parse_line(trimmed, state));
         }
         next_offset += n as u64;
+        hasher = line_hasher;
     }
 
-    let mut file = reader.into_inner();
-    let guard_hash = compute_guard_hash_from_file(&mut file, next_offset);
+    let guard_hash = (next_offset > 0).then(|| hasher.finish());
     Ok(TranscriptReadResult {
         records,
         file_size: file_len.max(next_offset),
@@ -510,7 +600,7 @@ mod tests {
                 "{{\"pad\":\"line-{i:04}-xxxxxxxxxxxxxxxxxxxx\"}}\n"
             ));
         }
-        assert!(content.len() > GUARD_BYTES * 2);
+        assert!(content.len() > 8192);
         fs::write(&path, &content).unwrap();
 
         let first = read_transcript_file(&path, &["\"tok\""], 0, None, parse_simple_marker_line)
@@ -533,6 +623,55 @@ mod tests {
         assert_eq!(second.records.len(), 2);
         assert_eq!(second.records[0].totals.uncached_input_tokens, 999);
         assert_eq!(second.records[1].totals.uncached_input_tokens, 200);
+
+        let mid_path = dir.path().join("middle_rewrite.jsonl");
+        let mut mid_content = String::new();
+        for i in 0..160 {
+            mid_content.push_str(&format!(
+                "{{\"pad\":\"head-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxx\"}}\n"
+            ));
+        }
+        mid_content.push_str("{\"tok\":123}\n");
+        for i in 0..160 {
+            mid_content.push_str(&format!(
+                "{{\"pad\":\"tail-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxx\"}}\n"
+            ));
+        }
+        assert!(mid_content.len() > 14_000);
+        fs::write(&mid_path, &mid_content).unwrap();
+        let mid_first =
+            read_transcript_file(&mid_path, &["\"tok\""], 0, None, parse_simple_marker_line)
+                .expect("mid first read");
+        assert_eq!(mid_first.records.len(), 1);
+        assert_eq!(mid_first.records[0].totals.uncached_input_tokens, 123);
+
+        let mid_rewritten =
+            mid_content.replacen("\"tok\":123", "\"tok\":789", 1) + "{\"tok\":456}\n";
+        assert_eq!(
+            mid_rewritten.len(),
+            mid_content.len() + "{\"tok\":456}\n".len()
+        );
+        fs::write(&mid_path, &mid_rewritten).unwrap();
+        let mid_second = read_transcript_file(
+            &mid_path,
+            &["\"tok\""],
+            mid_first.next_offset,
+            mid_first.guard_hash,
+            parse_simple_marker_line,
+        )
+        .expect("mid second read");
+        assert!(mid_second.reset_occurred);
+        assert_eq!(mid_second.records.len(), 2);
+        assert_eq!(mid_second.records[0].totals.uncached_input_tokens, 789);
+        assert_eq!(mid_second.records[1].totals.uncached_input_tokens, 456);
+
+        let mut h_whole = PrefixHasher::new();
+        h_whole.update(mid_content.as_bytes());
+        let mut h_chunked = PrefixHasher::new();
+        for chunk in mid_content.as_bytes().chunks(13) {
+            h_chunked.update(chunk);
+        }
+        assert_eq!(h_whole.finish(), h_chunked.finish());
     }
 
     #[test]

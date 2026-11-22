@@ -17,7 +17,7 @@ use super::format::{
     DAY_MS, enumerate_days, enumerate_hour_starts, enumerate_months, enumerate_weeks,
     local_day_string, local_today, make_window,
 };
-use super::pricing::{RateTable, fetch_remote_rates, load_cached_rates};
+use super::pricing::{RateTable, fetch_remote_rates, load_cached_rates_with_stamp};
 use super::project::ProjectRootResolver;
 use super::providers::{
     antigravity::{
@@ -546,6 +546,14 @@ pub struct ScanCycleSummary {
 }
 
 #[derive(Default)]
+struct RatesSyncState {
+    in_flight: bool,
+    force_pending: bool,
+    sent_initial: bool,
+    last_published_disk_stamp: Option<(i64, u64)>,
+}
+
+#[derive(Default)]
 pub struct PersistentScannerState {
     sql_cache: Option<UsageSqlCache>,
     entries: HashMap<String, CachedFileEntry>,
@@ -560,12 +568,12 @@ pub struct PersistentScannerState {
     has_completed_once: bool,
     last_pruned_day: String,
     last_pruned_retention_days: Option<u32>,
+    last_emitted_retention_days: Option<Option<u32>>,
     last_emitted_day: String,
     last_emitted_minute_bucket: i64,
     next_ag_expiry_ms: Option<i64>,
     next_non_ag_expiry_ms: Option<i64>,
-    rates_disk_loaded: bool,
-    rates_state: Arc<Mutex<(bool, bool)>>,
+    rates_state: Arc<Mutex<RatesSyncState>>,
     last_rates_attempt_at: Option<Instant>,
     last_rates_success_ms: Arc<AtomicI64>,
 }
@@ -585,16 +593,20 @@ impl PersistentScannerState {
         run_scan_core(self, cache_path, dirs, retention_days, now_ms, None)
     }
 
+    fn handle_cache_file_replaced(&mut self) {
+        self.sql_cache = None;
+        self.cache_loaded = false;
+        self.known_disk_revs.clear();
+        for k in self.entries.keys() {
+            self.pending_dirty_keys.insert(k.clone());
+        }
+    }
+
     fn check_cache_file_replaced(&mut self, cache_path: &Path) -> bool {
         if let Some(ref cache) = self.sql_cache
             && !cache.matches_path_identity(cache_path)
         {
-            self.sql_cache = None;
-            self.cache_loaded = false;
-            self.known_disk_revs.clear();
-            for k in self.entries.keys() {
-                self.pending_dirty_keys.insert(k.clone());
-            }
+            self.handle_cache_file_replaced();
             return true;
         }
         false
@@ -608,14 +620,22 @@ impl PersistentScannerState {
             self.pending_dirty_keys.insert(k.clone());
         }
         let snapshot: Vec<CachedFileEntry> = self.entries.values().cloned().collect();
-        match UsageSqlCache::reset_and_open_with_entries_checked(cache_path, &snapshot, true) {
-            RecoveryOutcome::Published(rebuilt) => {
+        match UsageSqlCache::reset_and_open_with_entries_checked(
+            cache_path,
+            &snapshot,
+            &self.pending_dirty_keys,
+            true,
+        ) {
+            RecoveryOutcome::Published(rebuilt, merged) => {
                 self.sql_cache = Some(rebuilt);
                 self.pending_cache_reset = false;
                 self.pending_dirty_keys.clear();
+                self.entries.clear();
                 self.known_disk_revs.clear();
-                for (k, e) in &self.entries {
-                    self.known_disk_revs.insert(k.clone(), Some(e.row_rev()));
+                for e in merged {
+                    let rev = e.row_rev();
+                    self.known_disk_revs.insert(e.key.clone(), Some(rev));
+                    self.entries.insert(e.key.clone(), e);
                 }
             }
             RecoveryOutcome::PublishedReopenFailed => {
@@ -646,12 +666,10 @@ impl PersistentScannerState {
                 Ok(()) => self.pending_purge_rowids.clear(),
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     self.recover_corrupt_cache(cache_path);
-                    return (self.sql_cache.is_some(), false);
+                    return (self.sql_cache.is_some(), true);
                 }
                 Err(err) if is_db_moved_error(&err) => {
-                    self.sql_cache = None;
-                    self.cache_loaded = false;
-                    self.known_disk_revs.clear();
+                    self.handle_cache_file_replaced();
                     return (false, false);
                 }
                 Err(_) => return (false, false),
@@ -669,12 +687,10 @@ impl PersistentScannerState {
                 }
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     self.recover_corrupt_cache(cache_path);
-                    (self.sql_cache.is_some(), false)
+                    (self.sql_cache.is_some(), true)
                 }
                 Err(err) if is_db_moved_error(&err) => {
-                    self.sql_cache = None;
-                    self.cache_loaded = false;
-                    self.known_disk_revs.clear();
+                    self.handle_cache_file_replaced();
                     (false, false)
                 }
                 Err(_) => (false, false),
@@ -784,15 +800,15 @@ pub fn spawn_background_scanner(
                         backoff_elapsed
                     };
                     let spawn_force = if let Ok(mut rs) = state.rates_state.lock() {
-                        if rs.0 {
+                        if rs.in_flight {
                             if fetch_rates {
-                                rs.1 = true;
+                                rs.force_pending = true;
                             }
                             None
-                        } else if fetch_rates || rs.1 || cooldown_elapsed {
-                            let want_force = fetch_rates || rs.1;
-                            rs.0 = true;
-                            rs.1 = false;
+                        } else if fetch_rates || rs.force_pending || cooldown_elapsed {
+                            let want_force = fetch_rates || rs.force_pending;
+                            rs.in_flight = true;
+                            rs.force_pending = false;
                             Some(want_force)
                         } else {
                             None
@@ -801,15 +817,12 @@ pub fn spawn_background_scanner(
                         None
                     };
                     if let Some(want_force) = spawn_force {
-                        let send_disk_cache = !state.rates_disk_loaded;
-                        state.rates_disk_loaded = true;
                         state.last_rates_attempt_at = Some(Instant::now());
                         spawn_rates_loader(
                             worker_tx.clone(),
                             Arc::clone(&state.last_rates_success_ms),
                             Arc::clone(&state.rates_state),
                             want_force,
-                            send_disk_cache,
                         );
                     }
                     let scan_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -855,12 +868,11 @@ pub fn spawn_background_scanner(
 fn spawn_rates_loader(
     tx_rates: mpsc::Sender<WorkerMsg>,
     last_success_ms: Arc<AtomicI64>,
-    rates_state: Arc<Mutex<(bool, bool)>>,
+    rates_state: Arc<Mutex<RatesSyncState>>,
     mut force_remote: bool,
-    send_disk_cache: bool,
 ) {
     struct ClearOnDrop {
-        state: Arc<Mutex<(bool, bool)>>,
+        state: Arc<Mutex<RatesSyncState>>,
         armed: bool,
     }
     impl Drop for ClearOnDrop {
@@ -868,7 +880,7 @@ fn spawn_rates_loader(
             if self.armed
                 && let Ok(mut rs) = self.state.lock()
             {
-                rs.0 = false;
+                rs.in_flight = false;
             }
         }
     }
@@ -880,15 +892,34 @@ fn spawn_rates_loader(
                 state: Arc::clone(&state_for_thread),
                 armed: true,
             };
-            let (cached, fresh_mtime_ms) = load_cached_rates();
-            if send_disk_cache {
+            let (cached, fresh_mtime_ms, disk_stamp) = load_cached_rates_with_stamp();
+            let should_publish_disk = if let Ok(mut rs) = state_for_thread.lock() {
+                let changed = !rs.sent_initial
+                    || (disk_stamp.is_some() && disk_stamp != rs.last_published_disk_stamp);
+                if changed {
+                    rs.sent_initial = true;
+                    if disk_stamp.is_some() {
+                        rs.last_published_disk_stamp = disk_stamp;
+                    }
+                }
+                changed
+            } else {
+                false
+            };
+            if should_publish_disk {
                 let _ = tx_rates.send(WorkerMsg::Rates(Arc::new(cached)));
             }
             loop {
                 if !force_remote && let Some(mtime_ms) = fresh_mtime_ms {
                     last_success_ms.store(mtime_ms, Ordering::Release);
-                } else if let Some(remote) = fetch_remote_rates() {
+                } else if let Some((remote, next_stamp)) = fetch_remote_rates() {
                     last_success_ms.store(chrono::Utc::now().timestamp_millis(), Ordering::Release);
+                    if let Ok(mut rs) = state_for_thread.lock() {
+                        rs.sent_initial = true;
+                        if next_stamp.is_some() {
+                            rs.last_published_disk_stamp = next_stamp;
+                        }
+                    }
                     let _ = tx_rates.send(WorkerMsg::Rates(Arc::new(remote)));
                 } else if let Some(mtime_ms) = fresh_mtime_ms
                     && last_success_ms.load(Ordering::Acquire) == 0
@@ -896,12 +927,12 @@ fn spawn_rates_loader(
                     last_success_ms.store(mtime_ms, Ordering::Release);
                 }
                 if let Ok(mut rs) = state_for_thread.lock() {
-                    if rs.1 {
-                        rs.1 = false;
+                    if rs.force_pending {
+                        rs.force_pending = false;
                         force_remote = true;
                         continue;
                     }
-                    rs.0 = false;
+                    rs.in_flight = false;
                     guard.armed = false;
                 }
                 break;
@@ -910,7 +941,7 @@ fn spawn_rates_loader(
         .is_err()
         && let Ok(mut rs) = rates_state.lock()
     {
-        rs.0 = false;
+        rs.in_flight = false;
     }
 }
 
@@ -1060,6 +1091,7 @@ fn run_scan_core(
 
     if state.pending_cache_reset {
         state.recover_corrupt_cache(cache_path);
+        entries_refreshed_from_disk = true;
     } else if state.sql_cache.is_none() {
         match UsageSqlCache::open_with_recovery_salvaged(cache_path) {
             Ok(OpenRecoveryOutcome::Opened(cache)) => {
@@ -1112,10 +1144,10 @@ fn run_scan_core(
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     state.recover_corrupt_cache(cache_path);
                     state.cache_loaded = state.sql_cache.is_some();
+                    entries_refreshed_from_disk = true;
                 }
                 Err(err) if is_db_moved_error(&err) => {
-                    state.sql_cache = None;
-                    state.known_disk_revs.clear();
+                    state.handle_cache_file_replaced();
                 }
                 Err(_) => {}
             }
@@ -1356,6 +1388,7 @@ fn run_scan_core(
     if let Some(ref ctx) = live
         && ctx.silent
         && state.has_completed_once
+        && state.last_emitted_retention_days == Some(retention_days)
         && !entries_refreshed_from_disk
         && work_items.is_empty()
         && !needs_disk_prune
@@ -1505,7 +1538,7 @@ fn run_scan_core(
         || state.pending_ag_prune
         || entries_have_expired_non_ag(&state.entries, scan_since_ms)
     {
-        if !state.pending_dirty_keys.is_empty() {
+        if !state.pending_dirty_keys.is_empty() || state.check_cache_file_replaced(cache_path) {
             state.pending_ag_prune = true;
         } else if let Some(ref mut cache) = state.sql_cache {
             match cache.prune_expired(&mut state.entries, retention_days, now_ms) {
@@ -1534,9 +1567,7 @@ fn run_scan_core(
                     state.recover_corrupt_cache(cache_path);
                 }
                 Err(err) if is_db_moved_error(&err) => {
-                    state.sql_cache = None;
-                    state.cache_loaded = false;
-                    state.known_disk_revs.clear();
+                    state.handle_cache_file_replaced();
                     state.pending_ag_prune = true;
                 }
                 Err(_) => {
@@ -1570,6 +1601,7 @@ fn run_scan_core(
         || (work_items_executed == 0 && cached_hits == 0 && tracks.values().any(|t| t.had_error));
 
     state.has_completed_once = true;
+    state.last_emitted_retention_days = Some(retention_days);
     state.last_emitted_day = local_day_string(done_ms);
     state.last_emitted_minute_bucket = done_ms.div_euclid(60_000);
 
@@ -3574,15 +3606,28 @@ mod tests {
             claude: vec![root.join("claude")],
             ..Default::default()
         };
+        struct RestorePerms(PathBuf, u32);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
         let mut st = PersistentScannerState::new();
         st.sql_cache = Some(UsageSqlCache::open_at(&cache_path).unwrap());
+        let _ro_guard = RestorePerms(cache_dir.clone(), 0o755);
         fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::File::create(cache_dir.join(".perm_probe")).is_ok() {
+            let _ = fs::remove_file(cache_dir.join(".perm_probe"));
+            drop(_ro_guard);
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
         let first = st.scan_isolated(&cache_path, &dirs, None, now_ms);
         assert!(st.pending_cache_reset);
         assert!(st.sql_cache.is_none());
         assert!(first.records.len() > 1);
 
-        fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(_ro_guard);
         let second = st.scan_isolated(&cache_path, &dirs, None, now_ms + 1_000);
         assert!(!st.pending_cache_reset);
         assert!(st.sql_cache.is_some());
