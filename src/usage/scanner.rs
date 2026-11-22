@@ -1426,7 +1426,7 @@ fn run_scan_inner(
             let unchanged = state.file_metas.get(&key).is_some_and(|c| {
                 c.provider == UsageProviderKind::Antigravity
                     && fp.is_some()
-                    && c.fingerprint == fp
+                    && c.fingerprint.as_deref() == fp.as_deref()
                     && c.has_ag_unit
                     && c.scanned_since_ms <= scan_since_ms
             });
@@ -1478,7 +1478,7 @@ fn run_scan_inner(
             let unchanged = state.file_metas.get(&key).is_some_and(|c| {
                 c.provider == UsageProviderKind::OpenCode
                     && fp.is_some()
-                    && c.fingerprint == fp
+                    && c.fingerprint.as_deref() == fp.as_deref()
                     && c.scanned_since_ms <= scan_since_ms
             });
             if unchanged {
@@ -1523,8 +1523,8 @@ fn run_scan_inner(
                     && c.next_offset == size
                     && c.scanned_since_ms <= scan_since_ms
                     && c.fingerprint
-                        .as_ref()
-                        .is_none_or(|cf| Some(cf) == fp.as_ref())
+                        .as_deref()
+                        .is_none_or(|cf| Some(cf) == fp.as_deref())
             });
             if unchanged {
                 cached_hits += 1;
@@ -2013,8 +2013,8 @@ fn plan_transcript_provider(
                     c.file_size == size
                         && c.mtime_ms == mtime
                         && c.fingerprint
-                            .as_ref()
-                            .is_none_or(|cf| Some(cf) == fp.as_ref())
+                            .as_deref()
+                            .is_none_or(|cf| Some(cf) == fp.as_deref())
                 });
             let batched_large_append = !unchanged
                 && silent_large_batch
@@ -2554,19 +2554,33 @@ fn codex_response_id_from_dedupe<'a>(dedupe_key: &'a str, session_id: &str) -> O
     (!rid.is_empty()).then_some(rid)
 }
 
-const BLOOM_WORDS: usize = 262_144;
-const BLOOM_SLOTS: usize = BLOOM_WORDS * 32;
-const BLOOM_SLOT_MASK: usize = BLOOM_SLOTS - 1;
+const BLOOM_MIN_WORDS: usize = 65_536;
+const BLOOM_MAX_WORDS: usize = 2_097_152;
+const BLOOM_PROBES: u64 = 5;
 
 struct TwoBitBloom {
     words: Vec<u64>,
+    slot_mask: usize,
+    adds: usize,
 }
 
 impl TwoBitBloom {
-    fn new() -> Self {
+    fn with_estimated_keys(est_keys: usize) -> Self {
+        let target_slots = est_keys.saturating_mul(24);
+        let words = target_slots
+            .div_ceil(32)
+            .next_power_of_two()
+            .clamp(BLOOM_MIN_WORDS, BLOOM_MAX_WORDS);
         Self {
-            words: vec![0u64; BLOOM_WORDS],
+            words: vec![0u64; words],
+            slot_mask: words * 32 - 1,
+            adds: 0,
         }
+    }
+
+    #[inline]
+    fn slot_count(&self) -> usize {
+        self.slot_mask + 1
     }
 
     #[inline]
@@ -2591,9 +2605,10 @@ impl TwoBitBloom {
 
     #[inline]
     fn add(&mut self, provider: UsageProviderKind, key: &str) {
+        self.adds += 1;
         let (h1, h2) = Self::hashes(provider, key);
-        for i in 0..3u64 {
-            let slot = (h1.wrapping_add(i.wrapping_mul(h2)) as usize) & BLOOM_SLOT_MASK;
+        for i in 0..BLOOM_PROBES {
+            let slot = (h1.wrapping_add(i.wrapping_mul(h2)) as usize) & self.slot_mask;
             let word_idx = slot >> 5;
             let shift = (slot & 31) << 1;
             let cur = (self.words[word_idx] >> shift) & 3;
@@ -2606,8 +2621,8 @@ impl TwoBitBloom {
     #[inline]
     fn is_multi(&self, provider: UsageProviderKind, key: &str) -> bool {
         let (h1, h2) = Self::hashes(provider, key);
-        for i in 0..3u64 {
-            let slot = (h1.wrapping_add(i.wrapping_mul(h2)) as usize) & BLOOM_SLOT_MASK;
+        for i in 0..BLOOM_PROBES {
+            let slot = (h1.wrapping_add(i.wrapping_mul(h2)) as usize) & self.slot_mask;
             let word_idx = slot >> 5;
             let shift = (slot & 31) << 1;
             if ((self.words[word_idx] >> shift) & 3) < 2 {
@@ -2705,7 +2720,18 @@ fn build_rollup_from_cache(
     since_ms: i64,
     now_ms: i64,
 ) -> (UsageRollup, Option<i64>, Option<i64>) {
-    build_rollup_from_stream(since_ms, now_ms, &mut |visit| {
+    let mut non_codex_files = 0usize;
+    let mut non_codex_bytes = 0u64;
+    for meta in state.file_metas.values() {
+        if meta.provider != UsageProviderKind::Codex
+            && meta.provider != UsageProviderKind::Antigravity
+        {
+            non_codex_files += 1;
+            non_codex_bytes = non_codex_bytes.saturating_add(meta.file_size);
+        }
+    }
+    let est_keys = ((non_codex_bytes / 1500) as usize).max(non_codex_files.saturating_mul(100));
+    build_rollup_from_stream(since_ms, now_ms, est_keys, &mut |visit| {
         stream_state_entries(state, cache_path, visit);
     })
 }
@@ -2713,10 +2739,11 @@ fn build_rollup_from_cache(
 fn build_rollup_from_stream(
     since_ms: i64,
     now_ms: i64,
+    est_keys: usize,
     stream: &mut dyn FnMut(EntryCallback<'_>),
 ) -> (UsageRollup, Option<i64>, Option<i64>) {
     let mut rollup = RollupBuilder::new(now_ms);
-    let mut bloom = TwoBitBloom::new();
+    let mut bloom = TwoBitBloom::with_estimated_keys(est_keys);
     let mut next_ag: Option<i64> = None;
     let mut next_non_ag: Option<i64> = None;
     let mut need_pass2 = false;
@@ -2760,9 +2787,6 @@ fn build_rollup_from_stream(
                         *codex_session_files
                             .entry(r.session_id.to_string())
                             .or_insert(0) += 1;
-                    }
-                    if let Some(dk) = r.dedupe_key.as_deref() {
-                        bloom.add(UsageProviderKind::Codex, dk);
                     }
                 }
             }
@@ -2925,161 +2949,175 @@ fn build_rollup_from_stream(
         });
     }
 
+    let stripes = if bloom.adds > bloom.slot_count() / 10 {
+        (bloom.adds / (bloom.slot_count() / 10)).clamp(2, 64)
+    } else {
+        1
+    };
     let mut cross_file_seen: HashMap<(UsageProviderKind, Arc<str>), UsageRecord> = HashMap::new();
     let mut codex_multi_records: Vec<UsageRecord> = Vec::new();
     let mut codex_dedup_by_key: HashMap<Arc<str>, (usize, u64)> = HashMap::new();
     let mut codex_sig_slots: HashMap<CodexExactSigOwned, Vec<usize>> = HashMap::new();
     let mut codex_slot_files: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut pending_unkeyed_codex: Vec<(usize, UsageRecord, CodexExactSigOwned)> = Vec::new();
-    let mut file_idx = 0usize;
 
-    stream(&mut |entry| {
-        let cur_file_idx = file_idx;
-        file_idx += 1;
-        match entry.provider {
-            UsageProviderKind::Antigravity => {}
-            UsageProviderKind::Codex => {
-                for rec in entry.records {
-                    if since_ms > 0 && rec.timestamp_ms < since_ms {
-                        continue;
+    for stripe in 0..stripes {
+        let mut file_idx = 0usize;
+        stream(&mut |entry| {
+            let cur_file_idx = file_idx;
+            file_idx += 1;
+            match entry.provider {
+                UsageProviderKind::Antigravity => {}
+                UsageProviderKind::Codex => {
+                    if stripe != 0 {
+                        return;
                     }
-                    if !codex_resp_by_session.is_empty()
-                        && let Some(dk) = rec.dedupe_key.as_deref()
-                        && let Some(rid) =
-                            codex_response_id_from_dedupe(dk, rec.session_id.as_ref())
-                    {
-                        let mut cur = codex_parent_by_session
-                            .get(rec.session_id.as_ref())
-                            .map(String::as_str);
-                        let mut in_ancestor = false;
-                        for _ in 0..32 {
-                            let Some(anc) = cur else {
-                                break;
-                            };
-                            if codex_resp_by_session
-                                .get(anc)
-                                .is_some_and(|set| set.contains(rid))
-                            {
-                                in_ancestor = true;
-                                break;
-                            }
-                            cur = codex_parent_by_session.get(anc).map(String::as_str);
-                        }
-                        if in_ancestor {
+                    for rec in entry.records {
+                        if since_ms > 0 && rec.timestamp_ms < since_ms {
                             continue;
                         }
-                    }
-                    let multi_file = !rec.session_id.is_empty()
-                        && codex_multi_sessions.contains(rec.session_id.as_ref());
-                    if multi_file {
-                        let sig = CodexExactSigOwned::from_record(&rec);
-                        if let Some(dk_arc) = rec.dedupe_key.as_ref().filter(|s| !s.is_empty()) {
-                            let toks = rec.totals.total_tokens();
-                            if let Some((idx, prev_toks)) = codex_dedup_by_key.get_mut(dk_arc) {
-                                let target_idx = *idx;
-                                if toks > *prev_toks {
-                                    *prev_toks = toks;
-                                    let prev_project =
-                                        codex_multi_records[target_idx].project.clone();
-                                    let mut next = rec;
-                                    if next.project.is_none() {
-                                        next.project = prev_project;
-                                    }
-                                    codex_multi_records[target_idx] = next;
-                                } else if codex_multi_records[target_idx].project.is_none()
-                                    && rec.project.is_some()
+                        if !codex_resp_by_session.is_empty()
+                            && let Some(dk) = rec.dedupe_key.as_deref()
+                            && let Some(rid) =
+                                codex_response_id_from_dedupe(dk, rec.session_id.as_ref())
+                        {
+                            let mut cur = codex_parent_by_session
+                                .get(rec.session_id.as_ref())
+                                .map(String::as_str);
+                            let mut in_ancestor = false;
+                            for _ in 0..32 {
+                                let Some(anc) = cur else {
+                                    break;
+                                };
+                                if codex_resp_by_session
+                                    .get(anc)
+                                    .is_some_and(|set| set.contains(rid))
                                 {
-                                    codex_multi_records[target_idx].project = rec.project;
+                                    in_ancestor = true;
+                                    break;
                                 }
-                                let files = codex_slot_files.entry(target_idx).or_default();
-                                if !files.contains(&cur_file_idx) {
-                                    files.push(cur_file_idx);
-                                }
-                                let slots = codex_sig_slots.entry(sig).or_default();
-                                if !slots.contains(&target_idx) {
-                                    slots.push(target_idx);
-                                }
+                                cur = codex_parent_by_session.get(anc).map(String::as_str);
+                            }
+                            if in_ancestor {
                                 continue;
                             }
-                            let idx = codex_multi_records.len();
-                            codex_dedup_by_key.insert(Arc::clone(dk_arc), (idx, toks));
-                            codex_slot_files.insert(idx, vec![cur_file_idx]);
-                            codex_sig_slots.entry(sig).or_default().push(idx);
-                            codex_multi_records.push(rec);
-                        } else {
-                            pending_unkeyed_codex.push((cur_file_idx, rec, sig));
                         }
-                    } else if let Some(ref dk_arc) = rec.dedupe_key {
-                        if bloom.is_multi(UsageProviderKind::Codex, dk_arc) {
-                            let key = (UsageProviderKind::Codex, Arc::clone(dk_arc));
-                            if let Some(held) = cross_file_seen.get_mut(&key) {
-                                merge_usage_records(UsageProviderKind::Codex, held, rec);
+                        let multi_file = !rec.session_id.is_empty()
+                            && codex_multi_sessions.contains(rec.session_id.as_ref());
+                        if multi_file {
+                            let sig = CodexExactSigOwned::from_record(&rec);
+                            if let Some(dk_arc) = rec.dedupe_key.as_ref().filter(|s| !s.is_empty())
+                            {
+                                let toks = rec.totals.total_tokens();
+                                if let Some((idx, prev_toks)) = codex_dedup_by_key.get_mut(dk_arc) {
+                                    let target_idx = *idx;
+                                    if toks > *prev_toks {
+                                        *prev_toks = toks;
+                                        let prev_project =
+                                            codex_multi_records[target_idx].project.clone();
+                                        let mut next = rec;
+                                        if next.project.is_none() {
+                                            next.project = prev_project;
+                                        }
+                                        codex_multi_records[target_idx] = next;
+                                    } else if codex_multi_records[target_idx].project.is_none()
+                                        && rec.project.is_some()
+                                    {
+                                        codex_multi_records[target_idx].project = rec.project;
+                                    }
+                                    let files = codex_slot_files.entry(target_idx).or_default();
+                                    if !files.contains(&cur_file_idx) {
+                                        files.push(cur_file_idx);
+                                    }
+                                    let slots = codex_sig_slots.entry(sig).or_default();
+                                    if !slots.contains(&target_idx) {
+                                        slots.push(target_idx);
+                                    }
+                                    continue;
+                                }
+                                let idx = codex_multi_records.len();
+                                codex_dedup_by_key.insert(Arc::clone(dk_arc), (idx, toks));
+                                codex_slot_files.insert(idx, vec![cur_file_idx]);
+                                codex_sig_slots.entry(sig).or_default().push(idx);
+                                codex_multi_records.push(rec);
                             } else {
-                                cross_file_seen.insert(key, rec);
+                                pending_unkeyed_codex.push((cur_file_idx, rec, sig));
                             }
                         } else {
                             rollup.push_record(&rec);
                         }
-                    } else {
-                        rollup.push_record(&rec);
                     }
                 }
-            }
-            UsageProviderKind::OpenCode => {
-                for rec in entry.records {
-                    if since_ms > 0 && rec.timestamp_ms < since_ms {
-                        continue;
-                    }
-                    let Some(dk) = rec.dedupe_key.as_deref() else {
-                        continue;
-                    };
-                    if !oc_suppressed_ids.is_empty()
-                        && !dk.contains('\x1f')
-                        && let Some(msg_id) = dk.strip_prefix("opencode:")
-                        && oc_suppressed_ids.contains(msg_id)
-                    {
-                        continue;
-                    }
-                    let base = dk.split('\x1f').next().unwrap_or(dk);
-                    let id = base.strip_prefix("opencode:").unwrap_or(base);
-                    let canon = oc_alias_to_canon.get(id).map(String::as_str);
-                    if canon.is_some() || bloom.is_multi(UsageProviderKind::OpenCode, id) {
-                        let key = (
-                            UsageProviderKind::OpenCode,
-                            Arc::<str>::from(canon.unwrap_or(id)),
-                        );
-                        if let Some(held) = cross_file_seen.get_mut(&key) {
-                            merge_usage_records(UsageProviderKind::OpenCode, held, rec);
-                        } else {
-                            cross_file_seen.insert(key, rec);
+                UsageProviderKind::OpenCode => {
+                    for rec in entry.records {
+                        if since_ms > 0 && rec.timestamp_ms < since_ms {
+                            continue;
                         }
-                    } else {
-                        rollup.push_record(&rec);
-                    }
-                }
-            }
-            _ => {
-                for rec in entry.records {
-                    if since_ms > 0 && rec.timestamp_ms < since_ms {
-                        continue;
-                    }
-                    let Some(ref dk_arc) = rec.dedupe_key else {
-                        continue;
-                    };
-                    if bloom.is_multi(rec.provider, dk_arc) {
-                        let key = (rec.provider, Arc::clone(dk_arc));
-                        if let Some(held) = cross_file_seen.get_mut(&key) {
-                            merge_usage_records(rec.provider, held, rec);
-                        } else {
-                            cross_file_seen.insert(key, rec);
+                        let Some(dk) = rec.dedupe_key.as_deref() else {
+                            continue;
+                        };
+                        if !oc_suppressed_ids.is_empty()
+                            && !dk.contains('\x1f')
+                            && let Some(msg_id) = dk.strip_prefix("opencode:")
+                            && oc_suppressed_ids.contains(msg_id)
+                        {
+                            continue;
                         }
-                    } else {
-                        rollup.push_record(&rec);
+                        let base = dk.split('\x1f').next().unwrap_or(dk);
+                        let id = base.strip_prefix("opencode:").unwrap_or(base);
+                        let canon = oc_alias_to_canon.get(id).map(String::as_str);
+                        if canon.is_some() || bloom.is_multi(UsageProviderKind::OpenCode, id) {
+                            let target = canon.unwrap_or(id);
+                            if stripes > 1 {
+                                let (h1, _) =
+                                    TwoBitBloom::hashes(UsageProviderKind::OpenCode, target);
+                                if (h1 as usize) % stripes != stripe {
+                                    continue;
+                                }
+                            }
+                            let key = (UsageProviderKind::OpenCode, Arc::<str>::from(target));
+                            if let Some(held) = cross_file_seen.get_mut(&key) {
+                                merge_usage_records(UsageProviderKind::OpenCode, held, rec);
+                            } else {
+                                cross_file_seen.insert(key, rec);
+                            }
+                        } else if stripe == 0 {
+                            rollup.push_record(&rec);
+                        }
+                    }
+                }
+                _ => {
+                    for rec in entry.records {
+                        if since_ms > 0 && rec.timestamp_ms < since_ms {
+                            continue;
+                        }
+                        let Some(ref dk_arc) = rec.dedupe_key else {
+                            continue;
+                        };
+                        if bloom.is_multi(rec.provider, dk_arc) {
+                            if stripes > 1 {
+                                let (h1, _) = TwoBitBloom::hashes(rec.provider, dk_arc);
+                                if (h1 as usize) % stripes != stripe {
+                                    continue;
+                                }
+                            }
+                            let key = (rec.provider, Arc::clone(dk_arc));
+                            if let Some(held) = cross_file_seen.get_mut(&key) {
+                                merge_usage_records(rec.provider, held, rec);
+                            } else {
+                                cross_file_seen.insert(key, rec);
+                            }
+                        } else if stripe == 0 {
+                            rollup.push_record(&rec);
+                        }
                     }
                 }
             }
+        });
+        for rec in cross_file_seen.drain().map(|(_, v)| v) {
+            rollup.push_record(&rec);
         }
-    });
+    }
 
     for (f_idx, rec, sig) in pending_unkeyed_codex {
         let slots = codex_sig_slots.entry(sig).or_default();
@@ -3101,9 +3139,6 @@ fn build_rollup_from_stream(
     }
 
     for rec in codex_multi_records {
-        rollup.push_record(&rec);
-    }
-    for rec in cross_file_seen.into_values() {
         rollup.push_record(&rec);
     }
 
@@ -3383,7 +3418,8 @@ fn build_rollup_from_entries(
 ) -> UsageRollup {
     let mut keys: Vec<&String> = entries.keys().collect();
     keys.sort_unstable();
-    let (rollup, _, _) = build_rollup_from_stream(since_ms, now_ms, &mut |visit| {
+    let est_keys: usize = entries.values().map(|e| e.records.len()).sum();
+    let (rollup, _, _) = build_rollup_from_stream(since_ms, now_ms, est_keys, &mut |visit| {
         for k in &keys {
             visit(entries[*k].clone());
         }

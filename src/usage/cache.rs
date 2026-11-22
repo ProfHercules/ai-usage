@@ -562,7 +562,6 @@ pub struct CachedFileEntry {
 
 #[derive(Debug, Clone)]
 pub struct CachedFileMeta {
-    pub key: String,
     pub provider: UsageProviderKind,
     pub file_size: u64,
     pub mtime_ms: i64,
@@ -570,7 +569,7 @@ pub struct CachedFileMeta {
     pub scanned_since_ms: i64,
     pub oversized_lines: u64,
     pub guard_hash: Option<u64>,
-    pub fingerprint: Option<String>,
+    pub fingerprint: Option<Box<str>>,
     pub codex_malformed_records: u64,
     pub has_ag_unit: bool,
     pub updated_at_ms: i64,
@@ -579,7 +578,6 @@ pub struct CachedFileMeta {
 impl CachedFileEntry {
     pub fn meta(&self) -> CachedFileMeta {
         CachedFileMeta {
-            key: self.key.clone(),
             provider: self.provider,
             file_size: self.file_size,
             mtime_ms: self.mtime_ms,
@@ -587,7 +585,7 @@ impl CachedFileEntry {
             scanned_since_ms: self.scanned_since_ms,
             oversized_lines: self.oversized_lines,
             guard_hash: self.guard_hash,
-            fingerprint: self.fingerprint.clone(),
+            fingerprint: self.fingerprint.as_deref().map(Box::from),
             codex_malformed_records: self.codex_state.as_ref().map_or(0, |s| s.malformed_records),
             has_ag_unit: self.ag_unit.is_some(),
             updated_at_ms: self.updated_at_ms,
@@ -713,7 +711,7 @@ fn execute_upsert(
     Ok(())
 }
 
-fn decode_cached_file_meta_row(row: &rusqlite::Row<'_>) -> Option<CachedFileMeta> {
+fn decode_cached_file_meta_row(row: &rusqlite::Row<'_>) -> Option<(String, CachedFileMeta)> {
     let key: String = row.get(1).ok()?;
     let provider_raw: String = row.get(2).ok()?;
     let provider = UsageProviderKind::from_id(&provider_raw)?;
@@ -730,20 +728,22 @@ fn decode_cached_file_meta_row(row: &rusqlite::Row<'_>) -> Option<CachedFileMeta
     let fingerprint: Option<String> = row.get(9).ok()?;
     let has_ag_unit: i64 = row.get(11).ok()?;
     let updated_at_ms: i64 = row.get(12).ok()?;
-    Some(CachedFileMeta {
+    Some((
         key,
-        provider,
-        file_size: file_size as u64,
-        mtime_ms,
-        next_offset: next_offset as u64,
-        scanned_since_ms,
-        oversized_lines: oversized_lines as u64,
-        guard_hash: guard_hash.map(|v| v as u64),
-        fingerprint,
-        codex_malformed_records: codex_malformed as u64,
-        has_ag_unit: has_ag_unit != 0,
-        updated_at_ms,
-    })
+        CachedFileMeta {
+            provider,
+            file_size: file_size as u64,
+            mtime_ms,
+            next_offset: next_offset as u64,
+            scanned_since_ms,
+            oversized_lines: oversized_lines as u64,
+            guard_hash: guard_hash.map(|v| v as u64),
+            fingerprint: fingerprint.map(String::into_boxed_str),
+            codex_malformed_records: codex_malformed as u64,
+            has_ag_unit: has_ag_unit != 0,
+            updated_at_ms,
+        },
+    ))
 }
 
 fn decode_cached_file_row(
@@ -896,14 +896,15 @@ impl UsageSqlCache {
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let rowid = row.get::<_, i64>(0).ok();
-                if let Some(meta) = decode_cached_file_meta_row(row) {
-                    map.insert(meta.key.clone(), meta);
+                if let Some((key, meta)) = decode_cached_file_meta_row(row) {
+                    map.insert(key, meta);
                 } else if let Some(id) = rowid {
                     bad_rowids.push(id);
                 }
             }
         }
         self.delete_rowids(&bad_rowids)?;
+        map.shrink_to_fit();
         Ok(map)
     }
 
