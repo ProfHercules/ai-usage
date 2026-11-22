@@ -309,17 +309,31 @@ pub fn aggregate_records(
     };
 
     let has_bounds = coarse_min_ms != i64::MIN || coarse_max_ms != i64::MAX;
+    let dedupe_min_ms = if coarse_min_ms == i64::MIN {
+        i64::MIN
+    } else {
+        coarse_min_ms.saturating_sub(super::format::DAY_MS)
+    };
+    let dedupe_max_ms = if coarse_max_ms == i64::MAX {
+        i64::MAX
+    } else {
+        coarse_max_ms.saturating_add(super::format::DAY_MS)
+    };
     let mut in_win_total = 0usize;
     let mut in_win_dedupe = 0usize;
-    let mut any_out_of_win_keyed = false;
+    let mut in_win_oc_dedupe = 0usize;
+    let mut any_out_of_win_oc_keyed = false;
     for raw in records {
         let in_coarse = raw.timestamp_ms >= coarse_min_ms && raw.timestamp_ms < coarse_max_ms;
         if raw.dedupe_key.is_some() {
             if in_coarse {
                 in_win_total += 1;
                 in_win_dedupe += 1;
-            } else {
-                any_out_of_win_keyed = true;
+                if raw.provider == UsageProviderKind::OpenCode {
+                    in_win_oc_dedupe += 1;
+                }
+            } else if raw.provider == UsageProviderKind::OpenCode {
+                any_out_of_win_oc_keyed = true;
             }
         } else if in_coarse {
             in_win_total += 1;
@@ -329,15 +343,16 @@ pub fn aggregate_records(
         return Vec::new();
     }
 
-    let in_window_keys: Option<FxHashSet<(UsageProviderKind, &str)>> =
-        if has_bounds && any_out_of_win_keyed && in_win_dedupe > 0 {
-            let mut set = FxHashSet::with_capacity_and_hasher(in_win_dedupe, Default::default());
+    let in_window_oc_keys: Option<FxHashSet<&str>> =
+        if has_bounds && any_out_of_win_oc_keyed && in_win_oc_dedupe > 0 {
+            let mut set = FxHashSet::with_capacity_and_hasher(in_win_oc_dedupe, Default::default());
             for raw in records {
-                if raw.timestamp_ms >= coarse_min_ms
+                if raw.provider == UsageProviderKind::OpenCode
+                    && raw.timestamp_ms >= coarse_min_ms
                     && raw.timestamp_ms < coarse_max_ms
                     && let Some(ref key) = raw.dedupe_key
                 {
-                    set.insert((raw.provider, key.as_ref()));
+                    set.insert(key.as_ref());
                 }
             }
             Some(set)
@@ -434,10 +449,16 @@ pub fn aggregate_records(
             if in_win_dedupe == 0 {
                 continue;
             }
-            if let Some(ref active_keys) = in_window_keys
-                && (raw.timestamp_ms < coarse_min_ms || raw.timestamp_ms >= coarse_max_ms)
-                && !active_keys.contains(&(raw.provider, key.as_ref()))
-            {
+            if raw.provider == UsageProviderKind::OpenCode {
+                if raw.timestamp_ms < coarse_min_ms || raw.timestamp_ms >= coarse_max_ms {
+                    let Some(ref oc_keys) = in_window_oc_keys else {
+                        continue;
+                    };
+                    if !oc_keys.contains(key.as_ref()) {
+                        continue;
+                    }
+                }
+            } else if raw.timestamp_ms < dedupe_min_ms || raw.timestamp_ms >= dedupe_max_ms {
                 continue;
             }
             None
@@ -562,22 +583,67 @@ pub fn aggregate_records(
                 } else if raw.provider == UsageProviderKind::OpenCode {
                     let a_tot = a.total_tokens();
                     let b_tot = b.total_tokens();
+                    let a_cost = valid_reported_cost(held.reported_cost_usd);
+                    let b_cost = valid_reported_cost(compact.reported_cost_usd);
                     let same_pricing_inputs = a == b
                         && held.model_idx == compact.model_idx
                         && held.rate_model_idx == compact.rate_model_idx
                         && held.speed == compact.speed
                         && held.cache_creation_1h_tokens == compact.cache_creation_1h_tokens;
-                    if b_tot > a_tot || (b_tot == a_tot && compact.timestamp_ms > held.timestamp_ms)
-                    {
+                    let prefer_b = match b_tot.cmp(&a_tot) {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Equal => {
+                            match compact.timestamp_ms.cmp(&held.timestamp_ms) {
+                                std::cmp::Ordering::Greater => true,
+                                std::cmp::Ordering::Less => false,
+                                std::cmp::Ordering::Equal => match (a_cost, b_cost) {
+                                    (Some(ac), Some(bc)) if ac.total_cmp(&bc).is_ne() => {
+                                        bc.total_cmp(&ac).is_gt()
+                                    }
+                                    (None, Some(_)) => true,
+                                    (Some(_), None) => false,
+                                    _ => {
+                                        let a_key = (
+                                            model_pool.get(held.model_idx),
+                                            if held.session_idx == NONE_IDX {
+                                                ""
+                                            } else {
+                                                sess_pool.get(held.session_idx)
+                                            },
+                                            if *held_proj == NONE_IDX {
+                                                ""
+                                            } else {
+                                                proj_pool.get(*held_proj)
+                                            },
+                                        );
+                                        let b_key = (
+                                            model_pool.get(compact.model_idx),
+                                            if compact.session_idx == NONE_IDX {
+                                                ""
+                                            } else {
+                                                sess_pool.get(compact.session_idx)
+                                            },
+                                            if project_idx == NONE_IDX {
+                                                ""
+                                            } else {
+                                                proj_pool.get(project_idx)
+                                            },
+                                        );
+                                        b_key > a_key
+                                    }
+                                },
+                            }
+                        }
+                    };
+                    if prefer_b {
                         let fallback_sess = held.session_idx;
-                        let fallback_cost = valid_reported_cost(held.reported_cost_usd);
+                        let fallback_cost = a_cost;
                         *held = compact;
                         if held.session_idx == NONE_IDX {
                             held.session_idx = fallback_sess;
                         }
-                        if same_pricing_inputs
-                            && valid_reported_cost(held.reported_cost_usd).is_none()
-                        {
+                        if same_pricing_inputs && b_cost.is_none() {
                             held.reported_cost_usd = fallback_cost;
                         }
                         if project_idx != NONE_IDX {
@@ -590,10 +656,8 @@ pub fn aggregate_records(
                         if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
                             held.session_idx = compact.session_idx;
                         }
-                        if same_pricing_inputs
-                            && valid_reported_cost(held.reported_cost_usd).is_none()
-                        {
-                            held.reported_cost_usd = valid_reported_cost(compact.reported_cost_usd);
+                        if same_pricing_inputs && a_cost.is_none() {
+                            held.reported_cost_usd = b_cost;
                         }
                     }
                 } else {
@@ -1801,7 +1865,7 @@ mod tests {
             &mut resolver,
         );
         let b_ba = aggregate_records(
-            &[newer_no_cost, older_cost],
+            &[newer_no_cost.clone(), older_cost],
             &window,
             &rates,
             None,
@@ -1814,6 +1878,43 @@ mod tests {
         assert!((m_ba.cost_usd - 0.123).abs() < 1e-9);
         assert_eq!(m_ab.cost_quality.provider_reported_records, 1);
         assert_eq!(m_ba.cost_quality.provider_reported_records, 1);
+
+        let tie_low = UsageRecord {
+            timestamp_ms: now_ms - 5_000,
+            reported_cost_usd: Some(0.10),
+            dedupe_key: Some("opencode:msg-cost-tie".into()),
+            ..newer_no_cost.clone()
+        };
+        let tie_high = UsageRecord {
+            reported_cost_usd: Some(0.25),
+            ..tie_low.clone()
+        };
+        let m_tie_ab = merge_buckets(
+            &aggregate_records(
+                &[tie_low.clone(), tie_high.clone()],
+                &window,
+                &rates,
+                None,
+                &HashMap::new(),
+                &mut resolver,
+            ),
+            &BTreeSet::new(),
+            |_| true,
+        );
+        let m_tie_ba = merge_buckets(
+            &aggregate_records(
+                &[tie_high, tie_low],
+                &window,
+                &rates,
+                None,
+                &HashMap::new(),
+                &mut resolver,
+            ),
+            &BTreeSet::new(),
+            |_| true,
+        );
+        assert!((m_tie_ab.cost_usd - 0.25).abs() < 1e-9);
+        assert!((m_tie_ba.cost_usd - 0.25).abs() < 1e-9);
 
         let huge_rates = RateTable::parse_litellm_json(&serde_json::json!({
             "custom/ovf-model": {

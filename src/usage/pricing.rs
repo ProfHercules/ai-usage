@@ -81,13 +81,26 @@ pub struct PricedUsage {
 }
 
 fn scale_rate_field(ov_std: f64, base_std: f64, base_val: f64) -> f64 {
+    if (ov_std - base_std).abs() == 0.0 {
+        return base_val;
+    }
     if base_std > 0.0 {
         let scaled = ov_std * (base_val / base_std);
         if scaled.is_finite() && scaled >= 0.0 {
             return scaled;
         }
     }
-    ov_std
+    base_val.max(ov_std)
+}
+
+fn scale_inherited_field(new_anchor: f64, base_anchor: f64, base_val: f64, fallback: f64) -> f64 {
+    if base_anchor > 0.0 {
+        let scaled = new_anchor * (base_val / base_anchor);
+        if scaled.is_finite() && scaled >= 0.0 {
+            return scaled;
+        }
+    }
+    fallback
 }
 
 fn scale_override_token_rates(
@@ -615,7 +628,12 @@ fn read_token_rates(
             return v;
         }
         if let Some(std_rate) = standard {
-            return scale_rate_field(input, std_rate.input_cost_per_token, field(std_rate));
+            return scale_inherited_field(
+                input,
+                std_rate.input_cost_per_token,
+                field(std_rate),
+                fallback,
+            );
         }
         fallback
     };
@@ -694,7 +712,7 @@ fn read_tiered_token_rates(
             return v;
         }
         if explicit_input.is_some() {
-            return scale_rate_field(input, base.input_cost_per_token, base_val);
+            return scale_inherited_field(input, base.input_cost_per_token, base_val, base_val);
         }
         base_val
     };
@@ -703,15 +721,17 @@ fn read_tiered_token_rates(
     let cache_creation_1h = if let Some(v) = explicit_cw1h {
         v
     } else if explicit_cw.is_some() {
-        scale_rate_field(
+        scale_inherited_field(
             cache_creation,
             base.cache_creation_cost_per_token,
             base.cache_creation_1h_cost_per_token,
+            cache_creation,
         )
     } else if explicit_input.is_some() {
-        scale_rate_field(
+        scale_inherited_field(
             input,
             base.input_cost_per_token,
+            base.cache_creation_1h_cost_per_token,
             base.cache_creation_1h_cost_per_token,
         )
     } else {
@@ -779,7 +799,7 @@ fn parse_context_threshold_k(key: &str) -> Option<u64> {
     if digits.is_empty() || digits.len() > 7 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    digits.parse::<u64>().ok()
+    digits.parse::<u64>().ok().filter(|&k| k > 0)
 }
 
 fn read_context_tiers(
@@ -787,8 +807,9 @@ fn read_context_tiers(
     base_speeds: &SpeedRates,
 ) -> Vec<ContextTier> {
     let mut thresholds: Vec<u64> = entry
-        .keys()
-        .filter_map(|key| parse_context_threshold_k(key))
+        .iter()
+        .filter(|(_, v)| v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0))
+        .filter_map(|(key, _)| parse_context_threshold_k(key))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -1832,5 +1853,52 @@ mod tests {
             cache_creation_1h_cost_per_token: 0.0,
         };
         assert!(scale_token_rates(overflow_rates, 1e308).is_none());
+    }
+
+    #[test]
+    fn zero_base_rates_and_null_or_zero_context_tiers_are_handled_safely() {
+        let doc = json!({
+            "provider_a/zero-out-model": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.0,
+                "output_cost_per_token_priority": 0.000012,
+                "input_cost_per_token_priority": 0.000002,
+                "input_cost_per_token_above_200k_tokens": 0.000003
+            },
+            "provider_a/zero-in-model": {
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.000005,
+                "cache_read_input_token_cost": 0.0,
+                "input_cost_per_token_above_100k_tokens": 0.000002
+            },
+            "provider_a/null-tier-model": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000004,
+                "input_cost_per_token_above_200k_tokens": null,
+                "input_cost_per_token_above_0k_tokens": 0.000009,
+                "input_cost_per_token_above_128k_tokens": 0.000002
+            },
+            "provider_b/null-tier-model": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000004,
+                "input_cost_per_token_above_128k_tokens": 0.000002
+            }
+        });
+        let table = RateTable::parse_litellm_json(&doc);
+
+        let zero_out = table.lookup("zero-out-model").unwrap();
+        let fast200 = zero_out.context_tiers[0].rate.fast.unwrap();
+        assert!((fast200.input_cost_per_token - 0.000006).abs() < 1e-12);
+        assert!((fast200.output_cost_per_token - 0.000012).abs() < 1e-12);
+
+        let zero_in = table.lookup("zero-in-model").unwrap();
+        let tier100 = zero_in.context_tiers[0].rate.standard;
+        assert_eq!(tier100.cache_read_cost_per_token, 0.0);
+
+        let alias_rate = table
+            .lookup("null-tier-model")
+            .expect("null and 0k tiers should not drop bare alias");
+        assert_eq!(alias_rate.context_tiers.len(), 1);
+        assert_eq!(alias_rate.context_tiers[0].threshold_tokens, 128_000);
     }
 }

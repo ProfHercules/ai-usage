@@ -559,6 +559,7 @@ pub struct PersistentScannerState {
     entries: HashMap<String, CachedFileEntry>,
     known_disk_revs: HashMap<String, Option<CacheRowRev>>,
     pending_dirty_keys: HashSet<String>,
+    pending_delete_keys: HashMap<String, Option<CacheRowRev>>,
     oversized_keys: HashSet<String>,
     pending_purge_rowids: Vec<i64>,
     last_statuses: Vec<ProviderSourceStatus>,
@@ -706,8 +707,44 @@ impl PersistentScannerState {
                 Err(_) => return (false, false),
             }
         }
+        let mut refreshed_any = false;
+        if !self.pending_delete_keys.is_empty() {
+            let Some(ref mut cache) = self.sql_cache else {
+                return (false, false);
+            };
+            let targets: Vec<(String, Option<CacheRowRev>)> = self
+                .pending_delete_keys
+                .iter()
+                .filter(|(k, _)| !self.entries.contains_key(*k))
+                .map(|(k, rev)| (k.clone(), rev.clone()))
+                .collect();
+            if targets.is_empty() {
+                self.pending_delete_keys.clear();
+            } else {
+                match cache.delete_keys_if_rev_matches(&targets) {
+                    Ok(peer_rows) => {
+                        self.pending_delete_keys.clear();
+                        for (k, fresh, rev) in peer_rows {
+                            self.oversized_keys.remove(&k);
+                            self.known_disk_revs.insert(k.clone(), Some(rev));
+                            self.entries.insert(k, fresh);
+                            refreshed_any = true;
+                        }
+                    }
+                    Err(err) if is_corrupt_sqlite_error(&err) => {
+                        self.recover_corrupt_cache(cache_path);
+                        return (self.sql_cache.is_some(), true);
+                    }
+                    Err(err) if is_db_moved_error(&err) => {
+                        self.handle_cache_file_replaced();
+                        return (false, false);
+                    }
+                    Err(_) => return (false, false),
+                }
+            }
+        }
         if self.pending_dirty_keys.is_empty() {
-            return (true, false);
+            return (true, refreshed_any);
         }
         let keys: Vec<String> = self.pending_dirty_keys.iter().cloned().collect();
         if let Some(ref mut cache) = self.sql_cache {
@@ -727,7 +764,7 @@ impl PersistentScannerState {
                     }
                     self.oversized_keys.extend(oversized);
                     self.pending_dirty_keys = deferred;
-                    (true, !res.refreshed_keys.is_empty())
+                    (true, refreshed_any || !res.refreshed_keys.is_empty())
                 }
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     self.recover_corrupt_cache(cache_path);
@@ -737,10 +774,10 @@ impl PersistentScannerState {
                     self.handle_cache_file_replaced();
                     (false, false)
                 }
-                Err(_) => (false, false),
+                Err(_) => (false, refreshed_any),
             }
         } else {
-            (false, false)
+            (false, refreshed_any)
         }
     }
 }
@@ -1314,6 +1351,7 @@ fn run_scan_core(
     let mut tracks: HashMap<UsageProviderKind, ProviderTrack> = HashMap::new();
     let mut work_items: Vec<WorkItem> = Vec::new();
     let mut cached_hits = 0usize;
+    let mut batched_deferred_appends = 0usize;
 
     let silent_large_batch = live.as_ref().is_some_and(|ctx| ctx.silent);
     plan_transcript_provider(
@@ -1326,6 +1364,7 @@ fn run_scan_core(
         &mut tracks,
         &mut work_items,
         &mut cached_hits,
+        &mut batched_deferred_appends,
     );
     plan_transcript_provider(
         TaskKind::Codex,
@@ -1337,6 +1376,7 @@ fn run_scan_core(
         &mut tracks,
         &mut work_items,
         &mut cached_hits,
+        &mut batched_deferred_appends,
     );
     plan_transcript_provider(
         TaskKind::Grok,
@@ -1348,6 +1388,7 @@ fn run_scan_core(
         &mut tracks,
         &mut work_items,
         &mut cached_hits,
+        &mut batched_deferred_appends,
     );
     plan_transcript_provider(
         TaskKind::Pi,
@@ -1359,6 +1400,7 @@ fn run_scan_core(
         &mut tracks,
         &mut work_items,
         &mut cached_hits,
+        &mut batched_deferred_appends,
     );
     plan_transcript_provider(
         TaskKind::Muse,
@@ -1370,6 +1412,7 @@ fn run_scan_core(
         &mut tracks,
         &mut work_items,
         &mut cached_hits,
+        &mut batched_deferred_appends,
     );
 
     // Antigravity SQLite DBs
@@ -1531,7 +1574,7 @@ fn run_scan_core(
         } else {
             HashMap::new()
         };
-        let mut deleted_over_keys: Vec<String> = Vec::new();
+        let mut deleted_over_targets: Vec<(String, Option<CacheRowRev>)> = Vec::new();
         for k in over_keys {
             let Some(provider) = state.entries.get(&k).map(|e| e.provider) else {
                 state.oversized_keys.remove(&k);
@@ -1570,10 +1613,10 @@ fn run_scan_core(
                     }
                 }
                 if should_remove {
+                    let expected_rev = state.known_disk_revs.remove(&k).flatten();
                     state.entries.remove(&k);
                     state.oversized_keys.remove(&k);
-                    state.known_disk_revs.remove(&k);
-                    deleted_over_keys.push(k);
+                    deleted_over_targets.push((k, expected_rev));
                     pruned_oversized = true;
                 } else if pruned_any {
                     state.oversized_keys.remove(&k);
@@ -1592,28 +1635,45 @@ fn run_scan_core(
                 pruned_oversized = true;
             }
             if e.records.is_empty() && !Path::new(&k).exists() {
+                let expected_rev = state.known_disk_revs.remove(&k).flatten();
                 state.entries.remove(&k);
                 state.oversized_keys.remove(&k);
-                state.known_disk_revs.remove(&k);
-                deleted_over_keys.push(k);
+                deleted_over_targets.push((k, expected_rev));
                 pruned_oversized = true;
             } else if had_expired {
                 state.oversized_keys.remove(&k);
                 state.pending_dirty_keys.insert(k);
             }
         }
-        if !deleted_over_keys.is_empty()
-            && let Some(ref mut cache) = state.sql_cache
-        {
-            match cache.delete_keys(&deleted_over_keys) {
-                Ok(()) => {}
-                Err(err) if is_corrupt_sqlite_error(&err) => {
-                    state.recover_corrupt_cache(cache_path);
+        if !deleted_over_targets.is_empty() {
+            if let Some(ref mut cache) = state.sql_cache {
+                match cache.delete_keys_if_rev_matches(&deleted_over_targets) {
+                    Ok(peer_rows) => {
+                        for (k, fresh, rev) in peer_rows {
+                            state.oversized_keys.remove(&k);
+                            state.known_disk_revs.insert(k.clone(), Some(rev));
+                            state.entries.insert(k, fresh);
+                        }
+                    }
+                    Err(err) if is_corrupt_sqlite_error(&err) => {
+                        state.recover_corrupt_cache(cache_path);
+                    }
+                    Err(err) if is_db_moved_error(&err) => {
+                        for (k, rev) in deleted_over_targets {
+                            state.pending_delete_keys.insert(k, rev);
+                        }
+                        state.handle_cache_file_replaced();
+                    }
+                    Err(_) => {
+                        for (k, rev) in deleted_over_targets {
+                            state.pending_delete_keys.insert(k, rev);
+                        }
+                    }
                 }
-                Err(err) if is_db_moved_error(&err) => {
-                    state.handle_cache_file_replaced();
+            } else {
+                for (k, rev) in deleted_over_targets {
+                    state.pending_delete_keys.insert(k, rev);
                 }
-                Err(_) => {}
             }
         }
         if pruned_oversized {
@@ -1661,7 +1721,9 @@ fn run_scan_core(
         && build_statuses(&tracks) == state.last_statuses
     {
         let done_ms = chrono::Utc::now().timestamp_millis();
-        if cached_hits > 0 || !tracks.values().any(|t| t.had_error) {
+        if batched_deferred_appends == 0
+            && (cached_hits > 0 || !tracks.values().any(|t| t.had_error))
+        {
             ctx.last_refreshed_at_ms.store(done_ms, Ordering::Release);
         }
         if clock_rolled {
@@ -1909,6 +1971,8 @@ fn run_scan_core(
     if let Some(ctx) = live.take() {
         let reported_at_ms = if scan_failed_completely {
             0
+        } else if batched_deferred_appends > 0 {
+            ctx.last_refreshed_at_ms.load(Ordering::Acquire)
         } else {
             ctx.last_refreshed_at_ms.store(done_ms, Ordering::Release);
             done_ms
@@ -2004,6 +2068,7 @@ fn plan_transcript_provider(
     tracks: &mut HashMap<UsageProviderKind, ProviderTrack>,
     work_items: &mut Vec<WorkItem>,
     cached_hits: &mut usize,
+    batched_deferred_appends: &mut usize,
 ) {
     let provider = kind.provider();
     let track = tracks.entry(provider).or_default();
@@ -2037,7 +2102,7 @@ fn plan_transcript_provider(
                     && same_unix_file_id(c.fingerprint.as_deref(), fp.as_deref())
                     && now_ms >= c.updated_at_ms
                     && {
-                        let mult = (size / LARGE_ACTIVE_FILE_BYTES).clamp(1, 10) as i64;
+                        let mult = (size / LARGE_ACTIVE_FILE_BYTES).clamp(1, 2) as i64;
                         now_ms - c.updated_at_ms < mult * LARGE_ACTIVE_BASE_BATCH_MS
                     }
             });
@@ -2054,7 +2119,11 @@ fn plan_transcript_provider(
                     track.had_error = true;
                 }
             }
-            *cached_hits += 1;
+            if batched_large_append {
+                *batched_deferred_appends += 1;
+            } else {
+                *cached_hits += 1;
+            }
             continue;
         }
 
@@ -5461,6 +5530,74 @@ mod tests {
                 .contains_key(&ag_key)
         );
 
+        let peer_key = root
+            .join("vanished_peer_newer.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let peer_disk_entry = CachedFileEntry {
+            key: peer_key.clone(),
+            provider: UsageProviderKind::Claude,
+            file_size: 200,
+            mtime_ms: now_ms - DAY_MS,
+            next_offset: 200,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: vec![UsageRecord {
+                provider: UsageProviderKind::Claude,
+                timestamp_ms: now_ms - DAY_MS,
+                model: "claude-sonnet-4-6".into(),
+                rate_model: None,
+                session_id: "peer-live".into(),
+                project: None,
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 999,
+                    cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    output_tokens: 99,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: None,
+                speed: UsageSpeed::Standard,
+                dedupe_key: None,
+            }],
+            updated_at_ms: now_ms,
+        };
+        let stale_over_entry = CachedFileEntry {
+            records: vec![UsageRecord {
+                timestamp_ms: now_ms - 30 * DAY_MS,
+                ..peer_disk_entry.records[0].clone()
+            }],
+            updated_at_ms: now_ms - 30 * DAY_MS,
+            ..peer_disk_entry.clone()
+        };
+        let mut peer_conn = UsageSqlCache::open_at(&cache_path).unwrap();
+        peer_conn
+            .upsert_batch(std::slice::from_ref(&peer_disk_entry))
+            .unwrap();
+        drop(peer_conn);
+
+        st.entries.insert(peer_key.clone(), stale_over_entry);
+        st.known_disk_revs.insert(peer_key.clone(), None);
+        st.oversized_keys.insert(peer_key.clone());
+
+        let s3 = st.scan_isolated(&cache_path, &dirs, Some(7), now_ms);
+        assert_eq!(s3.records.len(), 1);
+        assert_eq!(s3.records[0].totals.uncached_input_tokens, 999);
+        assert!(
+            st.sql_cache
+                .as_ref()
+                .unwrap()
+                .load_all_entries()
+                .unwrap()
+                .contains_key(&peer_key)
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -5532,7 +5669,8 @@ mod tests {
             Some(&mut silent_ctx),
         );
         assert_eq!(s_silent.work_items_executed, 0);
-        assert_eq!(s_silent.cached_hits, 1);
+        assert_eq!(s_silent.cached_hits, 0);
+        assert_eq!(last_ref.load(Ordering::Acquire), 0);
 
         let mut manual_ctx = LiveStreamCtx {
             scan_id: 2,
@@ -5551,6 +5689,7 @@ mod tests {
             Some(&mut manual_ctx),
         );
         assert_eq!(s_manual.work_items_executed, 1);
+        assert!(last_ref.load(Ordering::Acquire) > 0);
         let mut saw_two = false;
         while let Ok(msg) = wrx.try_recv() {
             if let WorkerMsg::ScanCompleted { records, .. } = msg

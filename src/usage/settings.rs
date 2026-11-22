@@ -943,7 +943,8 @@ impl AppSettings {
                 let _ = fs::remove_file(&tmp);
                 return false;
             }
-            Self::sync_parent_dir(target)
+            let _ = Self::sync_parent_dir(target);
+            true
         } else {
             let _ = fs::remove_file(&tmp);
             false
