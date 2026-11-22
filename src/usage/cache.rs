@@ -14,7 +14,7 @@ use super::settings::app_data_dir;
 use super::types::{UsageProviderKind, UsageRecord, UsageSpeed, UsageTokenTotals};
 use super::{FxHashMap, FxHashSet};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 9;
+pub const CACHE_SCHEMA_VERSION: u32 = 10;
 const RECORDS_BIN_VERSION: u8 = 1;
 const AG_UNIT_BIN_VERSION: u8 = 1;
 const MAX_DECODE_ITEMS: usize = 5_000_000;
@@ -618,6 +618,7 @@ impl CachedFileEntry {
 pub struct UpsertCheckedResult {
     pub refreshed_keys: Vec<String>,
     pub deferred_keys: Vec<String>,
+    pub oversized_keys: Vec<String>,
 }
 
 pub struct CacheLoadResult {
@@ -631,10 +632,29 @@ pub fn usage_cache_db_path() -> PathBuf {
     app_data_dir().join("usage-cache.db")
 }
 
+#[allow(unsafe_code)]
+fn enable_persist_wal(conn: &Connection) {
+    let mut flag: std::ffi::c_int = 1;
+    unsafe {
+        let _ = rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&raw mut flag).cast::<std::ffi::c_void>(),
+        );
+    }
+}
+
+fn read_data_version(conn: &Connection) -> Option<i64> {
+    conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+        .ok()
+}
+
 pub struct UsageSqlCache {
     path: PathBuf,
     conn: Option<Connection>,
     opened_file_id: Option<(u64, u64)>,
+    last_data_version: Option<i64>,
     lock_on_drop: bool,
 }
 
@@ -1020,16 +1040,34 @@ const UPSERT_CACHED_FILE_SQL: &str = "INSERT INTO cached_files (
     records_blob = excluded.records_blob,
     updated_at_ms = excluded.updated_at_ms";
 
+fn is_too_big_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.extended_code == rusqlite::ffi::SQLITE_TOOBIG
+                || e.code == rusqlite::ErrorCode::TooBig
+    )
+}
+
 fn execute_upsert(
     stmt: &mut rusqlite::Statement<'_>,
     entry: &CachedFileEntry,
 ) -> rusqlite::Result<()> {
-    let records_blob = try_encode_records_bin(&entry.records).ok_or_else(|| {
-        rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
-            Some("cache entry exceeds maximum binary record count".to_string()),
-        )
-    })?;
+    execute_upsert_limited(stmt, entry, MAX_DECODE_ITEMS)
+}
+
+fn execute_upsert_limited(
+    stmt: &mut rusqlite::Statement<'_>,
+    entry: &CachedFileEntry,
+    max_items: usize,
+) -> rusqlite::Result<()> {
+    let records_blob =
+        try_encode_records_bin_limited(&entry.records, max_items).ok_or_else(|| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+                Some("cache entry exceeds maximum binary record count".to_string()),
+            )
+        })?;
     let codex_state_json = entry
         .codex_state
         .as_ref()
@@ -1039,7 +1077,7 @@ fn execute_upsert(
         .as_ref()
         .and_then(|s| serde_json::to_string(s).ok());
     let ag_unit_blob = match entry.ag_unit.as_ref() {
-        Some(u) => Some(try_encode_ag_unit_bin(u).ok_or_else(|| {
+        Some(u) => Some(try_encode_ag_unit_bin_limited(u, max_items).ok_or_else(|| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
                 Some("antigravity cache unit exceeds maximum binary item count".to_string()),
@@ -1301,6 +1339,11 @@ fn legacy_force_rescan(
                     | UsageProviderKind::OpenCode
                     | UsageProviderKind::Antigravity
             ))
+        || (from_version < 10
+            && matches!(
+                provider,
+                UsageProviderKind::Codex | UsageProviderKind::OpenCode
+            ))
 }
 
 fn migrate_legacy_streaming_in_tx(
@@ -1427,7 +1470,7 @@ fn migrate_legacy_streaming_in_tx(
                     if legacy_force_rescan(from_version, layout.has_scanned_since, provider) {
                         m.scanned_since_ms = i64::MAX;
                     }
-                    if from_version < 9 && provider == UsageProviderKind::Codex {
+                    if from_version < 10 && provider == UsageProviderKind::Codex {
                         m.codex_state_json = None;
                     }
                     let bad_codex = m
@@ -1541,7 +1584,7 @@ fn decode_legacy_salvage_row(
             if legacy_force_rescan(from_version, layout.has_scanned_since, provider) {
                 m.scanned_since_ms = i64::MAX;
             }
-            if from_version < 9 && provider == UsageProviderKind::Codex {
+            if from_version < 10 && provider == UsageProviderKind::Codex {
                 m.codex_state_json = None;
             }
             m
@@ -1930,12 +1973,39 @@ fn acquire_recovery_lock(path: &Path, exclusive: bool) -> std::io::Result<fs::Fi
                     .open(&lock_path)
             })?
     };
-    if exclusive {
-        file.lock()?;
-    } else {
-        file.lock_shared()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let res = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match res {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "timed out waiting for cache recovery lock",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
     }
-    Ok(file)
+}
+
+fn format_file_identity(id: Option<(u64, u64)>) -> String {
+    match id {
+        Some((dev, ino)) => format!("{dev}:{ino}"),
+        None => String::new(),
+    }
+}
+
+fn parse_file_identity(raw: &str) -> Option<(u64, u64)> {
+    let (d, i) = raw.trim().split_once(':')?;
+    Some((d.parse().ok()?, i.parse().ok()?))
 }
 
 fn sync_parent_dir(path: &Path) {
@@ -1962,6 +2032,7 @@ fn finalize_interrupted_recovery_locked(path: &Path) {
     let mut lines = raw.lines();
     let staged_name = lines.next().unwrap_or("").trim();
     let backup_name = lines.next().unwrap_or("").trim();
+    let staged_id = lines.next().and_then(parse_file_identity);
     let staged_path = (!staged_name.is_empty()).then(|| parent.join(staged_name));
     let backup_base = (!backup_name.is_empty()).then(|| parent.join(backup_name));
 
@@ -1986,12 +2057,14 @@ fn finalize_interrupted_recovery_locked(path: &Path) {
     }
 
     if path.exists() {
-        for suffix in ["-journal", "-wal", "-shm"] {
-            let _ = fs::remove_file(sqlite_sidecar_path(path, suffix));
-        }
-        sync_parent_dir(path);
-        if !backup_name.is_empty() {
-            prune_old_corrupt_sqlite_backups(path, Some(backup_name));
+        if staged_id.is_some() && file_identity(path) == staged_id {
+            for suffix in ["-journal", "-wal", "-shm"] {
+                let _ = fs::remove_file(sqlite_sidecar_path(path, suffix));
+            }
+            sync_parent_dir(path);
+            if !backup_name.is_empty() {
+                prune_old_corrupt_sqlite_backups(path, Some(backup_name));
+            }
         }
         let _ = fs::remove_file(&marker);
         return;
@@ -2001,12 +2074,8 @@ fn finalize_interrupted_recovery_locked(path: &Path) {
         && bak.exists()
     {
         let mut all_restored = true;
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let src = if suffix.is_empty() {
-                bak.clone()
-            } else {
-                sqlite_sidecar_path(bak, suffix)
-            };
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let src = sqlite_sidecar_path(bak, suffix);
             match src.try_exists() {
                 Ok(false) => continue,
                 Err(_) => {
@@ -2015,11 +2084,7 @@ fn finalize_interrupted_recovery_locked(path: &Path) {
                 }
                 Ok(true) => {}
             }
-            let dst = if suffix.is_empty() {
-                path.to_path_buf()
-            } else {
-                sqlite_sidecar_path(path, suffix)
-            };
+            let dst = sqlite_sidecar_path(path, suffix);
             let restored = fs::copy(&src, &dst).and_then(|_| {
                 fs::OpenOptions::new()
                     .read(true)
@@ -2029,6 +2094,22 @@ fn finalize_interrupted_recovery_locked(path: &Path) {
             if restored.is_err() {
                 all_restored = false;
                 break;
+            }
+        }
+        if all_restored {
+            let restore_tmp =
+                sqlite_sidecar_path(path, &format!(".restore.{}.tmp", std::process::id()));
+            let main_restored = fs::copy(bak, &restore_tmp)
+                .and_then(|_| {
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .open(&restore_tmp)
+                        .and_then(|f| f.sync_all())
+                })
+                .and_then(|()| fs::rename(&restore_tmp, path));
+            if main_restored.is_err() {
+                let _ = fs::remove_file(&restore_tmp);
+                all_restored = false;
             }
         }
         sync_parent_dir(path);
@@ -2058,6 +2139,7 @@ fn prune_stale_temp_files_locked(path: &Path) {
         return;
     };
     let rebuild_prefix = format!("{base_name}.rebuild-");
+    let restore_prefix = format!("{base_name}.restore.");
     let vbak_prefix = format!("{base_name}.v");
     let marker_tmp_prefix = format!("{base_name}.recovery-pending.");
     let Ok(rd) = fs::read_dir(parent) else {
@@ -2073,11 +2155,12 @@ fn prune_stale_temp_files_locked(path: &Path) {
                 || name_str.ends_with(".tmp-wal")
                 || name_str.ends_with(".tmp-shm")
                 || name_str.ends_with(".tmp-journal"));
+        let is_restore_tmp = name_str.starts_with(&restore_prefix) && name_str.ends_with(".tmp");
         let is_vbak_tmp = name_str.starts_with(&vbak_prefix)
             && name_str.contains("-backup.")
             && name_str.ends_with(".tmp");
         let is_marker_tmp = name_str.starts_with(&marker_tmp_prefix) && name_str.ends_with(".tmp");
-        if is_rebuild_tmp || is_vbak_tmp || is_marker_tmp {
+        if is_rebuild_tmp || is_restore_tmp || is_vbak_tmp || is_marker_tmp {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -2148,11 +2231,13 @@ fn backup_and_replace_sqlite_files(path: &Path, staged_path: &Path) -> std::io::
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
+    let staged_id = format_file_identity(file_identity(staged_path));
     let marker_written = fs::File::create(&marker_tmp)
         .and_then(|mut f| {
             use std::io::Write;
             writeln!(f, "{staged_name}")?;
             writeln!(f, "{backup_name}")?;
+            writeln!(f, "{staged_id}")?;
             f.sync_all()
         })
         .and_then(|()| fs::rename(&marker_tmp, &marker));
@@ -2202,13 +2287,21 @@ impl UsageSqlCache {
                 Some(format!("failed to acquire cache recovery lock: {e}")),
             )
         })?;
-        if !self.matches_path_identity(&self.path) {
+        if !self.matches_path_identity(&self.path)
+            || recovery_pending_marker_path(&self.path).exists()
+        {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY_DBMOVED),
-                Some("cache database file was replaced".to_string()),
+                Some("cache database file was replaced or recovery is pending".to_string()),
             ));
         }
         Ok(lock)
+    }
+
+    pub fn peer_wrote_since_last_sync(&self) -> rusqlite::Result<bool> {
+        let _shared_lock = self.acquire_shared_op_lock()?;
+        let ver = read_data_version(self.conn());
+        Ok(ver.is_some() && ver != self.last_data_version)
     }
 
     pub fn open() -> rusqlite::Result<Self> {
@@ -2230,6 +2323,7 @@ impl UsageSqlCache {
         ) else {
             return Vec::new();
         };
+        enable_persist_wal(&conn);
         let _ = conn.busy_timeout(Duration::from_millis(200));
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
@@ -2242,6 +2336,7 @@ impl UsageSqlCache {
                 path: path.to_path_buf(),
                 conn: Some(conn),
                 opened_file_id: None,
+                last_data_version: None,
                 lock_on_drop: false,
             };
             return tmp
@@ -2456,8 +2551,20 @@ impl UsageSqlCache {
         let stage_res = (|| -> rusqlite::Result<()> {
             let mut staged = Self::open_at_unlocked(&staged_path).map_err(|(e, _)| e)?;
             staged.lock_on_drop = false;
-            let refs: Vec<&CachedFileEntry> = merged.iter().collect();
-            staged.upsert_refs_unlocked(&refs)?;
+            {
+                let tx = staged.conn_mut().transaction()?;
+                {
+                    let mut stmt = tx.prepare(UPSERT_CACHED_FILE_SQL)?;
+                    for entry in &merged {
+                        match execute_upsert(&mut stmt, entry) {
+                            Ok(()) => {}
+                            Err(err) if is_too_big_error(&err) => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                tx.commit()?;
+            }
             staged
                 .conn_mut()
                 .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
@@ -2523,6 +2630,7 @@ impl UsageSqlCache {
             let _ = fs::create_dir_all(parent);
         }
         let mut conn = Connection::open(path).map_err(|e| (e, Vec::new()))?;
+        enable_persist_wal(&conn);
         conn.busy_timeout(Duration::from_millis(500))
             .map_err(|e| (e, Vec::new()))?;
         conn.execute_batch(
@@ -2568,6 +2676,7 @@ impl UsageSqlCache {
                  PRAGMA synchronous = NORMAL;",
             )
             .map_err(|e| (e, Vec::new()))?;
+            enable_persist_wal(&conn);
 
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -2640,14 +2749,17 @@ impl UsageSqlCache {
                  PRAGMA synchronous = NORMAL;",
             )
             .map_err(|e| (e, Vec::new()))?;
+            enable_persist_wal(&conn);
             conn.execute_batch(CREATE_LATEST_TABLE_SQL)
                 .map_err(|e| (e, Vec::new()))?;
         }
 
+        let last_data_version = read_data_version(&conn);
         Ok(Self {
             path: path.to_path_buf(),
             conn: Some(conn),
             opened_file_id: file_identity(path),
+            last_data_version,
             lock_on_drop: true,
         })
     }
@@ -2668,6 +2780,9 @@ impl UsageSqlCache {
         let _shared_lock = self.acquire_shared_op_lock()?;
         let (entries, bad_rowids, repaired_keys, hit_corrupt) =
             self.load_all_entries_inner_unlocked()?;
+        if !hit_corrupt {
+            self.last_data_version = read_data_version(self.conn());
+        }
         if hit_corrupt {
             return Ok(CacheLoadResult {
                 entries,
@@ -2922,16 +3037,28 @@ impl UsageSqlCache {
         entries: &mut HashMap<String, CachedFileEntry>,
         known_disk_revs: &mut HashMap<String, Option<CacheRowRev>>,
     ) -> rusqlite::Result<UpsertCheckedResult> {
+        self.upsert_keys_checked_limited(keys, entries, known_disk_revs, MAX_DECODE_ITEMS)
+    }
+
+    fn upsert_keys_checked_limited(
+        &mut self,
+        keys: &[String],
+        entries: &mut HashMap<String, CachedFileEntry>,
+        known_disk_revs: &mut HashMap<String, Option<CacheRowRev>>,
+        max_items: usize,
+    ) -> rusqlite::Result<UpsertCheckedResult> {
         if keys.is_empty() {
             return Ok(UpsertCheckedResult {
                 refreshed_keys: Vec::new(),
                 deferred_keys: Vec::new(),
+                oversized_keys: Vec::new(),
             });
         }
         let _shared_lock = self.acquire_shared_op_lock()?;
         let mut refreshed: Vec<(String, CachedFileEntry, CacheRowRev)> = Vec::new();
         let mut written: Vec<(String, i64, CacheRowRev)> = Vec::new();
         let mut deferred: Vec<String> = Vec::new();
+        let mut oversized: Vec<String> = Vec::new();
         let tx = self
             .conn_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2984,10 +3111,22 @@ impl UsageSqlCache {
                                     {
                                         fresh.updated_at_ms =
                                             fresh.updated_at_ms.max(actual.0.saturating_add(1));
-                                        execute_upsert(&mut ins_stmt, &fresh)?;
-                                        let rev = fresh.row_rev();
-                                        refreshed.push((k.clone(), fresh, rev));
-                                        continue;
+                                        match execute_upsert_limited(
+                                            &mut ins_stmt,
+                                            &fresh,
+                                            max_items,
+                                        ) {
+                                            Ok(()) => {
+                                                let rev = fresh.row_rev();
+                                                refreshed.push((k.clone(), fresh, rev));
+                                                continue;
+                                            }
+                                            Err(err) if is_too_big_error(&err) => {
+                                                oversized.push(k.clone());
+                                                continue;
+                                            }
+                                            Err(err) => return Err(err),
+                                        }
                                     }
                                     Some(RowDecodeOutcome::Repaired(_))
                                     | Some(RowDecodeOutcome::Unrecoverable)
@@ -3009,10 +3148,22 @@ impl UsageSqlCache {
                                     Some(RowDecodeOutcome::Clean(fresh)) => {
                                         let merged =
                                             merge_deferred_peer_entries(fresh, entry, false);
-                                        execute_upsert(&mut ins_stmt, &merged)?;
-                                        let rev = merged.row_rev();
-                                        refreshed.push((k.clone(), merged, rev));
-                                        continue;
+                                        match execute_upsert_limited(
+                                            &mut ins_stmt,
+                                            &merged,
+                                            max_items,
+                                        ) {
+                                            Ok(()) => {
+                                                let rev = merged.row_rev();
+                                                refreshed.push((k.clone(), merged, rev));
+                                                continue;
+                                            }
+                                            Err(err) if is_too_big_error(&err) => {
+                                                oversized.push(k.clone());
+                                                continue;
+                                            }
+                                            Err(err) => return Err(err),
+                                        }
                                     }
                                     Some(RowDecodeOutcome::Repaired(_))
                                     | Some(RowDecodeOutcome::Unrecoverable)
@@ -3030,11 +3181,19 @@ impl UsageSqlCache {
                 if next_upd != entry.updated_at_ms {
                     let mut bumped = entry.clone();
                     bumped.updated_at_ms = next_upd;
-                    execute_upsert(&mut ins_stmt, &bumped)?;
-                    written.push((k.clone(), next_upd, bumped.row_rev()));
+                    match execute_upsert_limited(&mut ins_stmt, &bumped, max_items) {
+                        Ok(()) => written.push((k.clone(), next_upd, bumped.row_rev())),
+                        Err(err) if is_too_big_error(&err) => oversized.push(k.clone()),
+                        Err(err) => return Err(err),
+                    }
                 } else {
-                    execute_upsert(&mut ins_stmt, entry)?;
-                    written.push((k.clone(), entry.updated_at_ms, entry.row_rev()));
+                    match execute_upsert_limited(&mut ins_stmt, entry, max_items) {
+                        Ok(()) => {
+                            written.push((k.clone(), entry.updated_at_ms, entry.row_rev()));
+                        }
+                        Err(err) if is_too_big_error(&err) => oversized.push(k.clone()),
+                        Err(err) => return Err(err),
+                    }
                 }
             }
         }
@@ -3057,6 +3216,7 @@ impl UsageSqlCache {
         Ok(UpsertCheckedResult {
             refreshed_keys,
             deferred_keys: deferred,
+            oversized_keys: oversized,
         })
     }
 
@@ -3187,9 +3347,11 @@ impl UsageSqlCache {
                 let mut tx_ag_rows: HashMap<String, CachedFileEntry> = HashMap::new();
                 let mut tx_ag_repaired: HashSet<String> = HashSet::new();
                 let mut bad_ag_rowids: Vec<i64> = Vec::new();
+                let mut unrecoverable_ag_keys: HashSet<String> = HashSet::new();
                 let mut ag_rows = ag_stmt.query([])?;
                 while let Some(row) = ag_rows.next()? {
                     let rowid = row.get::<_, i64>(0).ok();
+                    let raw_key = row.get::<_, String>(1).ok();
                     pool.clear();
                     match decode_cached_file_row(row, &mut pool) {
                         RowDecodeOutcome::Clean(e) => {
@@ -3203,6 +3365,9 @@ impl UsageSqlCache {
                             if let Some(id) = rowid {
                                 bad_ag_rowids.push(id);
                             }
+                            if let Some(k) = raw_key {
+                                unrecoverable_ag_keys.insert(k);
+                            }
                         }
                     }
                 }
@@ -3213,6 +3378,26 @@ impl UsageSqlCache {
                     let mut del_rid = tx.prepare("DELETE FROM cached_files WHERE rowid = ?1")?;
                     for id in bad_ag_rowids {
                         del_rid.execute(params![id])?;
+                    }
+                }
+
+                for key in unrecoverable_ag_keys {
+                    if skip_keys.contains(&key) || tx_ag_rows.contains_key(&key) {
+                        continue;
+                    }
+                    if let Some(local) = entries.get(&key)
+                        && local.provider == UsageProviderKind::Antigravity
+                        && local.ag_unit.is_some()
+                    {
+                        let mut restored = local.clone();
+                        restored.updated_at_ms = restored.updated_at_ms.max(now_ms);
+                        match execute_upsert(&mut ins_stmt, &restored) {
+                            Ok(()) => {
+                                tx_ag_rows.insert(key, restored);
+                            }
+                            Err(err) if is_too_big_error(&err) => {}
+                            Err(err) => return Err(err),
+                        }
                     }
                 }
 
@@ -3339,8 +3524,11 @@ impl UsageSqlCache {
                             .updated_at_ms
                             .max(now_ms)
                             .max(orig_upd.saturating_add(1));
-                        execute_upsert(&mut ins_stmt, &next)?;
-                        applied_updates.push((key, next));
+                        match execute_upsert(&mut ins_stmt, &next) {
+                            Ok(()) => applied_updates.push((key, next)),
+                            Err(err) if is_too_big_error(&err) => {}
+                            Err(err) => return Err(err),
+                        }
                     }
                 }
             }
@@ -3413,8 +3601,11 @@ impl UsageSqlCache {
                     .updated_at_ms
                     .max(now_ms)
                     .max(orig_rev.0.saturating_add(1));
-                execute_upsert(&mut ins_stmt, &entry)?;
-                applied_updates.push((k, entry));
+                match execute_upsert(&mut ins_stmt, &entry) {
+                    Ok(()) => applied_updates.push((k, entry)),
+                    Err(err) if is_too_big_error(&err) => {}
+                    Err(err) => return Err(err),
+                }
             }
         }
         tx.commit()?;
@@ -5966,14 +6157,7 @@ mod tests {
             let live_wal = sqlite_sidecar_path(&live_db, "-wal");
             let staged_db = sqlite_sidecar_path(&live_db, ".rebuild-1-0001.tmp");
             let marker = recovery_pending_marker_path(&live_db);
-            {
-                let mut s = UsageSqlCache::open_at(&staged_db).unwrap();
-                s.upsert_batch(std::slice::from_ref(&b_newer_narrow))
-                    .unwrap();
-                s.conn_mut()
-                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
-                    .unwrap();
-            }
+            fs::create_dir(&staged_db).unwrap();
             fs::write(&live_db, b"live-main").unwrap();
             fs::write(&live_wal, b"committed-wal-frames").unwrap();
             fs::write(
@@ -5985,32 +6169,43 @@ mod tests {
                 ),
             )
             .unwrap();
-            let _ro = RestorePerms(ro_dir.clone(), 0o755);
-            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
-            if fs::File::create(ro_dir.join(".probe")).is_err() {
-                finalize_interrupted_recovery_locked(&live_db);
-                prune_stale_temp_files_locked(&live_db);
-                assert!(live_wal.exists());
-                assert_eq!(fs::read(&live_wal).unwrap(), b"committed-wal-frames");
-                assert!(staged_db.exists());
-                assert!(marker.exists());
-                drop(_ro);
-                finalize_interrupted_recovery_locked(&live_db);
-                assert!(!marker.exists());
-                assert!(!live_wal.exists());
-                assert!(!staged_db.exists());
-                assert_eq!(
-                    UsageSqlCache::open_at(&live_db)
-                        .unwrap()
-                        .load_all_entries()
-                        .unwrap()
-                        .len(),
-                    1
-                );
-            } else {
-                let _ = fs::remove_file(ro_dir.join(".probe"));
-                drop(_ro);
+            finalize_interrupted_recovery_locked(&live_db);
+            prune_stale_temp_files_locked(&live_db);
+            assert!(live_wal.exists());
+            assert_eq!(fs::read(&live_wal).unwrap(), b"committed-wal-frames");
+            assert!(staged_db.exists());
+            assert!(marker.exists());
+            fs::remove_dir(&staged_db).unwrap();
+            {
+                let mut s = UsageSqlCache::open_at(&staged_db).unwrap();
+                s.upsert_batch(std::slice::from_ref(&b_newer_narrow))
+                    .unwrap();
+                s.conn_mut()
+                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                    .unwrap();
             }
+            fs::write(
+                &marker,
+                format!(
+                    "{}\n{}\n{}\n",
+                    staged_db.file_name().unwrap().to_string_lossy(),
+                    "cache.db.corrupt-sim",
+                    format_file_identity(file_identity(&staged_db))
+                ),
+            )
+            .unwrap();
+            finalize_interrupted_recovery_locked(&live_db);
+            assert!(!marker.exists());
+            assert!(!live_wal.exists());
+            assert!(!staged_db.exists());
+            assert_eq!(
+                UsageSqlCache::open_at(&live_db)
+                    .unwrap()
+                    .load_all_entries()
+                    .unwrap()
+                    .len(),
+                1
+            );
 
             let restore_dir = dir.path().join("restore_backup");
             fs::create_dir_all(&restore_dir).unwrap();
@@ -6029,20 +6224,310 @@ mod tests {
                 ),
             )
             .unwrap();
-            let _ro_rest = RestorePerms(restore_dir.clone(), 0o755);
-            fs::set_permissions(&restore_dir, fs::Permissions::from_mode(0o555)).unwrap();
-            if fs::File::create(restore_dir.join(".probe")).is_err() {
+            let _ro_wal = RestorePerms(bak_wal.clone(), 0o644);
+            fs::set_permissions(&bak_wal, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&bak_wal).is_err() {
                 finalize_interrupted_recovery_locked(&rest_db);
                 assert!(rest_marker.exists());
-                drop(_ro_rest);
+                drop(_ro_wal);
                 finalize_interrupted_recovery_locked(&rest_db);
                 assert!(!rest_marker.exists());
                 assert_eq!(fs::read(&rest_db).unwrap(), b"backup-main-bytes");
                 assert_eq!(fs::read(&rest_wal).unwrap(), b"backup-wal-bytes");
             } else {
-                let _ = fs::remove_file(restore_dir.join(".probe"));
-                drop(_ro_rest);
+                eprintln!("skipping unreadable bak_wal assertion under privileged user");
+                drop(_ro_wal);
             }
         }
+    }
+
+    #[test]
+    fn stale_cache_drop_preserves_live_replacement_wal() {
+        let dir = TestTempDir::new("stale_drop_wal");
+        let db_path = dir.path().join("usage-cache.db");
+        let e1 = CachedFileEntry {
+            key: "/nonexistent/stale_drop_1.jsonl".into(),
+            provider: UsageProviderKind::Claude,
+            file_size: 100,
+            mtime_ms: 1_795_000_000_000,
+            next_offset: 100,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: vec![sample_record(1_795_000_000_000)],
+            updated_at_ms: 1_795_000_000_000,
+        };
+        let e2 = CachedFileEntry {
+            key: "/nonexistent/stale_drop_2.jsonl".into(),
+            updated_at_ms: 1_795_000_010_000,
+            records: vec![sample_record(1_795_000_010_000)],
+            ..e1.clone()
+        };
+
+        let mut stale_a = UsageSqlCache::open_at(&db_path).unwrap();
+        stale_a.upsert_batch(std::slice::from_ref(&e1)).unwrap();
+
+        let RecoveryOutcome::Published(mut live_b, _) =
+            UsageSqlCache::reset_and_open_with_entries_checked(
+                &db_path,
+                std::slice::from_ref(&e1),
+                &HashSet::new(),
+                &HashMap::new(),
+                false,
+            )
+        else {
+            panic!("expected Published");
+        };
+        live_b
+            .conn_mut()
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        live_b.upsert_batch(std::slice::from_ref(&e2)).unwrap();
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        assert!(wal_path.exists());
+        assert!(fs::metadata(&wal_path).unwrap().len() > 0);
+
+        drop(stale_a);
+        assert!(wal_path.exists());
+        assert!(fs::metadata(&wal_path).unwrap().len() > 0);
+        drop(live_b);
+
+        let reopened = UsageSqlCache::open_at(&db_path).unwrap();
+        let loaded = reopened.load_all_entries().unwrap();
+        assert!(loaded.contains_key(&e1.key));
+        assert!(loaded.contains_key(&e2.key));
+    }
+
+    #[test]
+    fn pending_recovery_marker_blocks_stale_writer_and_missing_staged_preserves_live_wal() {
+        let dir = TestTempDir::new("pending_marker_guard");
+        let db_path = dir.path().join("usage-cache.db");
+        let e1 = CachedFileEntry {
+            key: "/nonexistent/marker_1.jsonl".into(),
+            provider: UsageProviderKind::Claude,
+            file_size: 100,
+            mtime_ms: 1_795_000_000_000,
+            next_offset: 100,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: vec![sample_record(1_795_000_000_000)],
+            updated_at_ms: 1_795_000_000_000,
+        };
+        let e2 = CachedFileEntry {
+            key: "/nonexistent/marker_2.jsonl".into(),
+            updated_at_ms: 1_795_000_010_000,
+            records: vec![sample_record(1_795_000_010_000)],
+            ..e1.clone()
+        };
+
+        let mut writer_b = UsageSqlCache::open_at(&db_path).unwrap();
+        writer_b
+            .conn_mut()
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        writer_b.upsert_batch(std::slice::from_ref(&e1)).unwrap();
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        assert!(fs::metadata(&wal_path).unwrap().len() > 0);
+
+        let marker = recovery_pending_marker_path(&db_path);
+        fs::write(
+            &marker,
+            "usage-cache.db.rebuild-missing.tmp\nusage-cache.db.corrupt-sim\n0:0\n",
+        )
+        .unwrap();
+
+        let mut mem = HashMap::from([(e2.key.clone(), e2.clone())]);
+        let mut revs = HashMap::new();
+        let err = writer_b
+            .upsert_keys_checked(std::slice::from_ref(&e2.key), &mut mem, &mut revs)
+            .err()
+            .expect("stale writer must be blocked while pending marker exists");
+        assert!(is_db_moved_error(&err));
+        drop(writer_b);
+
+        finalize_interrupted_recovery_locked(&db_path);
+        assert!(!marker.exists());
+        assert!(wal_path.exists());
+        let reopened = UsageSqlCache::open_at(&db_path).unwrap();
+        let loaded = reopened.load_all_entries().unwrap();
+        assert!(loaded.contains_key(&e1.key));
+        assert!(!loaded.contains_key(&e2.key));
+    }
+
+    #[test]
+    fn oversized_entry_isolated_from_batch_upsert() {
+        let dir = TestTempDir::new("oversized_isolation");
+        let db_path = dir.path().join("usage-cache.db");
+        let mut cache = UsageSqlCache::open_at(&db_path).unwrap();
+
+        let big_key = "/nonexistent/big.jsonl".to_string();
+        let ok_key = "/nonexistent/ok.jsonl".to_string();
+        let big = CachedFileEntry {
+            key: big_key.clone(),
+            provider: UsageProviderKind::Claude,
+            file_size: 300,
+            mtime_ms: 1_795_000_000_000,
+            next_offset: 300,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            records: vec![
+                sample_record(1_795_000_000_000),
+                sample_record(1_795_000_001_000),
+                sample_record(1_795_000_002_000),
+                sample_record(1_795_000_002_500),
+            ],
+            updated_at_ms: 1_795_000_002_500,
+        };
+        let ok = CachedFileEntry {
+            key: ok_key.clone(),
+            records: vec![sample_record(1_795_000_003_000)],
+            updated_at_ms: 1_795_000_003_000,
+            ..big.clone()
+        };
+
+        let mut entries = HashMap::from([(big_key.clone(), big), (ok_key.clone(), ok)]);
+        let mut revs = HashMap::new();
+        let res = cache
+            .upsert_keys_checked_limited(
+                &[big_key.clone(), ok_key.clone()],
+                &mut entries,
+                &mut revs,
+                3,
+            )
+            .unwrap();
+        assert_eq!(res.oversized_keys, vec![big_key]);
+        assert!(res.deferred_keys.is_empty());
+
+        let loaded = cache.load_all_entries().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.contains_key(&ok_key));
+    }
+
+    #[test]
+    fn v9_to_v10_migration_forces_codex_and_opencode_rescan_preserving_deleted_history() {
+        let dir = TestTempDir::new("v9_to_v10");
+        let db_path = dir.path().join("usage-cache.db");
+        let rec_blob = encode_records_bin(&[sample_record(1_795_000_000_000)]);
+        let codex_state_json = serde_json::to_string(&CodexScanState {
+            session_id: "s-v9".into(),
+            model: "gpt-5.3-codex".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(&format!(
+                "{CREATE_LATEST_TABLE_SQL} PRAGMA user_version = 9;"
+            ))
+            .unwrap();
+            for (k, prov, cs) in [
+                (
+                    "/deleted/codex.jsonl",
+                    "codex",
+                    Some(codex_state_json.as_str()),
+                ),
+                ("/deleted/opencode.db", "opencode", None),
+                ("/deleted/claude.jsonl", "claude", None),
+            ] {
+                conn.execute(
+                    UPSERT_CACHED_FILE_SQL,
+                    params![
+                        k,
+                        prov,
+                        128i64,
+                        1_795_000_000_000i64,
+                        128i64,
+                        0i64,
+                        0i64,
+                        None::<i64>,
+                        None::<String>,
+                        cs,
+                        None::<String>,
+                        None::<Vec<u8>>,
+                        &rec_blob,
+                        1_795_000_000_000i64,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let cache = UsageSqlCache::open_at(&db_path).unwrap();
+        let loaded = cache.load_all_entries().unwrap();
+        assert_eq!(loaded["/deleted/codex.jsonl"].scanned_since_ms, i64::MAX);
+        assert!(loaded["/deleted/codex.jsonl"].codex_state.is_none());
+        assert_eq!(loaded["/deleted/codex.jsonl"].records.len(), 1);
+        assert_eq!(loaded["/deleted/opencode.db"].scanned_since_ms, i64::MAX);
+        assert_eq!(loaded["/deleted/opencode.db"].records.len(), 1);
+        assert_eq!(loaded["/deleted/claude.jsonl"].scanned_since_ms, 0);
+    }
+
+    #[test]
+    fn ag_prune_recovers_local_entry_when_disk_row_unrecoverable() {
+        let dir = TestTempDir::new("ag_prune_unrecoverable");
+        let db_path = dir.path().join("usage-cache.db");
+        let now_ms = 1_795_200_000_000i64;
+        let ag_key = "/nonexistent/ag_deleted_state.vscdb".to_string();
+        let ag_unit = AntigravityDbCacheUnit {
+            candidates: vec![AntigravityCandidate {
+                record: UsageRecord {
+                    provider: UsageProviderKind::Antigravity,
+                    ..sample_record(now_ms - DAY_MS)
+                },
+                model_id: 1,
+                model_quality: 2,
+                keys: vec!["ag-cand-1".into()],
+                timestamp_quality: 2,
+            }],
+            models: HashMap::from([(1, Some("gemini-3.5-flash".into()))]),
+            project: Some("/Users/dev/app".into()),
+        };
+        let ag_entry = CachedFileEntry {
+            key: ag_key.clone(),
+            provider: UsageProviderKind::Antigravity,
+            file_size: 2048,
+            mtime_ms: now_ms - DAY_MS,
+            next_offset: 2048,
+            scanned_since_ms: 0,
+            oversized_lines: 0,
+            guard_hash: None,
+            fingerprint: Some("2048:1/-".into()),
+            codex_state: None,
+            pi_state: None,
+            ag_unit: Some(ag_unit),
+            records: Vec::new(),
+            updated_at_ms: now_ms - DAY_MS,
+        };
+
+        let mut cache = UsageSqlCache::open_at(&db_path).unwrap();
+        cache.upsert_batch(std::slice::from_ref(&ag_entry)).unwrap();
+        cache
+            .conn_mut()
+            .execute(
+                "UPDATE cached_files SET records_blob = X'FF' WHERE key = ?1",
+                params![&ag_key],
+            )
+            .unwrap();
+
+        let mut mem = HashMap::from([(ag_key.clone(), ag_entry)]);
+        cache.prune_expired(&mut mem, Some(7), now_ms).unwrap();
+        assert!(mem.contains_key(&ag_key));
+        let disk = cache.load_all_entries().unwrap();
+        assert!(disk.contains_key(&ag_key));
+        assert_eq!(disk[&ag_key].ag_unit.as_ref().unwrap().candidates.len(), 1);
     }
 }

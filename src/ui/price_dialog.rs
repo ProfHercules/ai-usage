@@ -186,6 +186,16 @@ fn apply_price_dialog_submission(
     if let Some(ref target) = alias {
         validate_alias_target(&norm_key, target, &settings.model_aliases)?;
     }
+    if let Some(old_model) = editing_model
+        && !old_model.eq_ignore_ascii_case(&norm_key)
+    {
+        settings
+            .model_aliases
+            .retain(|k, _| !k.eq_ignore_ascii_case(old_model));
+        settings
+            .price_overrides
+            .retain(|k, _| !k.eq_ignore_ascii_case(old_model));
+    }
     match alias {
         Some(target) => {
             settings
@@ -477,16 +487,13 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                                     .control_size(ControlSize::Small)
                                     .on_press(move |s: &mut UsageApp| {
                                         let saved = s.update_settings_if_live(|settings| {
-                                            settings.model_aliases.remove(&n_exact);
-                                            if !settings
+                                            let _ = &n_exact;
+                                            settings
                                                 .model_aliases
-                                                .keys()
-                                                .any(|k| k.eq_ignore_ascii_case(&n2))
-                                            {
-                                                settings
-                                                    .price_overrides
-                                                    .retain(|k, _| !k.eq_ignore_ascii_case(&n2));
-                                            }
+                                                .retain(|k, _| !k.eq_ignore_ascii_case(&n2));
+                                            settings
+                                                .price_overrides
+                                                .retain(|k, _| !k.eq_ignore_ascii_case(&n2));
                                         });
                                         if saved {
                                             s.price_form.error = None;
@@ -716,5 +723,42 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rename_editing_model_removes_old_alias_and_override() {
+        let mut settings = crate::usage::settings::AppSettings::default();
+        let ov = crate::usage::settings::ModelPriceOverride {
+            input_per_million: 4.0,
+            output_per_million: 12.0,
+            cache_read_per_million: None,
+            cache_write_per_million: None,
+        };
+        apply_price_dialog_submission(
+            &mut settings,
+            None,
+            "old-model",
+            Some("claude-opus-4-6".to_string()),
+            Some(ov.clone()),
+        )
+        .unwrap();
+        assert!(settings.model_aliases.contains_key("old-model"));
+        assert!(settings.price_overrides.contains_key("old-model"));
+
+        apply_price_dialog_submission(
+            &mut settings,
+            Some("old-model"),
+            "new-model",
+            Some("claude-sonnet-4-6".to_string()),
+            Some(ov),
+        )
+        .unwrap();
+        assert!(!settings.model_aliases.contains_key("old-model"));
+        assert!(!settings.price_overrides.contains_key("old-model"));
+        assert_eq!(
+            settings.model_aliases.get("new-model").map(String::as_str),
+            Some("claude-sonnet-4-6")
+        );
+        assert!(settings.price_overrides.contains_key("new-model"));
     }
 }

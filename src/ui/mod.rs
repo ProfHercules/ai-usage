@@ -987,9 +987,12 @@ impl UsageApp {
     }
 
     pub fn toggle_project(&mut self, project_key: String) {
+        let want_selected = !self.settings.selected_projects.contains(&project_key);
         self.mutate_view_setting(true, |s| {
-            if !s.selected_projects.remove(&project_key) {
+            if want_selected {
                 s.selected_projects.insert(project_key.clone());
+            } else {
+                s.selected_projects.remove(&project_key);
             }
         });
         self.finish_project_selection();
@@ -1083,9 +1086,12 @@ impl UsageApp {
     }
 
     pub fn toggle_provider(&mut self, provider: UsageProviderKind) {
+        let want_hidden = !self.settings.hidden_providers.contains(&provider);
         self.mutate_view_setting(true, |s| {
-            if !s.hidden_providers.remove(&provider) {
+            if want_hidden {
                 s.hidden_providers.insert(provider);
+            } else {
+                s.hidden_providers.remove(&provider);
             }
         });
         if !self.demo_mode {

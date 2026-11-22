@@ -305,6 +305,7 @@ pub struct CodexScanState {
 }
 
 const MAX_SEEN_RESPONSE_IDS: usize = 512;
+const MAX_UNREPORTED_REQUESTS: usize = 512;
 
 fn record_seen_restart_signature(state: &mut CodexScanState, sig: String) {
     if !state.seen_restart_signatures.iter().any(|s| s == &sig) {
@@ -638,6 +639,8 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
                 return Vec::new();
             }
             let pending = std::mem::take(&mut state.unreported_requests);
+            state.suppressing_fork_copies = false;
+            state.last_usage_signature = None;
             state.request_ledger_active = true;
             if let Some(fc) = state.fork_copied_usage.take() {
                 state.last_cumulative_usage = advance_usage(state.last_cumulative_usage, fc);
@@ -680,6 +683,9 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
             return Vec::new();
         }
         state.request_ledger_active = false;
+        if state.unreported_requests.len() >= MAX_UNREPORTED_REQUESTS {
+            state.unreported_requests.remove(0);
+        }
         state.unreported_requests.push(CodexUnreportedRequest {
             timestamp_ms,
             model: state.model.clone(),
@@ -743,7 +749,17 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
 
     if state.request_ledger_active {
         if let Some(cum) = cumulative {
-            rebase_usage(state, cum, timestamp_ms);
+            let stale_ts = state
+                .latest_cumulative_at_ms
+                .is_some_and(|at| timestamp_ms < at);
+            let lowered = state
+                .last_cumulative_usage
+                .is_some_and(|prev| cum.any_less_than(&prev));
+            if stale_ts || lowered {
+                state.malformed_records += 1;
+            } else {
+                rebase_usage(state, cum, timestamp_ms);
+            }
         }
         return Vec::new();
     }
@@ -979,7 +995,7 @@ pub fn parse_codex_line(line: &str, state: &mut CodexScanState) -> Vec<UsageReco
             record_seen_restart_signature(state, seq_start);
         }
     } else {
-        if state.last_usage_signature.as_deref() == Some(&signature) {
+        if pending.is_empty() && state.last_usage_signature.as_deref() == Some(&signature) {
             return Vec::new();
         }
         if !pending.is_empty() {
@@ -1834,5 +1850,113 @@ mod tests {
         );
         assert_eq!(post_fold_tc.len(), 1);
         assert_eq!(fork_st.malformed_records, 0);
+    }
+
+    #[test]
+    fn r13_codex_idless_duplicate_counts_ledger_replay_fork_clear_and_unreported_cap() {
+        let mut st_idless = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-idl"}}"#,
+            &mut st_idless,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st_idless,
+        );
+        for (ts_tur, ts_tc) in [
+            ("2026-11-18T10:00:02Z", "2026-11-18T10:00:03Z"),
+            ("2026-11-18T10:00:04Z", "2026-11-18T10:00:05Z"),
+        ] {
+            let tur = format!(
+                "{{\"type\":\"token_usage_record\",\"timestamp\":\"{ts_tur}\",\"payload\":{{\"usage\":{{\"input_tokens\":100,\"cached_input_tokens\":0,\"output_tokens\":10,\"total_tokens\":110}}}}}}"
+            );
+            assert!(parse_codex_line(&tur, &mut st_idless).is_empty());
+            let tc = format!(
+                "{{\"type\":\"event_msg\",\"timestamp\":\"{ts_tc}\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":100,\"cached_input_tokens\":0,\"output_tokens\":10,\"total_tokens\":110}}}}}}}}"
+            );
+            let emitted = parse_codex_line(&tc, &mut st_idless);
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(emitted[0].totals.total_tokens(), 110);
+        }
+
+        let mut st_ledger = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-led"}}"#,
+            &mut st_ledger,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st_ledger,
+        );
+        assert_eq!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":"2026-11-18T10:00:02Z","payload":{"response_id":"r1","usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":50,"total_tokens":550}}}"#,
+                &mut st_ledger,
+            )
+            .len(),
+            1
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:03Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":50,"total_tokens":550},"total_token_usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":50,"total_tokens":550}}}}"#,
+                &mut st_ledger,
+            )
+            .is_empty()
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:04Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"total_tokens":110},"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"total_tokens":110}}}}"#,
+                &mut st_ledger,
+            )
+            .is_empty()
+        );
+        assert_eq!(st_ledger.malformed_records, 1);
+        assert_eq!(st_ledger.last_cumulative_usage.unwrap().total_tokens, 550);
+
+        let mut st_fork_clear = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00.000Z","payload":{"id":"child-clr","forked_from_id":"parent-clr"}}"#,
+            &mut st_fork_clear,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:00.010Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st_fork_clear,
+        );
+        assert!(
+            parse_codex_line(
+                r#"{"type":"event_msg","timestamp":"2026-11-18T10:00:00.020Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":100,"total_tokens":1100},"total_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":100,"total_tokens":1100}}}}"#,
+                &mut st_fork_clear,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            parse_codex_line(
+                r#"{"type":"token_usage_record","timestamp":"2026-11-18T10:00:00.050Z","payload":{"response_id":"resp-child-1","usage":{"input_tokens":200,"cached_input_tokens":0,"output_tokens":20,"total_tokens":220}}}"#,
+                &mut st_fork_clear,
+            )
+            .len(),
+            1
+        );
+        assert!(!st_fork_clear.suppressing_fork_copies);
+
+        let mut st_cap = CodexScanState::default();
+        parse_codex_line(
+            r#"{"type":"session_meta","timestamp":"2026-11-18T10:00:00Z","payload":{"id":"s-cap"}}"#,
+            &mut st_cap,
+        );
+        parse_codex_line(
+            r#"{"type":"turn_context","timestamp":"2026-11-18T10:00:01Z","payload":{"model":"gpt-5.3-codex"}}"#,
+            &mut st_cap,
+        );
+        for i in 0..(MAX_UNREPORTED_REQUESTS + 32) {
+            let line = format!(
+                "{{\"type\":\"token_usage_record\",\"timestamp\":{},\"payload\":{{\"usage\":{{\"input_tokens\":{},\"cached_input_tokens\":0,\"output_tokens\":1,\"total_tokens\":{}}}}}}}",
+                1_795_000_000_000i64 + i as i64 * 10,
+                10 + i,
+                11 + i
+            );
+            assert!(parse_codex_line(&line, &mut st_cap).is_empty());
+        }
+        assert_eq!(st_cap.unreported_requests.len(), MAX_UNREPORTED_REQUESTS);
     }
 }

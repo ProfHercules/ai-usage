@@ -954,6 +954,17 @@ pub(crate) fn price_and_savings_with_rate(
         0.0
     };
 
+    let scale_savings = |s: f64| -> f64 {
+        if reported.is_none() {
+            return savings;
+        }
+        if !s.is_finite() || s <= 0.0 {
+            return 0.0;
+        }
+        let scaled = savings * s;
+        if scaled.is_finite() { scaled } else { 0.0 }
+    };
+
     let list_cost = cost_by_category_parts(totals, cache_creation_1h_tokens, active_rates);
     let list_cost_usd = sum_categories(list_cost);
     if !list_cost_usd.is_finite() {
@@ -961,12 +972,12 @@ pub(crate) fn price_and_savings_with_rate(
             Some(c) => unsplit(c, CostSource::ProviderReported),
             None => unsplit(0.0, CostSource::Unpriced),
         };
-        return (priced, savings);
+        return (priced, if reported.is_some() { 0.0 } else { savings });
     }
     if let Some(rep) = reported
         && list_cost_usd <= 0.0
     {
-        return (unsplit(rep, CostSource::ProviderReported), savings);
+        return (unsplit(rep, CostSource::ProviderReported), 0.0);
     }
 
     let premium_usd = if speed == UsageSpeed::Standard {
@@ -988,9 +999,10 @@ pub(crate) fn price_and_savings_with_rate(
     if !scale.is_finite() {
         return (
             unsplit(reported.unwrap_or(0.0), CostSource::ProviderReported),
-            savings,
+            0.0,
         );
     }
+    let scaled_savings = scale_savings(scale);
     let scaled_cat = CategoryCost {
         input: list_cost.input * scale,
         cache_read: list_cost.cache_read * scale,
@@ -1014,7 +1026,7 @@ pub(crate) fn price_and_savings_with_rate(
                     CostSource::ModelPriced
                 },
             ),
-            savings,
+            scaled_savings,
         );
     }
 
@@ -1029,7 +1041,7 @@ pub(crate) fn price_and_savings_with_rate(
             category_cost_usd: Some(scaled_cat),
             speed_premium_usd: scaled_premium,
         },
-        savings,
+        scaled_savings,
     )
 }
 
@@ -1632,5 +1644,52 @@ mod tests {
             ..below_100k
         };
         assert!((price_usage(&out_only, &above_100k, None).cost_usd - 1.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reported_cost_scales_cache_savings_proportionally_and_zero_for_free() {
+        let doc = json!({
+            "custom/savings-model": {
+                "input_cost_per_token": 0.000010,
+                "output_cost_per_token": 0.000030,
+                "cache_read_input_token_cost": 0.000001
+            }
+        });
+        let table = RateTable::parse_litellm_json(&doc);
+        let base_rec = UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: 1_795_000_000_000,
+            model: "savings-model".into(),
+            rate_model: None,
+            session_id: "s-save".into(),
+            project: None,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 0,
+                cached_input_tokens: 1_000_000,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: Some(0.0),
+            speed: UsageSpeed::Standard,
+            dedupe_key: None,
+        };
+        let rate = table.lookup("savings-model");
+        let (free, free_savings) = price_and_savings_with_rate(
+            rate,
+            false,
+            base_rec.totals,
+            0,
+            base_rec.reported_cost_usd,
+            base_rec.speed,
+        );
+        assert_eq!(free.cost_usd, 0.0);
+        assert_eq!(free_savings, 0.0);
+
+        let (disc, disc_savings) =
+            price_and_savings_with_rate(rate, false, base_rec.totals, 0, Some(0.5), base_rec.speed);
+        assert!((disc.cost_usd - 0.5).abs() < 1e-6);
+        assert!((disc_savings - 4.5).abs() < 1e-6);
     }
 }

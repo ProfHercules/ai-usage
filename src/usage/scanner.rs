@@ -559,6 +559,7 @@ pub struct PersistentScannerState {
     entries: HashMap<String, CachedFileEntry>,
     known_disk_revs: HashMap<String, Option<CacheRowRev>>,
     pending_dirty_keys: HashSet<String>,
+    oversized_keys: HashSet<String>,
     pending_purge_rowids: Vec<i64>,
     last_statuses: Vec<ProviderSourceStatus>,
     cache_loaded: bool,
@@ -640,8 +641,10 @@ impl PersistentScannerState {
                 self.entries.clear();
                 self.known_disk_revs.clear();
                 for e in merged {
-                    let rev = e.row_rev();
-                    self.known_disk_revs.insert(e.key.clone(), Some(rev));
+                    if !self.oversized_keys.contains(&e.key) {
+                        let rev = e.row_rev();
+                        self.known_disk_revs.insert(e.key.clone(), Some(rev));
+                    }
                     self.entries.insert(e.key.clone(), e);
                 }
             }
@@ -669,7 +672,9 @@ impl PersistentScannerState {
                     (self.recovery_backoff_secs * 2).min(300)
                 };
                 for k in self.entries.keys() {
-                    self.pending_dirty_keys.insert(k.clone());
+                    if !self.oversized_keys.contains(k) {
+                        self.pending_dirty_keys.insert(k.clone());
+                    }
                 }
             }
         }
@@ -703,7 +708,15 @@ impl PersistentScannerState {
         if let Some(ref mut cache) = self.sql_cache {
             match cache.upsert_keys_checked(&keys, &mut self.entries, &mut self.known_disk_revs) {
                 Ok(res) => {
-                    self.pending_dirty_keys = res.deferred_keys.into_iter().collect();
+                    let deferred: HashSet<String> = res.deferred_keys.into_iter().collect();
+                    let oversized: HashSet<String> = res.oversized_keys.into_iter().collect();
+                    for k in &keys {
+                        if !deferred.contains(k) && !oversized.contains(k) {
+                            self.oversized_keys.remove(k);
+                        }
+                    }
+                    self.oversized_keys.extend(oversized);
+                    self.pending_dirty_keys = deferred;
                     (true, !res.refreshed_keys.is_empty())
                 }
                 Err(err) if is_corrupt_sqlite_error(&err) => {
@@ -1112,6 +1125,28 @@ fn run_scan_core(
 
     let mut entries_refreshed_from_disk = state.check_cache_file_replaced(cache_path);
 
+    if state.cache_loaded
+        && !state.pending_cache_reset
+        && let Some(ref cache) = state.sql_cache
+    {
+        match cache.peer_wrote_since_last_sync() {
+            Ok(true) => {
+                state.cache_loaded = false;
+                entries_refreshed_from_disk = true;
+            }
+            Ok(false) => {}
+            Err(err) if is_corrupt_sqlite_error(&err) => {
+                state.recover_corrupt_cache(cache_path);
+                entries_refreshed_from_disk = true;
+            }
+            Err(err) if is_db_moved_error(&err) => {
+                state.handle_cache_file_replaced();
+                entries_refreshed_from_disk = true;
+            }
+            Err(_) => {}
+        }
+    }
+
     if state.pending_cache_reset {
         let silent_backed_off =
             live.as_ref().is_some_and(|ctx| ctx.silent) && state.recovery_backed_off();
@@ -1152,7 +1187,9 @@ fn run_scan_core(
                     if !result.corrupt_needs_recovery {
                         let prev_len = state.entries.len();
                         state.entries.retain(|k, _| {
-                            result.entries.contains_key(k) || state.pending_dirty_keys.contains(k)
+                            result.entries.contains_key(k)
+                                || state.pending_dirty_keys.contains(k)
+                                || state.oversized_keys.contains(k)
                         });
                         if state.entries.len() != prev_len {
                             state
@@ -1170,7 +1207,9 @@ fn run_scan_core(
                             state.known_disk_revs.insert(k, rev);
                             slot.insert(v);
                             entries_refreshed_from_disk = true;
-                        } else if !state.pending_dirty_keys.contains(&k) {
+                        } else if !state.pending_dirty_keys.contains(&k)
+                            && !state.oversized_keys.contains(&k)
+                        {
                             let rev = (!is_repaired).then(|| v.row_rev());
                             state.known_disk_revs.insert(k.clone(), rev);
                             state.entries.insert(k, v);
@@ -1552,10 +1591,12 @@ fn run_scan_core(
                     last_progress_at = Instant::now();
                 }
 
-                let snapshot_interval = if emitted_initial_snapshot {
-                    Duration::from_millis(400)
-                } else {
+                let snapshot_interval = if !emitted_initial_snapshot {
                     Duration::from_millis(150)
+                } else if state.entries.len() > 1000 {
+                    Duration::from_millis(1000)
+                } else {
+                    Duration::from_millis(400)
                 };
                 if !ctx.silent
                     && dirty_since_snapshot
@@ -1575,10 +1616,22 @@ fn run_scan_core(
             }
         });
 
-        if flush_backed_off || !state.flush_pending_dirty(cache_path).0 {
+        if !state.flush_pending_dirty(cache_path).0 {
             flush_ok = false;
         }
     }
+
+    let prune_skip_owned: Option<HashSet<String>> = (!state.oversized_keys.is_empty()).then(|| {
+        let mut s = state.pending_dirty_keys.clone();
+        s.extend(state.oversized_keys.iter().cloned());
+        s
+    });
+    let has_expired_non_ag = {
+        let prune_skip = prune_skip_owned
+            .as_ref()
+            .unwrap_or(&state.pending_dirty_keys);
+        entries_have_expired_non_ag(&state.entries, scan_since_ms, prune_skip)
+    };
 
     if retention_days.is_none() {
         state.last_pruned_retention_days = None;
@@ -1587,7 +1640,7 @@ fn run_scan_core(
         || state.last_pruned_day != today_day
         || state.last_pruned_retention_days != retention_days
         || state.pending_ag_prune
-        || entries_have_expired_non_ag(&state.entries, scan_since_ms, &state.pending_dirty_keys)
+        || has_expired_non_ag
     {
         if !flush_ok
             || !state.pending_purge_rowids.is_empty()
@@ -1595,11 +1648,14 @@ fn run_scan_core(
         {
             state.pending_ag_prune = true;
         } else if let Some(ref mut cache) = state.sql_cache {
+            let prune_skip = prune_skip_owned
+                .as_ref()
+                .unwrap_or(&state.pending_dirty_keys);
             match cache.prune_expired_excluding(
                 &mut state.entries,
                 retention_days,
                 now_ms,
-                &state.pending_dirty_keys,
+                prune_skip,
             ) {
                 Ok(outcome) => {
                     let repaired_set: HashSet<&str> =
@@ -1608,13 +1664,21 @@ fn run_scan_core(
                         .known_disk_revs
                         .retain(|k, _| state.entries.contains_key(k));
                     for (k, e) in &state.entries {
-                        if state.pending_dirty_keys.contains(k) {
+                        if state.pending_dirty_keys.contains(k) || state.oversized_keys.contains(k)
+                        {
                             continue;
                         }
                         if repaired_set.contains(k.as_str()) {
                             state.known_disk_revs.insert(k.clone(), None);
                         } else {
                             state.known_disk_revs.insert(k.clone(), Some(e.row_rev()));
+                        }
+                    }
+                    if let Some(cutoff) = retention_cutoff_ms(retention_days, now_ms) {
+                        for k in &state.oversized_keys {
+                            if let Some(e) = state.entries.get_mut(k) {
+                                e.records.retain(|r| r.timestamp_ms >= cutoff);
+                            }
                         }
                     }
                     for k in outcome.repaired_keys {
@@ -4762,7 +4826,17 @@ mod tests {
             }])
             .unwrap();
         }
+        {
+            let conn = rusqlite::Connection::open(&replacement).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                .unwrap();
+        }
         fs::rename(&replacement, &cache_path).unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut os = cache_path.as_os_str().to_os_string();
+            os.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(os));
+        }
         let after_replace = st_a.scan_isolated(&cache_path, &empty_dirs, None, now_ms + 1_000);
         assert_eq!(after_replace.records.len(), 1);
         assert!(!st_a.entries.contains_key(&pruned_key));
@@ -4943,6 +5017,45 @@ mod tests {
                 assert_eq!(claude_status.state, ProviderSourceState::Partial);
             }
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_write_for_deleted_source_is_picked_up_via_data_version() {
+        let root =
+            std::env::temp_dir().join(format!("ai_usage_peer_dv_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let claude_dir = root.join("claude").join("proj-a");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let cache_path = root.join("cache.db");
+        let now_ms = 1_795_200_000_000i64;
+        let dirs = ProviderDirs {
+            claude: vec![root.join("claude")],
+            ..Default::default()
+        };
+
+        let mut proc_a = PersistentScannerState::new();
+        let s1 = proc_a.scan_isolated(&cache_path, &dirs, None, now_ms);
+        assert!(s1.records.is_empty());
+
+        let transcript = claude_dir.join("ephemeral.jsonl");
+        fs::write(
+            &transcript,
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-11-18T10:00:00Z\",\"sessionId\":\"s-ephem\",\"cwd\":\"/Users/dev/app\",\"message\":{\"id\":\"m-ephem\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":777,\"output_tokens\":23}}}\n",
+        )
+        .unwrap();
+
+        let mut proc_b = PersistentScannerState::new();
+        let sb = proc_b.scan_isolated(&cache_path, &dirs, None, now_ms + 1_000);
+        assert_eq!(sb.records.len(), 1);
+        drop(proc_b);
+
+        fs::remove_file(&transcript).unwrap();
+
+        let s2 = proc_a.scan_isolated(&cache_path, &dirs, None, now_ms + 2_000);
+        assert_eq!(s2.records.len(), 1);
+        assert_eq!(s2.records[0].totals.uncached_input_tokens, 777);
 
         let _ = fs::remove_dir_all(&root);
     }

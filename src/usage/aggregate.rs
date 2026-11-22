@@ -229,8 +229,18 @@ impl SmallSessionIds {
     }
 }
 
+#[inline]
+fn speed_rank(speed: UsageSpeed) -> u8 {
+    match speed {
+        UsageSpeed::Standard => 0,
+        UsageSpeed::Fast => 1,
+        UsageSpeed::Ultrafast => 2,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CompactRecord {
+    provider: UsageProviderKind,
     timestamp_ms: i64,
     model_idx: u32,
     rate_model_idx: u32,
@@ -298,14 +308,19 @@ pub fn aggregate_records(
         (cmin, cmax)
     };
 
+    let dedupe_min_ms = coarse_min_ms.saturating_sub(crate::usage::format::DAY_MS);
+    let dedupe_max_ms = coarse_max_ms.saturating_add(crate::usage::format::DAY_MS);
+
     let mut in_win_total = 0usize;
     let mut in_win_dedupe = 0usize;
     for raw in records {
-        if raw.timestamp_ms >= coarse_min_ms && raw.timestamp_ms < coarse_max_ms {
-            in_win_total += 1;
-            if raw.dedupe_key.is_some() {
+        if raw.dedupe_key.is_some() {
+            if raw.timestamp_ms >= dedupe_min_ms && raw.timestamp_ms < dedupe_max_ms {
+                in_win_total += 1;
                 in_win_dedupe += 1;
             }
+        } else if raw.timestamp_ms >= coarse_min_ms && raw.timestamp_ms < coarse_max_ms {
+            in_win_total += 1;
         }
     }
     if in_win_total == 0 {
@@ -316,12 +331,12 @@ pub fn aggregate_records(
         (in_win_total / 8).clamp(16, 16384),
         Default::default(),
     );
-    let mut seen: FxHashMap<(UsageProviderKind, &str), (BucketKey, CompactRecord)> =
-        if in_win_dedupe > 0 {
-            FxHashMap::with_capacity_and_hasher(in_win_dedupe, Default::default())
-        } else {
-            FxHashMap::default()
-        };
+    let mut seen: FxHashMap<(UsageProviderKind, &str), (u32, CompactRecord)> = if in_win_dedupe > 0
+    {
+        FxHashMap::with_capacity_and_hasher(in_win_dedupe, Default::default())
+    } else {
+        FxHashMap::default()
+    };
     let mut day_cache = LocalDayCache::default();
     let mut day_in_window: Vec<u8> = Vec::new();
 
@@ -358,20 +373,19 @@ pub fn aggregate_records(
     let since_day = window.since_day.as_str();
     let until_day = window.until_day.as_str();
 
-    for raw in records {
-        if raw.timestamp_ms < coarse_min_ms || raw.timestamp_ms >= coarse_max_ms {
-            continue;
+    let mut classify_period = |ts_ms: i64| -> Option<(u32, Option<i64>)> {
+        if ts_ms < coarse_min_ms || ts_ms >= coarse_max_ms {
+            return None;
         }
-
-        let (period_idx, hour_start_ms) = if let Some((since_ms, until_ms)) = hourly_bounds {
-            if raw.timestamp_ms < since_ms || raw.timestamp_ms >= until_ms {
-                continue;
+        if let Some((since_ms, until_ms)) = hourly_bounds {
+            if ts_ms < since_ms || ts_ms >= until_ms {
+                return None;
             }
-            let hour_idx = (raw.timestamp_ms - since_ms).div_euclid(HOUR_MS);
+            let hour_idx = (ts_ms - since_ms).div_euclid(HOUR_MS);
             let h_start = since_ms + hour_idx * HOUR_MS;
-            (day_cache.day_idx_for_ms(h_start), Some(h_start))
+            Some((day_cache.day_idx_for_ms(h_start), Some(h_start)))
         } else {
-            let d_idx = day_cache.day_idx_for_ms(raw.timestamp_ms);
+            let d_idx = day_cache.day_idx_for_ms(ts_ms);
             let d_pos = d_idx as usize;
             if d_pos >= day_in_window.len() {
                 day_in_window.resize(d_pos + 1, 0);
@@ -386,14 +400,28 @@ pub fn aggregate_records(
                 ok
             };
             if !inside {
-                continue;
+                return None;
             }
             let p_idx = match resolution {
                 ChartResolution::Hour | ChartResolution::Day => d_idx,
                 ChartResolution::Week => day_cache.week_idx_for_day(d_idx),
                 ChartResolution::Month => day_cache.month_idx_for_day(d_idx),
             };
-            (p_idx, None)
+            Some((p_idx, None))
+        }
+    };
+
+    for raw in records {
+        let non_dedup_period = if raw.dedupe_key.is_some() {
+            if raw.timestamp_ms < dedupe_min_ms || raw.timestamp_ms >= dedupe_max_ms {
+                continue;
+            }
+            None
+        } else {
+            match classify_period(raw.timestamp_ms) {
+                Some(p) => Some(p),
+                None => continue,
+            }
         };
 
         let project_idx = match raw.project.as_deref() {
@@ -463,6 +491,7 @@ pub fn aggregate_records(
         };
 
         let compact = CompactRecord {
+            provider: raw.provider,
             timestamp_ms: raw.timestamp_ms,
             model_idx,
             rate_model_idx,
@@ -474,28 +503,21 @@ pub fn aggregate_records(
             speed: raw.speed,
         };
 
-        let bkey = BucketKey {
-            period_idx,
-            hour_start_ms,
-            provider: raw.provider,
-            model_idx,
-            project_idx,
-        };
-
         if let Some(ref key) = raw.dedupe_key {
-            if let Some((held_bkey, held)) = seen.get_mut(&(raw.provider, key.as_ref())) {
-                if held_bkey.project_idx == NONE_IDX && bkey.project_idx != NONE_IDX {
-                    held_bkey.project_idx = bkey.project_idx;
-                }
-                if held.raw_model_idx == NONE_IDX && compact.raw_model_idx != NONE_IDX {
-                    held.raw_model_idx = compact.raw_model_idx;
-                }
-                if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
-                    held.session_idx = compact.session_idx;
-                }
+            if let Some((held_proj, held)) = seen.get_mut(&(raw.provider, key.as_ref())) {
                 let a = held.totals;
                 let b = compact.totals;
                 if raw.provider == UsageProviderKind::Grok {
+                    if *held_proj == NONE_IDX && project_idx != NONE_IDX {
+                        *held_proj = project_idx;
+                    }
+                    if held.raw_model_idx == NONE_IDX && compact.raw_model_idx != NONE_IDX {
+                        held.raw_model_idx = compact.raw_model_idx;
+                    }
+                    if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
+                        held.session_idx = compact.session_idx;
+                    }
+                    held.timestamp_ms = held.timestamp_ms.max(compact.timestamp_ms);
                     held.reported_cost_usd = match (
                         valid_reported_cost(held.reported_cost_usd),
                         valid_reported_cost(compact.reported_cost_usd),
@@ -515,15 +537,39 @@ pub fn aggregate_records(
                     let b_tot = b.total_tokens();
                     if b_tot > a_tot || (b_tot == a_tot && compact.timestamp_ms > held.timestamp_ms)
                     {
-                        held.timestamp_ms = compact.timestamp_ms;
-                        held.totals = b;
-                        held.cache_creation_1h_tokens = compact.cache_creation_1h_tokens;
-                        held.speed = compact.speed;
-                        held.reported_cost_usd = valid_reported_cost(compact.reported_cost_usd);
-                    } else if a == b && valid_reported_cost(held.reported_cost_usd).is_none() {
-                        held.reported_cost_usd = valid_reported_cost(compact.reported_cost_usd);
+                        let fallback_sess = held.session_idx;
+                        *held = compact;
+                        if held.session_idx == NONE_IDX {
+                            held.session_idx = fallback_sess;
+                        }
+                        if project_idx != NONE_IDX {
+                            *held_proj = project_idx;
+                        }
+                    } else {
+                        if *held_proj == NONE_IDX && project_idx != NONE_IDX {
+                            *held_proj = project_idx;
+                        }
+                        if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
+                            held.session_idx = compact.session_idx;
+                        }
+                        if a == b && valid_reported_cost(held.reported_cost_usd).is_none() {
+                            held.reported_cost_usd = valid_reported_cost(compact.reported_cost_usd);
+                        }
                     }
                 } else {
+                    if *held_proj == NONE_IDX && project_idx != NONE_IDX {
+                        *held_proj = project_idx;
+                    }
+                    if held.raw_model_idx == NONE_IDX && compact.raw_model_idx != NONE_IDX {
+                        held.raw_model_idx = compact.raw_model_idx;
+                    }
+                    if held.session_idx == NONE_IDX && compact.session_idx != NONE_IDX {
+                        held.session_idx = compact.session_idx;
+                    }
+                    held.timestamp_ms = held.timestamp_ms.max(compact.timestamp_ms);
+                    if speed_rank(compact.speed) > speed_rank(held.speed) {
+                        held.speed = compact.speed;
+                    }
                     held.reported_cost_usd = match (
                         valid_reported_cost(held.reported_cost_usd),
                         valid_reported_cost(compact.reported_cost_usd),
@@ -543,9 +589,16 @@ pub fn aggregate_records(
                     };
                 }
             } else {
-                seen.insert((raw.provider, key.as_ref()), (bkey, compact));
+                seen.insert((raw.provider, key.as_ref()), (project_idx, compact));
             }
-        } else {
+        } else if let Some((period_idx, hour_start_ms)) = non_dedup_period {
+            let bkey = BucketKey {
+                period_idx,
+                hour_start_ms,
+                provider: raw.provider,
+                model_idx,
+                project_idx,
+            };
             accumulate_into_buckets(
                 &mut buckets,
                 bkey,
@@ -558,7 +611,17 @@ pub fn aggregate_records(
         }
     }
 
-    for (bkey, rec) in seen.into_values() {
+    for (project_idx, rec) in seen.into_values() {
+        let Some((period_idx, hour_start_ms)) = classify_period(rec.timestamp_ms) else {
+            continue;
+        };
+        let bkey = BucketKey {
+            period_idx,
+            hour_start_ms,
+            provider: rec.provider,
+            model_idx: rec.model_idx,
+            project_idx,
+        };
         accumulate_into_buckets(
             &mut buckets,
             bkey,
@@ -1500,5 +1563,147 @@ mod tests {
         assert_eq!(merged.projects.len(), 1);
         assert_eq!(merged.projects[0].display_name, "oc");
         assert_eq!(merged.models[0].model, "claude-sonnet-4-6");
+    }
+
+    #[test]
+    fn opencode_dedupe_updates_model_day_claude_speed_upgrades_and_midnight_boundary_consistent() {
+        let day1_late = chrono::Local
+            .with_ymd_and_hms(2026, 11, 19, 23, 59, 59)
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        let day2_early = chrono::Local
+            .with_ymd_and_hms(2026, 11, 20, 0, 0, 2)
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        let day2_noon = chrono::Local
+            .with_ymd_and_hms(2026, 11, 20, 12, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        let rates = RateTable::built_in_fallback();
+        let mut resolver = ProjectRootResolver::pure();
+
+        let oc_old = UsageRecord {
+            provider: UsageProviderKind::OpenCode,
+            timestamp_ms: day1_late,
+            model: "claude-haiku-4-5".into(),
+            rate_model: None,
+            session_id: "oc-s".into(),
+            project: Some("/Users/dev/a".into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 100,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 10,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: Some("opencode:msg-move".into()),
+        };
+        let oc_new = UsageRecord {
+            timestamp_ms: day2_early,
+            model: "claude-opus-4-6".into(),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 500,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 50,
+                reasoning_tokens: 0,
+            },
+            ..oc_old.clone()
+        };
+
+        let claude_c1 = UsageRecord {
+            provider: UsageProviderKind::Claude,
+            timestamp_ms: day1_late,
+            model: "claude-opus-4-6".into(),
+            rate_model: None,
+            session_id: "cl-s".into(),
+            project: Some("/Users/dev/a".into()),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 1_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 100,
+                reasoning_tokens: 0,
+            },
+            cache_creation_1h_tokens: 0,
+            reported_cost_usd: None,
+            speed: UsageSpeed::Standard,
+            dedupe_key: Some("claude:turn-midnight".into()),
+        };
+        let claude_c2 = UsageRecord {
+            timestamp_ms: day2_early,
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 1_000,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 300,
+                reasoning_tokens: 0,
+            },
+            speed: UsageSpeed::Fast,
+            ..claude_c1.clone()
+        };
+
+        let records = vec![oc_old, oc_new, claude_c1, claude_c2];
+        let win_7d = make_window(WindowPreset::Days7, day2_noon, None, None, None);
+        let win_today = make_window(
+            WindowPreset::Custom,
+            day2_noon,
+            None,
+            Some("2026-11-20"),
+            Some("2026-11-20"),
+        );
+        let win_yest = make_window(
+            WindowPreset::Custom,
+            day2_noon,
+            None,
+            Some("2026-11-19"),
+            Some("2026-11-19"),
+        );
+
+        let b_7d = aggregate_records(
+            &records,
+            &win_7d,
+            &rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
+        let b_today = aggregate_records(
+            &records,
+            &win_today,
+            &rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
+        let b_yest = aggregate_records(
+            &records,
+            &win_yest,
+            &rates,
+            None,
+            &HashMap::new(),
+            &mut resolver,
+        );
+
+        let m_7d = merge_buckets(&b_7d, &BTreeSet::new(), |_| true);
+        let m_today = merge_buckets(&b_today, &BTreeSet::new(), |_| true);
+        let m_yest = merge_buckets(&b_yest, &BTreeSet::new(), |_| true);
+
+        assert_eq!(m_yest.records, 0);
+        assert_eq!(m_today.records, 2);
+        assert_eq!(m_7d.records, 2);
+        assert_eq!(m_today.total_tokens, m_7d.total_tokens);
+        assert!((m_today.cost_usd - m_7d.cost_usd).abs() < 1e-6);
+        assert_eq!(m_7d.models.len(), 2);
+        assert!(m_7d.models.iter().all(|m| m.model == "claude-opus-4-6"));
+        assert!(m_7d.speed_cost.fast > 0.0);
+        assert!(m_7d.speed_cost.standard > 0.0);
+        assert_eq!(m_7d.daily.iter().filter(|d| d.total_tokens > 0).count(), 1);
     }
 }

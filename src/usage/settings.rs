@@ -497,8 +497,22 @@ impl AppSettings {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        file.lock()?;
-        Ok(file)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "timed out waiting for settings lock",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
     }
 
     fn clone_with_guard(&self, guard: u8) -> Self {
@@ -508,20 +522,29 @@ impl AppSettings {
     }
 
     fn resolve_write_target(path: &std::path::Path) -> PathBuf {
-        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-            if let Ok(canon) = fs::canonicalize(path) {
+        if let Ok(canon) = fs::canonicalize(path) {
+            return canon;
+        }
+        let mut cur = path.to_path_buf();
+        for _ in 0..16 {
+            if !fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                break;
+            }
+            let Ok(link_target) = fs::read_link(&cur) else {
+                break;
+            };
+            cur = if link_target.is_absolute() {
+                link_target
+            } else if let Some(parent) = cur.parent() {
+                parent.join(link_target)
+            } else {
+                link_target
+            };
+            if let Ok(canon) = fs::canonicalize(&cur) {
                 return canon;
             }
-            if let Ok(link_target) = fs::read_link(path) {
-                if link_target.is_absolute() {
-                    return link_target;
-                }
-                if let Some(parent) = path.parent() {
-                    return parent.join(link_target);
-                }
-            }
         }
-        path.to_path_buf()
+        cur
     }
 
     fn write_corrupt_backup(path: &std::path::Path, bytes: &[u8]) -> bool {
@@ -1704,6 +1727,43 @@ mod tests {
         assert_eq!(resaved["settings_version"], 3);
         assert_eq!(resaved["future_feature_flag"]["enabled"], true);
         assert_eq!(resaved["future_feature_flag"]["threshold"], 42);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_multi_hop_symlink_resolves_without_replacing_links() {
+        let dir =
+            std::env::temp_dir().join(format!("ai_usage_settings_multihop_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let real_dir = dir.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let target = real_dir.join("target.json");
+        let hop1 = dir.join("hop1.json");
+        let entry_link = dir.join("settings.json");
+        std::os::unix::fs::symlink(&target, &hop1).unwrap();
+        std::os::unix::fs::symlink(&hop1, &entry_link).unwrap();
+
+        let s = AppSettings {
+            ui_scale: 1.35,
+            ..AppSettings::default()
+        };
+        assert!(s.save_to(&entry_link));
+        assert!(target.exists());
+        assert!(
+            fs::symlink_metadata(&entry_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(&hop1)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(AppSettings::load_from(&entry_link).ui_scale, 1.35);
 
         let _ = fs::remove_dir_all(&dir);
     }
