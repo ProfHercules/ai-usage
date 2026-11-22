@@ -720,7 +720,7 @@ fn read_database(
                 }
                 if keys.is_empty() {
                     keys.push(format!(
-                        "antigravity:slot:{session_id}:{idx}:{usage_idx}:{model_id}:{}:{}:{}:{}:{}",
+                        "antigravity:slot:{session_id}:{idx}:{usage_idx}:{}:{}:{}:{}:{}",
                         totals.uncached_input_tokens,
                         totals.cached_input_tokens,
                         totals.cache_creation_tokens,
@@ -1482,17 +1482,20 @@ mod tests {
                 .unwrap();
             conn.execute("CREATE TABLE steps (idx INTEGER, metadata BLOB)", [])
                 .unwrap();
-            let mut usage = Vec::new();
-            encode_field_varint(1, 1417, &mut usage);
-            encode_field_varint(2, 700, &mut usage);
-            encode_field_varint(3, 150, &mut usage);
+            let mut gen_usage = Vec::new();
+            encode_field_varint(1, 1417, &mut gen_usage);
+            encode_field_varint(2, 700, &mut gen_usage);
+            encode_field_varint(3, 150, &mut gen_usage);
             let mut gen_inner = Vec::new();
-            encode_field_bytes(4, &usage, &mut gen_inner);
+            encode_field_bytes(4, &gen_usage, &mut gen_inner);
             encode_field_bytes(19, b"gemini-4-neon", &mut gen_inner);
             let mut gen_root = Vec::new();
             encode_field_bytes(1, &gen_inner, &mut gen_root);
+            let mut step_usage = Vec::new();
+            encode_field_varint(2, 700, &mut step_usage);
+            encode_field_varint(3, 150, &mut step_usage);
             let mut step_root = Vec::new();
-            encode_field_bytes(9, &usage, &mut step_root);
+            encode_field_bytes(9, &step_usage, &mut step_root);
             conn.execute("INSERT INTO gen_metadata VALUES (3, ?1)", [&gen_root])
                 .unwrap();
             conn.execute("INSERT INTO steps VALUES (3, ?1)", [&step_root])
@@ -1502,6 +1505,10 @@ mod tests {
             read_database(&nokey_db, "nokey-sess", Some(today_ms)).expect("read nokey db");
         assert_eq!(nokey_unit.candidates.len(), 1);
         assert_eq!(nokey_unit.candidates[0].record.totals.total_tokens(), 850);
+        assert_eq!(
+            nokey_unit.candidates[0].record.model.as_ref(),
+            "gemini-4-neon"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

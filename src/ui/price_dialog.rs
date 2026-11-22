@@ -102,8 +102,10 @@ impl PriceDialogForm {
                 let v = raw
                     .parse::<f64>()
                     .map_err(|_| format!("{label} must be a valid number."))?;
-                if !v.is_finite() || v < 0.0 {
-                    return Err(format!("{label} must be >= 0."));
+                if !v.is_finite()
+                    || !(0.0..=crate::usage::settings::MAX_PRICE_PER_MILLION_USD).contains(&v)
+                {
+                    return Err(format!("{label} must be between 0 and 1,000,000."));
                 }
                 Ok(v)
             };
@@ -219,7 +221,7 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                 .child(field_label("Cache read"))
                 .child(
                     TextInput::new(&form.cache_read_per_m)
-                        .placeholder("0.50")
+                        .placeholder("auto")
                         .width(None)
                         .on_edit(|s: &mut UsageApp| &mut s.price_form.cache_read_per_m)
                         .build(&theme.kit)
@@ -234,7 +236,7 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                 .child(field_label("Cache write"))
                 .child(
                     TextInput::new(&form.cache_write_per_m)
-                        .placeholder("6.25")
+                        .placeholder("auto")
                         .width(None)
                         .on_edit(|s: &mut UsageApp| &mut s.price_form.cache_write_per_m)
                         .build(&theme.kit)
@@ -270,30 +272,38 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                 .on_press(|s: &mut UsageApp| {
                     match s.price_form.parse_submission(&s.settings.model_aliases) {
                         Ok((model, alias, price)) => {
-                            match alias {
-                                Some(target) => {
-                                    s.settings.model_aliases.insert(model.clone(), target);
+                            let saved = s.update_settings_if_live(|settings| {
+                                match alias {
+                                    Some(target) => {
+                                        settings.model_aliases.insert(model.clone(), target);
+                                    }
+                                    None => {
+                                        settings.model_aliases.remove(&model);
+                                    }
                                 }
-                                None => {
-                                    s.settings.model_aliases.remove(&model);
+                                let override_key = model.to_ascii_lowercase();
+                                settings
+                                    .price_overrides
+                                    .retain(|k, _| !k.eq_ignore_ascii_case(&override_key));
+                                if let Some(ov) = price {
+                                    settings.price_overrides.insert(override_key, ov);
                                 }
+                            });
+                            if saved {
+                                s.price_form.error = None;
+                                s.price_form.open_for(
+                                    None,
+                                    &s.settings.price_overrides,
+                                    &s.settings.model_aliases,
+                                );
+                                s.recompute();
+                                s.sync_tray();
+                            } else {
+                                s.price_form.error = Some(
+                                    "Could not save settings.json — check file permissions and retry."
+                                        .to_string(),
+                                );
                             }
-                            let override_key = model.to_ascii_lowercase();
-                            s.settings
-                                .price_overrides
-                                .retain(|k, _| !k.eq_ignore_ascii_case(&override_key));
-                            if let Some(ov) = price {
-                                s.settings.price_overrides.insert(override_key, ov);
-                            }
-                            s.save_settings_if_live();
-                            s.price_form.error = None;
-                            s.price_form.open_for(
-                                None,
-                                &s.settings.price_overrides,
-                                &s.settings.model_aliases,
-                            );
-                            s.recompute();
-                            s.sync_tray();
                         }
                         Err(msg) => {
                             s.price_form.error = Some(msg);
@@ -393,20 +403,28 @@ pub fn build_price_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<
                                     .variant(ButtonVariant::Danger)
                                     .control_size(ControlSize::Small)
                                     .on_press(move |s: &mut UsageApp| {
-                                        s.settings.model_aliases.remove(&n_exact);
-                                        if !s
-                                            .settings
-                                            .model_aliases
-                                            .keys()
-                                            .any(|k| k.eq_ignore_ascii_case(&n2))
-                                        {
-                                            s.settings
-                                                .price_overrides
-                                                .retain(|k, _| !k.eq_ignore_ascii_case(&n2));
+                                        let saved = s.update_settings_if_live(|settings| {
+                                            settings.model_aliases.remove(&n_exact);
+                                            if !settings
+                                                .model_aliases
+                                                .keys()
+                                                .any(|k| k.eq_ignore_ascii_case(&n2))
+                                            {
+                                                settings
+                                                    .price_overrides
+                                                    .retain(|k, _| !k.eq_ignore_ascii_case(&n2));
+                                            }
+                                        });
+                                        if saved {
+                                            s.price_form.error = None;
+                                            s.recompute();
+                                            s.sync_tray();
+                                        } else {
+                                            s.price_form.error = Some(
+                                                "Could not save settings.json — check file permissions and retry."
+                                                    .to_string(),
+                                            );
                                         }
-                                        s.save_settings_if_live();
-                                        s.recompute();
-                                        s.sync_tray();
                                     })
                                     .build(&theme.kit),
                             ),
@@ -481,6 +499,9 @@ mod tests {
         assert_eq!(ov.cache_read_per_million, Some(0.5));
 
         form.input_per_m = TextEdit::new("-1.0");
+        assert!(form.parse_submission(&aliases).is_err());
+
+        form.input_per_m = TextEdit::new("1e308");
         assert!(form.parse_submission(&aliases).is_err());
 
         let mut overrides = BTreeMap::new();

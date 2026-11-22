@@ -194,6 +194,8 @@ impl SavedWindowPlacement {
     }
 }
 
+pub const MAX_PRICE_PER_MILLION_USD: f64 = 1_000_000.0;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelPriceOverride {
     pub input_per_million: f64,
@@ -206,11 +208,11 @@ pub struct ModelPriceOverride {
 
 impl ModelPriceOverride {
     pub fn is_valid(&self) -> bool {
-        let valid_non_neg = |v: f64| v.is_finite() && v >= 0.0;
-        valid_non_neg(self.input_per_million)
-            && valid_non_neg(self.output_per_million)
-            && self.cache_read_per_million.is_none_or(valid_non_neg)
-            && self.cache_write_per_million.is_none_or(valid_non_neg)
+        let valid_rate = |v: f64| v.is_finite() && (0.0..=MAX_PRICE_PER_MILLION_USD).contains(&v);
+        valid_rate(self.input_per_million)
+            && valid_rate(self.output_per_million)
+            && self.cache_read_per_million.is_none_or(valid_rate)
+            && self.cache_write_per_million.is_none_or(valid_rate)
     }
 }
 
@@ -722,11 +724,48 @@ impl AppSettings {
         s
     }
 
-    pub fn save(&self) {
-        self.save_to(&settings_path());
+    pub fn save(&self) -> bool {
+        self.save_to(&settings_path())
     }
 
-    pub fn save_to(&self, path: &std::path::Path) {
+    pub fn update_and_save(&mut self, apply: impl FnOnce(&mut Self)) -> bool {
+        self.update_and_save_to(&settings_path(), apply)
+    }
+
+    pub fn update_and_save_to(
+        &mut self,
+        path: &std::path::Path,
+        apply: impl FnOnce(&mut Self),
+    ) -> bool {
+        if self
+            .save_guard_state
+            .load(std::sync::atomic::Ordering::Acquire)
+            == SAVE_GUARD_UNREAD_IO_ERROR
+        {
+            match fs::read(path) {
+                Ok(_) => {
+                    let reloaded = Self::load_from(path);
+                    if reloaded
+                        .save_guard_state
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        != SAVE_GUARD_OPEN
+                    {
+                        return false;
+                    }
+                    *self = reloaded;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.save_guard_state
+                        .store(SAVE_GUARD_OPEN, std::sync::atomic::Ordering::Release);
+                }
+                Err(_) => return false,
+            }
+        }
+        apply(self);
+        self.save_to(path)
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> bool {
         match self
             .save_guard_state
             .load(std::sync::atomic::Ordering::Acquire)
@@ -736,11 +775,11 @@ impl AppSettings {
                 match fs::read(path) {
                     Ok(existing) => {
                         if !Self::write_corrupt_backup(path, &existing) {
-                            return;
+                            return false;
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return,
+                    Err(_) => return false,
                 }
                 self.save_guard_state
                     .store(SAVE_GUARD_OPEN, std::sync::atomic::Ordering::Release);
@@ -750,7 +789,7 @@ impl AppSettings {
                     self.save_guard_state
                         .store(SAVE_GUARD_OPEN, std::sync::atomic::Ordering::Release);
                 }
-                _ => return,
+                _ => return false,
             },
         }
         let mut sanitized = self.clone();
@@ -759,7 +798,7 @@ impl AppSettings {
             let _ = fs::create_dir_all(parent);
         }
         let Ok(json) = serde_json::to_string_pretty(&sanitized) else {
-            return;
+            return false;
         };
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -772,9 +811,12 @@ impl AppSettings {
         if wrote.is_ok() {
             if fs::rename(&tmp, path).is_err() {
                 let _ = fs::remove_file(&tmp);
+                return false;
             }
+            true
         } else {
             let _ = fs::remove_file(&tmp);
+            false
         }
     }
 }
@@ -1201,8 +1243,18 @@ mod tests {
         assert!(!settings.model_aliases.contains_key("c2"));
 
         settings.retention_days = Some(0);
+        settings.price_overrides.insert(
+            "huge-rate".into(),
+            ModelPriceOverride {
+                input_per_million: 1e308,
+                output_per_million: 2.0,
+                cache_read_per_million: None,
+                cache_write_per_million: None,
+            },
+        );
         settings.sanitize();
         assert_eq!(settings.retention_days, None);
+        assert!(!settings.price_overrides.contains_key("huge-rate"));
     }
 
     #[test]
@@ -1304,12 +1356,25 @@ mod tests {
             let valid_settings = br#"{"settings_version":2,"ui_scale":1.4}"#;
             fs::write(&unread_path, valid_settings).unwrap();
             fs::set_permissions(&unread_path, fs::Permissions::from_mode(0o000)).unwrap();
-            let unread_loaded = AppSettings::load_from(&unread_path);
+            let mut unread_loaded = AppSettings::load_from(&unread_path);
             assert_eq!(unread_loaded.ui_scale, default_ui_scale());
+            assert!(!unread_loaded.update_and_save_to(&unread_path, |s| {
+                s.model_aliases.insert("m1".into(), "m2".into());
+            }));
             fs::set_permissions(&unread_path, fs::Permissions::from_mode(0o644)).unwrap();
-            unread_loaded.save_to(&unread_path);
+            assert!(!unread_loaded.save_to(&unread_path));
             assert_eq!(fs::read(&unread_path).unwrap(), valid_settings);
             assert_eq!(backup_count(&unread_dir), 0);
+            assert!(unread_loaded.update_and_save_to(&unread_path, |s| {
+                s.model_aliases.insert("m1".into(), "m2".into());
+            }));
+            assert_eq!(unread_loaded.ui_scale, 1.4);
+            let merged_disk = AppSettings::load_from(&unread_path);
+            assert_eq!(merged_disk.ui_scale, 1.4);
+            assert_eq!(
+                merged_disk.model_aliases.get("m1").map(String::as_str),
+                Some("m2")
+            );
         }
 
         let mix_dir = dir.join("mixed_old_backups");

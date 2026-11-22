@@ -10,8 +10,8 @@ use rune::Waker;
 
 use super::aggregate::{aggregate_records, merge_buckets, resolve_model_aliases};
 use super::cache::{
-    CachedFileEntry, OpenRecoveryOutcome, UsageSqlCache, is_corrupt_sqlite_error,
-    is_db_moved_error, retention_cutoff_ms, usage_cache_db_path,
+    CacheRowRev, CachedFileEntry, OpenRecoveryOutcome, RecoveryOutcome, UsageSqlCache,
+    is_corrupt_sqlite_error, is_db_moved_error, retention_cutoff_ms, usage_cache_db_path,
 };
 use super::format::{
     DAY_MS, enumerate_days, enumerate_hour_starts, enumerate_months, enumerate_weeks,
@@ -302,7 +302,7 @@ pub fn compute_view_data(
     let overrides = if price_overrides.is_empty() {
         None
     } else {
-        Some(RateTable::from_overrides(price_overrides))
+        Some(RateTable::from_overrides_with_base(price_overrides, rates))
     };
     let buckets = aggregate_records(
         records,
@@ -442,6 +442,7 @@ struct WorkerOutcome {
     key: String,
     file_size: u64,
     mtime_ms: i64,
+    resume_offset: u64,
     next_offset: u64,
     guard_hash: Option<u64>,
     fingerprint: Option<String>,
@@ -548,6 +549,7 @@ pub struct ScanCycleSummary {
 pub struct PersistentScannerState {
     sql_cache: Option<UsageSqlCache>,
     entries: HashMap<String, CachedFileEntry>,
+    known_disk_revs: HashMap<String, Option<CacheRowRev>>,
     pending_dirty_keys: HashSet<String>,
     pending_purge_rowids: Vec<i64>,
     last_statuses: Vec<ProviderSourceStatus>,
@@ -563,8 +565,7 @@ pub struct PersistentScannerState {
     next_ag_expiry_ms: Option<i64>,
     next_non_ag_expiry_ms: Option<i64>,
     rates_disk_loaded: bool,
-    rates_fetch_in_flight: Arc<std::sync::atomic::AtomicBool>,
-    pending_force_rates: Arc<std::sync::atomic::AtomicBool>,
+    rates_state: Arc<Mutex<(bool, bool)>>,
     last_rates_attempt_at: Option<Instant>,
     last_rates_success_ms: Arc<AtomicI64>,
 }
@@ -584,6 +585,21 @@ impl PersistentScannerState {
         run_scan_core(self, cache_path, dirs, retention_days, now_ms, None)
     }
 
+    fn check_cache_file_replaced(&mut self, cache_path: &Path) -> bool {
+        if let Some(ref cache) = self.sql_cache
+            && !cache.matches_path_identity(cache_path)
+        {
+            self.sql_cache = None;
+            self.cache_loaded = false;
+            self.known_disk_revs.clear();
+            for k in self.entries.keys() {
+                self.pending_dirty_keys.insert(k.clone());
+            }
+            return true;
+        }
+        false
+    }
+
     fn recover_corrupt_cache(&mut self, cache_path: &Path) {
         self.sql_cache = None;
         self.pending_cache_reset = true;
@@ -592,53 +608,79 @@ impl PersistentScannerState {
             self.pending_dirty_keys.insert(k.clone());
         }
         let snapshot: Vec<CachedFileEntry> = self.entries.values().cloned().collect();
-        if let Ok(rebuilt) = UsageSqlCache::reset_and_open_with_entries(cache_path, &snapshot) {
-            self.sql_cache = Some(rebuilt);
-            self.pending_cache_reset = false;
-            self.pending_dirty_keys.clear();
+        match UsageSqlCache::reset_and_open_with_entries_checked(cache_path, &snapshot, true) {
+            RecoveryOutcome::Published(rebuilt) => {
+                self.sql_cache = Some(rebuilt);
+                self.pending_cache_reset = false;
+                self.pending_dirty_keys.clear();
+                self.known_disk_revs.clear();
+                for (k, e) in &self.entries {
+                    self.known_disk_revs.insert(k.clone(), Some(e.row_rev()));
+                }
+            }
+            RecoveryOutcome::PublishedReopenFailed => {
+                self.pending_cache_reset = false;
+                self.pending_dirty_keys.clear();
+                self.known_disk_revs.clear();
+                self.cache_loaded = false;
+            }
+            RecoveryOutcome::ReopenedHealthy(healthy) => {
+                self.sql_cache = Some(healthy);
+                self.pending_cache_reset = false;
+                self.known_disk_revs.clear();
+                self.cache_loaded = false;
+            }
+            RecoveryOutcome::Failed => {}
         }
     }
 
-    fn flush_pending_dirty(&mut self, cache_path: &Path) -> bool {
+    fn flush_pending_dirty(&mut self, cache_path: &Path) -> (bool, bool) {
+        if self.check_cache_file_replaced(cache_path) {
+            return (false, false);
+        }
         if !self.pending_purge_rowids.is_empty() {
             let Some(ref mut cache) = self.sql_cache else {
-                return false;
+                return (false, false);
             };
             match cache.delete_corrupt_rowids(&self.pending_purge_rowids) {
                 Ok(()) => self.pending_purge_rowids.clear(),
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     self.recover_corrupt_cache(cache_path);
-                    return self.sql_cache.is_some();
+                    return (self.sql_cache.is_some(), false);
                 }
                 Err(err) if is_db_moved_error(&err) => {
                     self.sql_cache = None;
-                    return false;
+                    self.cache_loaded = false;
+                    self.known_disk_revs.clear();
+                    return (false, false);
                 }
-                Err(_) => return false,
+                Err(_) => return (false, false),
             }
         }
         if self.pending_dirty_keys.is_empty() {
-            return true;
+            return (true, false);
         }
         let keys: Vec<String> = self.pending_dirty_keys.iter().cloned().collect();
         if let Some(ref mut cache) = self.sql_cache {
-            match cache.upsert_keys_checked(&keys, &mut self.entries) {
-                Ok(()) => {
+            match cache.upsert_keys_checked(&keys, &mut self.entries, &mut self.known_disk_revs) {
+                Ok(refreshed) => {
                     self.pending_dirty_keys.clear();
-                    true
+                    (true, !refreshed.is_empty())
                 }
                 Err(err) if is_corrupt_sqlite_error(&err) => {
                     self.recover_corrupt_cache(cache_path);
-                    self.sql_cache.is_some()
+                    (self.sql_cache.is_some(), false)
                 }
                 Err(err) if is_db_moved_error(&err) => {
                     self.sql_cache = None;
-                    false
+                    self.cache_loaded = false;
+                    self.known_disk_revs.clear();
+                    (false, false)
                 }
-                Err(_) => false,
+                Err(_) => (false, false),
             }
         } else {
-            false
+            (false, false)
         }
     }
 }
@@ -741,29 +783,34 @@ pub fn spawn_background_scanner(
                     } else {
                         backoff_elapsed
                     };
-                    let want_force =
-                        fetch_rates || state.pending_force_rates.load(Ordering::Acquire);
-                    if want_force || cooldown_elapsed {
-                        if state
-                            .rates_fetch_in_flight
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
-                            state.pending_force_rates.store(false, Ordering::Release);
-                            let send_disk_cache = !state.rates_disk_loaded;
-                            state.rates_disk_loaded = true;
-                            state.last_rates_attempt_at = Some(Instant::now());
-                            spawn_rates_loader(
-                                worker_tx.clone(),
-                                Arc::clone(&state.last_rates_success_ms),
-                                Arc::clone(&state.rates_fetch_in_flight),
-                                Arc::clone(&state.pending_force_rates),
-                                want_force,
-                                send_disk_cache,
-                            );
-                        } else if fetch_rates {
-                            state.pending_force_rates.store(true, Ordering::Release);
+                    let spawn_force = if let Ok(mut rs) = state.rates_state.lock() {
+                        if rs.0 {
+                            if fetch_rates {
+                                rs.1 = true;
+                            }
+                            None
+                        } else if fetch_rates || rs.1 || cooldown_elapsed {
+                            let want_force = fetch_rates || rs.1;
+                            rs.0 = true;
+                            rs.1 = false;
+                            Some(want_force)
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+                    if let Some(want_force) = spawn_force {
+                        let send_disk_cache = !state.rates_disk_loaded;
+                        state.rates_disk_loaded = true;
+                        state.last_rates_attempt_at = Some(Instant::now());
+                        spawn_rates_loader(
+                            worker_tx.clone(),
+                            Arc::clone(&state.last_rates_success_ms),
+                            Arc::clone(&state.rates_state),
+                            want_force,
+                            send_disk_cache,
+                        );
                     }
                     let scan_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         run_scan_cycle(
@@ -808,28 +855,29 @@ pub fn spawn_background_scanner(
 fn spawn_rates_loader(
     tx_rates: mpsc::Sender<WorkerMsg>,
     last_success_ms: Arc<AtomicI64>,
-    in_flight: Arc<std::sync::atomic::AtomicBool>,
-    pending_force: Arc<std::sync::atomic::AtomicBool>,
+    rates_state: Arc<Mutex<(bool, bool)>>,
     mut force_remote: bool,
     send_disk_cache: bool,
 ) {
     struct ClearOnDrop {
-        flag: Arc<std::sync::atomic::AtomicBool>,
+        state: Arc<Mutex<(bool, bool)>>,
         armed: bool,
     }
     impl Drop for ClearOnDrop {
         fn drop(&mut self) {
-            if self.armed {
-                self.flag.store(false, Ordering::Release);
+            if self.armed
+                && let Ok(mut rs) = self.state.lock()
+            {
+                rs.0 = false;
             }
         }
     }
-    let flag_for_thread = Arc::clone(&in_flight);
+    let state_for_thread = Arc::clone(&rates_state);
     if std::thread::Builder::new()
         .name("ai-usage-rates".into())
         .spawn(move || {
             let mut guard = ClearOnDrop {
-                flag: Arc::clone(&flag_for_thread),
+                state: Arc::clone(&state_for_thread),
                 armed: true,
             };
             let (cached, fresh_mtime_ms) = load_cached_rates();
@@ -847,31 +895,22 @@ fn spawn_rates_loader(
                 {
                     last_success_ms.store(mtime_ms, Ordering::Release);
                 }
-                if pending_force.swap(false, Ordering::AcqRel) {
-                    force_remote = true;
-                    continue;
-                }
-                guard.armed = false;
-                flag_for_thread.store(false, Ordering::Release);
-                if pending_force.load(Ordering::Acquire)
-                    && flag_for_thread
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    guard.armed = true;
-                    if pending_force.swap(false, Ordering::AcqRel) {
+                if let Ok(mut rs) = state_for_thread.lock() {
+                    if rs.1 {
+                        rs.1 = false;
                         force_remote = true;
                         continue;
                     }
+                    rs.0 = false;
                     guard.armed = false;
-                    flag_for_thread.store(false, Ordering::Release);
                 }
                 break;
             }
         })
         .is_err()
+        && let Ok(mut rs) = rates_state.lock()
     {
-        in_flight.store(false, Ordering::Release);
+        rs.0 = false;
     }
 }
 
@@ -1017,6 +1056,8 @@ fn run_scan_core(
     let today_day = local_day_string(now_ms);
     let minute_bucket = now_ms.div_euclid(60_000);
 
+    let mut entries_refreshed_from_disk = state.check_cache_file_replaced(cache_path);
+
     if state.pending_cache_reset {
         state.recover_corrupt_cache(cache_path);
     } else if state.sql_cache.is_none() {
@@ -1040,8 +1081,23 @@ fn run_scan_core(
         if let Some(ref mut cache) = state.sql_cache {
             match cache.load_all_entries_and_purge_corrupt() {
                 Ok(result) => {
+                    let repaired_set: HashSet<&str> =
+                        result.repaired_keys.iter().map(String::as_str).collect();
                     for (k, v) in result.entries {
-                        state.entries.entry(k).or_insert(v);
+                        let is_repaired = repaired_set.contains(k.as_str());
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            state.entries.entry(k.clone())
+                        {
+                            let rev = (!is_repaired).then(|| v.row_rev());
+                            state.known_disk_revs.insert(k, rev);
+                            slot.insert(v);
+                            entries_refreshed_from_disk = true;
+                        } else if !state.pending_dirty_keys.contains(&k) {
+                            let rev = (!is_repaired).then(|| v.row_rev());
+                            state.known_disk_revs.insert(k.clone(), rev);
+                            state.entries.insert(k, v);
+                            entries_refreshed_from_disk = true;
+                        }
                     }
                     for k in result.repaired_keys {
                         state.pending_dirty_keys.insert(k);
@@ -1059,6 +1115,7 @@ fn run_scan_core(
                 }
                 Err(err) if is_db_moved_error(&err) => {
                     state.sql_cache = None;
+                    state.known_disk_revs.clear();
                 }
                 Err(_) => {}
             }
@@ -1076,7 +1133,8 @@ fn run_scan_core(
         }
     }
 
-    let _ = state.flush_pending_dirty(cache_path);
+    let (_, flush_refreshed) = state.flush_pending_dirty(cache_path);
+    entries_refreshed_from_disk |= flush_refreshed;
 
     let (claude_disc, codex_disc, grok_disc, pi_disc, muse_disc, ag_disc, oc_targets) =
         std::thread::scope(|s| {
@@ -1298,6 +1356,7 @@ fn run_scan_core(
     if let Some(ref ctx) = live
         && ctx.silent
         && state.has_completed_once
+        && !entries_refreshed_from_disk
         && work_items.is_empty()
         && !needs_disk_prune
         && !ag_aged_out
@@ -1377,19 +1436,21 @@ fn run_scan_core(
                 if let Some(ref st) = outcome.codex_state {
                     track.malformed_records += st.malformed_records;
                 }
-                let (updated_key, total_oversized) =
-                    apply_outcome(&mut state.entries, outcome, scan_since_ms, now_ms);
-                if total_oversized > 0 {
-                    track.malformed_records += total_oversized;
-                    track.had_error = true;
+                if let Some((updated_key, total_oversized)) =
+                    apply_outcome(&mut state.entries, outcome, scan_since_ms, now_ms)
+                {
+                    if total_oversized > 0 {
+                        track.malformed_records += total_oversized;
+                        track.had_error = true;
+                    }
+                    state.pending_dirty_keys.insert(updated_key);
+                    dirty_since_snapshot = true;
                 }
-                state.pending_dirty_keys.insert(updated_key);
-                dirty_since_snapshot = true;
             }
 
             if !flush_backed_off
                 && state.pending_dirty_keys.len() >= 256
-                && !state.flush_pending_dirty(cache_path)
+                && !state.flush_pending_dirty(cache_path).0
             {
                 flush_backed_off = true;
             }
@@ -1416,7 +1477,7 @@ fn run_scan_core(
                     && dirty_since_snapshot
                     && last_snapshot_at.elapsed() >= snapshot_interval
                 {
-                    if !flush_backed_off && !state.flush_pending_dirty(cache_path) {
+                    if !flush_backed_off && !state.flush_pending_dirty(cache_path).0 {
                         flush_backed_off = true;
                     }
                     let snapshot = assemble_all_records(&state.entries, scan_since_ms);
@@ -1449,6 +1510,18 @@ fn run_scan_core(
         } else if let Some(ref mut cache) = state.sql_cache {
             match cache.prune_expired(&mut state.entries, retention_days, now_ms) {
                 Ok(outcome) => {
+                    let repaired_set: HashSet<&str> =
+                        outcome.repaired_keys.iter().map(String::as_str).collect();
+                    state
+                        .known_disk_revs
+                        .retain(|k, _| state.entries.contains_key(k));
+                    for (k, e) in &state.entries {
+                        if repaired_set.contains(k.as_str()) {
+                            state.known_disk_revs.insert(k.clone(), None);
+                        } else {
+                            state.known_disk_revs.insert(k.clone(), Some(e.row_rev()));
+                        }
+                    }
                     for k in outcome.repaired_keys {
                         state.pending_dirty_keys.insert(k);
                     }
@@ -1462,6 +1535,8 @@ fn run_scan_core(
                 }
                 Err(err) if is_db_moved_error(&err) => {
                     state.sql_cache = None;
+                    state.cache_loaded = false;
+                    state.known_disk_revs.clear();
                     state.pending_ag_prune = true;
                 }
                 Err(_) => {
@@ -1653,6 +1728,7 @@ fn execute_work_item(item: &WorkItem, scan_since_ms: i64) -> WorkerOutcome {
                 key: item.key.clone(),
                 file_size: item.file_size,
                 mtime_ms: item.mtime_ms,
+                resume_offset: 0,
                 next_offset: item.file_size,
                 guard_hash: None,
                 fingerprint: item.fingerprint.clone(),
@@ -1680,6 +1756,7 @@ fn execute_work_item(item: &WorkItem, scan_since_ms: i64) -> WorkerOutcome {
                 key: item.key.clone(),
                 file_size: item.file_size,
                 mtime_ms: item.mtime_ms,
+                resume_offset: 0,
                 next_offset: item.file_size,
                 guard_hash: None,
                 fingerprint: item.fingerprint.clone(),
@@ -1712,6 +1789,7 @@ fn execute_work_item(item: &WorkItem, scan_since_ms: i64) -> WorkerOutcome {
                     key: item.key.clone(),
                     file_size: item.file_size,
                     mtime_ms: item.mtime_ms,
+                    resume_offset: 0,
                     next_offset: item.file_size,
                     guard_hash: None,
                     fingerprint: None,
@@ -1751,6 +1829,7 @@ where
             key: item.key.clone(),
             file_size: res.file_size,
             mtime_ms: res.mtime_ms,
+            resume_offset: item.resume_offset,
             next_offset: res.next_offset,
             guard_hash: res.guard_hash,
             fingerprint: None,
@@ -1814,6 +1893,7 @@ fn execute_codex_item(item: &WorkItem) -> WorkerOutcome {
             key: item.key.clone(),
             file_size: res.file_size,
             mtime_ms: res.mtime_ms,
+            resume_offset: item.resume_offset,
             next_offset: res.next_offset,
             guard_hash: res.guard_hash,
             fingerprint: None,
@@ -1838,6 +1918,7 @@ fn execute_pi_item(item: &WorkItem) -> WorkerOutcome {
             key: item.key.clone(),
             file_size: res.file_size,
             mtime_ms: res.mtime_ms,
+            resume_offset: item.resume_offset,
             next_offset: res.next_offset,
             guard_hash: res.guard_hash,
             fingerprint: None,
@@ -1861,6 +1942,7 @@ fn error_outcome(item: &WorkItem) -> WorkerOutcome {
         key: item.key.clone(),
         file_size: item.file_size,
         mtime_ms: item.mtime_ms,
+        resume_offset: item.resume_offset,
         next_offset: item.resume_offset,
         guard_hash: item.resume_guard,
         fingerprint: item.fingerprint.clone(),
@@ -1881,6 +1963,7 @@ fn vanished_outcome(item: &WorkItem) -> WorkerOutcome {
         key: item.key.clone(),
         file_size: item.file_size,
         mtime_ms: item.mtime_ms,
+        resume_offset: item.resume_offset,
         next_offset: item.resume_offset,
         guard_hash: item.resume_guard,
         fingerprint: item.fingerprint.clone(),
@@ -1900,7 +1983,7 @@ fn apply_outcome(
     mut outcome: WorkerOutcome,
     scanned_since_ms: i64,
     updated_at_ms: i64,
-) -> (String, u64) {
+) -> Option<(String, u64)> {
     let raw_delta_len = outcome.delta_records.len();
     if scanned_since_ms > 0 {
         outcome
@@ -1914,6 +1997,9 @@ fn apply_outcome(
     if !outcome.reset_occurred
         && let Some(existing) = entries.get_mut(&key)
     {
+        if existing.next_offset != outcome.resume_offset {
+            return None;
+        }
         existing.provider = provider;
         existing.file_size = file_size;
         existing.mtime_ms = outcome.mtime_ms;
@@ -1934,7 +2020,7 @@ fn apply_outcome(
         existing.records.extend(outcome.delta_records);
         existing.updated_at_ms = updated_at_ms;
         let total_oversized = existing.oversized_lines;
-        return (key, total_oversized);
+        return Some((key, total_oversized));
     }
 
     let total_oversized = outcome.oversized_lines;
@@ -1955,7 +2041,7 @@ fn apply_outcome(
         updated_at_ms,
     };
     entries.insert(key.clone(), entry);
-    (key, total_oversized)
+    Some((key, total_oversized))
 }
 
 fn assemble_all_records(
@@ -3206,7 +3292,7 @@ mod tests {
         let live_key = canonical_key(&claude_path);
         st.entries.get_mut(&live_key).unwrap().oversized_lines = 1;
         st.pending_dirty_keys.insert(live_key.clone());
-        assert!(st.flush_pending_dirty(&cache_path));
+        assert!(st.flush_pending_dirty(&cache_path).0);
 
         let mut reopened = PersistentScannerState::new();
         let warm = reopened.scan_isolated(&cache_path, &dirs, None, now_ms + 1_000);
@@ -3993,6 +4079,35 @@ mod tests {
         let missing_out = execute_work_item(&missing_item, 0);
         assert!(missing_out.vanished);
         assert!(!missing_out.had_error);
+
+        let mut stale_entries = HashMap::from([(
+            "/tmp/overlap.jsonl".to_string(),
+            mk_entry("/tmp/overlap.jsonl", vec![mk_cx_tok(100, None, None)]),
+        )]);
+        stale_entries
+            .get_mut("/tmp/overlap.jsonl")
+            .unwrap()
+            .next_offset = 200;
+        let stale_outcome = WorkerOutcome {
+            kind: TaskKind::Codex,
+            key: "/tmp/overlap.jsonl".into(),
+            file_size: 250,
+            mtime_ms: recent_ms,
+            resume_offset: 100,
+            next_offset: 250,
+            guard_hash: None,
+            fingerprint: None,
+            codex_state: None,
+            pi_state: None,
+            ag_unit: None,
+            delta_records: vec![mk_cx_tok(50, None, None)],
+            oversized_lines: 0,
+            reset_occurred: false,
+            had_error: false,
+            vanished: false,
+        };
+        assert!(apply_outcome(&mut stale_entries, stale_outcome, 0, recent_ms).is_none());
+        assert_eq!(stale_entries["/tmp/overlap.jsonl"].records.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }

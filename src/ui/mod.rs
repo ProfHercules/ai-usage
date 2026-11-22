@@ -205,9 +205,20 @@ impl UsageApp {
         self.pending_query_gen > self.applied_query_gen
     }
 
-    pub(super) fn save_settings_if_live(&self) {
+    pub(super) fn save_settings_if_live(&self) -> bool {
         if !self.demo_mode && !rune::tooling::is_headless() {
-            self.settings.save();
+            self.settings.save()
+        } else {
+            true
+        }
+    }
+
+    pub(super) fn update_settings_if_live(&mut self, apply: impl FnOnce(&mut AppSettings)) -> bool {
+        if !self.demo_mode && !rune::tooling::is_headless() {
+            self.settings.update_and_save(apply)
+        } else {
+            apply(&mut self.settings);
+            true
         }
     }
 
@@ -287,10 +298,10 @@ impl UsageApp {
             })
             .collect();
 
-        let window_label = if self.settings.window == WindowPreset::Custom {
+        let window_label = if self.view.window.preset == WindowPreset::Custom {
             window_range_label(&self.view.window)
         } else {
-            self.settings.window.short_label().to_string()
+            self.view.window.preset.short_label().to_string()
         };
 
         TraySnapshot {
@@ -3226,5 +3237,9 @@ mod tests {
         }
         let _ = UsageApp::poll(&mut app, 0.0, &mut tx);
         assert!(app.has_hydrated_data);
+
+        app.view.window.preset = WindowPreset::Days30;
+        app.settings.window = WindowPreset::Days7;
+        assert_eq!(app.build_tray_snapshot().window_label, "30d");
     }
 }

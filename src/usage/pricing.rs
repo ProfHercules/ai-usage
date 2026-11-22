@@ -82,25 +82,62 @@ pub struct PricedUsage {
 
 impl RateTable {
     pub fn from_overrides(overrides: &BTreeMap<String, ModelPriceOverride>) -> Self {
+        Self::from_overrides_with_base(overrides, &Self::default())
+    }
+
+    pub fn from_overrides_with_base(
+        overrides: &BTreeMap<String, ModelPriceOverride>,
+        base: &RateTable,
+    ) -> Self {
         let mut entries = HashMap::new();
         for (model, prices) in overrides {
             let key = normalize_rate_key(model);
             if key.is_empty() || !prices.is_valid() {
                 continue;
             }
-            let cache_write = prices
-                .cache_write_per_million
-                .unwrap_or(prices.input_per_million)
-                / 1_000_000.0;
+            let base_std = base.lookup(&key).map(|r| r.speeds.standard);
+            let input_per_tok = prices.input_per_million / 1_000_000.0;
+            let cache_read = match prices.cache_read_per_million {
+                Some(v) => v / 1_000_000.0,
+                None => base_std
+                    .filter(|b| b.input_cost_per_token > 0.0)
+                    .map(|b| input_per_tok * (b.cache_read_cost_per_token / b.input_cost_per_token))
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(input_per_tok),
+            };
+            let (cache_write, cache_write_1h) = match prices.cache_write_per_million {
+                Some(v) => {
+                    let rate = v / 1_000_000.0;
+                    (rate, rate)
+                }
+                None => base_std
+                    .filter(|b| b.input_cost_per_token > 0.0)
+                    .map(|b| {
+                        let cw = input_per_tok
+                            * (b.cache_creation_cost_per_token / b.input_cost_per_token);
+                        let cw1h = input_per_tok
+                            * (b.cache_creation_1h_cost_per_token / b.input_cost_per_token);
+                        (
+                            if cw.is_finite() && cw >= 0.0 {
+                                cw
+                            } else {
+                                input_per_tok
+                            },
+                            if cw1h.is_finite() && cw1h >= 0.0 {
+                                cw1h
+                            } else {
+                                input_per_tok
+                            },
+                        )
+                    })
+                    .unwrap_or((input_per_tok, input_per_tok)),
+            };
             let standard = TokenRates {
-                input_cost_per_token: prices.input_per_million / 1_000_000.0,
+                input_cost_per_token: input_per_tok,
                 output_cost_per_token: prices.output_per_million / 1_000_000.0,
-                cache_read_cost_per_token: prices
-                    .cache_read_per_million
-                    .unwrap_or(prices.input_per_million)
-                    / 1_000_000.0,
+                cache_read_cost_per_token: cache_read,
                 cache_creation_cost_per_token: cache_write,
-                cache_creation_1h_cost_per_token: cache_write,
+                cache_creation_1h_cost_per_token: cache_write_1h,
             };
             entries.insert(
                 key,
@@ -634,11 +671,23 @@ pub(crate) fn price_and_savings_with_rate(
     };
 
     let active_rates = rates_at(rate, speed, totals);
-    let savings = totals.cached_input_tokens as f64
+    let raw_savings = totals.cached_input_tokens as f64
         * (active_rates.input_cost_per_token - active_rates.cache_read_cost_per_token).max(0.0);
+    let savings = if raw_savings.is_finite() {
+        raw_savings
+    } else {
+        0.0
+    };
 
     let list_cost = cost_by_category_parts(totals, cache_creation_1h_tokens, active_rates);
     let list_cost_usd = sum_categories(list_cost);
+    if !list_cost_usd.is_finite() {
+        let priced = match reported {
+            Some(c) => unsplit(c, CostSource::ProviderReported),
+            None => unsplit(0.0, CostSource::Unpriced),
+        };
+        return (priced, savings);
+    }
     if let Some(rep) = reported
         && list_cost_usd <= 0.0
     {
@@ -653,13 +702,46 @@ pub(crate) fn price_and_savings_with_rate(
             cache_creation_1h_tokens,
             rates_at(rate, UsageSpeed::Standard, totals),
         ));
-        (list_cost_usd - std_cost).max(0.0)
+        let diff = (list_cost_usd - std_cost).max(0.0);
+        if diff.is_finite() { diff } else { 0.0 }
     };
 
     let scale = match reported {
         Some(rep) => rep / list_cost_usd,
         None => 1.0,
     };
+    if !scale.is_finite() {
+        return (
+            unsplit(reported.unwrap_or(0.0), CostSource::ProviderReported),
+            savings,
+        );
+    }
+    let scaled_cat = CategoryCost {
+        input: list_cost.input * scale,
+        cache_read: list_cost.cache_read * scale,
+        cache_write: list_cost.cache_write * scale,
+        output: list_cost.output * scale,
+        unsplit: 0.0,
+    };
+    let scaled_premium = premium_usd * scale;
+    if !scaled_cat.input.is_finite()
+        || !scaled_cat.cache_read.is_finite()
+        || !scaled_cat.cache_write.is_finite()
+        || !scaled_cat.output.is_finite()
+        || !scaled_premium.is_finite()
+    {
+        return (
+            unsplit(
+                reported.unwrap_or(list_cost_usd),
+                if reported.is_some() {
+                    CostSource::ProviderReported
+                } else {
+                    CostSource::ModelPriced
+                },
+            ),
+            savings,
+        );
+    }
 
     (
         PricedUsage {
@@ -669,14 +751,8 @@ pub(crate) fn price_and_savings_with_rate(
             } else {
                 CostSource::ModelPriced
             },
-            category_cost_usd: Some(CategoryCost {
-                input: list_cost.input * scale,
-                cache_read: list_cost.cache_read * scale,
-                cache_write: list_cost.cache_write * scale,
-                output: list_cost.output * scale,
-                unsplit: 0.0,
-            }),
-            speed_premium_usd: premium_usd * scale,
+            category_cost_usd: Some(scaled_cat),
+            speed_premium_usd: scaled_premium,
         },
         savings,
     )
@@ -985,6 +1061,50 @@ mod tests {
         assert_eq!(priced.cost_source, CostSource::ModelPriced);
         assert!((priced.cost_usd - 7.0).abs() < 1e-9);
         assert_eq!(cache_savings_usd(&table, &rec, Some(&overrides)), 0.0);
+
+        let mut ratio_map = BTreeMap::new();
+        ratio_map.insert(
+            "claude-opus-4-6".into(),
+            ModelPriceOverride {
+                input_per_million: 10.0,
+                output_per_million: 50.0,
+                cache_read_per_million: None,
+                cache_write_per_million: None,
+            },
+        );
+        let base_table = RateTable::built_in_fallback();
+        let ratio_overrides = RateTable::from_overrides_with_base(&ratio_map, &base_table);
+        let ratio_rec = UsageRecord {
+            model: "claude-opus-4-6".into(),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 0,
+                cached_input_tokens: 1_000_000,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            reported_cost_usd: None,
+            ..rec.clone()
+        };
+        let ratio_priced = price_usage(&base_table, &ratio_rec, Some(&ratio_overrides));
+        assert!((ratio_priced.cost_usd - 1.0).abs() < 1e-6);
+
+        let extreme_rep = UsageRecord {
+            model: "claude-opus-4-6".into(),
+            totals: UsageTokenTotals {
+                uncached_input_tokens: 1,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            reported_cost_usd: Some(f64::MAX),
+            ..rec.clone()
+        };
+        let extreme_priced = price_usage(&base_table, &extreme_rep, None);
+        assert_eq!(extreme_priced.cost_source, CostSource::ProviderReported);
+        assert!(extreme_priced.category_cost_usd.is_none());
+        assert_eq!(extreme_priced.speed_premium_usd, 0.0);
 
         let neg_reported = UsageRecord {
             model: "unknown-model".into(),

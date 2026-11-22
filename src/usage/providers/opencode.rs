@@ -529,6 +529,14 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
         }
     }
 
+    let mut fork_related: HashSet<String> = HashSet::new();
+    for (child, (parent, _, _)) in &forks {
+        fork_related.insert(child.clone());
+        fork_related.insert(parent.clone());
+    }
+    let mut fork_related_sorted: Vec<String> = fork_related.iter().cloned().collect();
+    fork_related_sorted.sort();
+
     let resolve_original = |session_id: &str, seq: i64, created: i64| -> (String, usize) {
         let mut visited = HashSet::new();
         let mut session = session_id.to_string();
@@ -556,11 +564,8 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             continue;
         }
         let id_expr = if cols.contains("id") { "id" } else { "NULL" };
-        let sid_expr = if cols.contains("session_id") {
-            "session_id"
-        } else {
-            "NULL"
-        };
+        let has_sid = cols.contains("session_id");
+        let sid_expr = if has_sid { "session_id" } else { "NULL" };
         let has_ts = cols.contains("time_created");
         let ts_expr = if has_ts { "time_created" } else { "NULL" };
         let seq_expr = if table == "session_message" && !forks.is_empty() && cols.contains("seq") {
@@ -569,13 +574,43 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             "NULL"
         };
 
-        let mut preds = Vec::new();
+        let mut preds: Vec<String> = Vec::new();
         if table == "session_message" && cols.contains("type") {
-            preds.push("type IN ('assistant', 'compaction')");
+            preds.push("type IN ('assistant', 'compaction')".to_string());
         }
         preds.push(
-            "typeof(data) = 'text' AND (instr(data, '\"tokens\"') > 0 OR instr(data, '\\u') > 0)",
+            "typeof(data) = 'text' AND (instr(data, '\"tokens\"') > 0 OR instr(data, '\\u') > 0)"
+                .to_string(),
         );
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+        let can_sql_cutoff = since_ms > 0
+            && has_ts
+            && (table == "message"
+                || fork_related_sorted.is_empty()
+                || (has_sid && fork_related_sorted.len() <= 64));
+        if can_sql_cutoff {
+            let since_sec = since_ms.div_euclid(1_000);
+            sql_params.push(rusqlite::types::Value::Integer(since_ms));
+            sql_params.push(rusqlite::types::Value::Integer(since_sec));
+            let mut time_arms = vec![
+                "(typeof(time_created) IN ('integer', 'real') AND (time_created >= ?1 OR (time_created >= ?2 AND time_created < 100000000000)))".to_string(),
+                "typeof(time_created) NOT IN ('integer', 'real')".to_string(),
+                "(json_valid(data) AND (typeof(json_extract(data, '$.time.created')) = 'text' OR json_extract(data, '$.time.created') >= ?1 OR (json_extract(data, '$.time.created') >= ?2 AND json_extract(data, '$.time.created') < 100000000000)))".to_string(),
+            ];
+            if table == "session_message" && !fork_related_sorted.is_empty() {
+                time_arms.push("session_id IS NULL".to_string());
+                let placeholders: Vec<String> = fork_related_sorted
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sid)| {
+                        sql_params.push(rusqlite::types::Value::Text(sid.clone()));
+                        format!("?{}", i + 3)
+                    })
+                    .collect();
+                time_arms.push(format!("session_id IN ({})", placeholders.join(", ")));
+            }
+            preds.push(format!("({})", time_arms.join(" OR ")));
+        }
         let query = format!(
             "SELECT {id_expr}, {sid_expr}, {ts_expr}, {seq_expr}, data
              FROM {table}
@@ -585,7 +620,7 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
         );
 
         let mut stmt = tx.prepare(&query)?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(sql_params.iter()))?;
         while let Some(row) = rows.next()? {
             let Some(data) = row.get::<_, Option<String>>(4).ok().flatten() else {
                 continue;
@@ -601,15 +636,19 @@ pub fn read_opencode_db_records(path: &Path, since_ms: i64) -> rusqlite::Result<
             else {
                 continue;
             };
+            let is_fork_row = seq.is_some()
+                && !rec.session_id.is_empty()
+                && fork_related.contains(rec.session_id.as_ref());
+            if !is_fork_row && since_ms > 0 && rec.timestamp_ms < since_ms {
+                continue;
+            }
             if rec.project.is_none()
                 && !rec.session_id.is_empty()
                 && let Some(dir) = session_dirs.get(rec.session_id.as_ref())
             {
                 rec.project = Some(dir.as_str().into());
             }
-            if let Some(seq_num) = seq
-                && !rec.session_id.is_empty()
-            {
+            if is_fork_row && let Some(seq_num) = seq {
                 let (copy_of, hops) = resolve_original(&rec.session_id, seq_num, rec.timestamp_ms);
                 if let Some((existing_idx, existing_hops)) = originals.get_mut(&copy_of) {
                     if hops < *existing_hops {
@@ -1018,6 +1057,37 @@ mod tests {
             unfiltered_fork[0].project.as_deref(),
             Some("/Users/alice/dev/v2-dir")
         );
+
+        let cutoff_db = dir.join("opencode_sql_cutoff.db");
+        {
+            let conn = Connection::open(&cutoff_db).unwrap();
+            conn.execute(
+                "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT)",
+                [],
+            )
+            .unwrap();
+            let old_row_json = format!(
+                "{{\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{}}},\"tokens\":{{\"input\":100,\"output\":10}}}}",
+                since_ms - 500_000
+            );
+            let divergent_recent_json = format!(
+                "{{\"role\":\"assistant\",\"model\":{{\"id\":\"claude-sonnet-4-6\"}},\"time\":{{\"created\":{}}},\"tokens\":{{\"input\":200,\"output\":20}}}}",
+                since_ms + 500_000
+            );
+            conn.execute(
+                "INSERT INTO message VALUES ('old-1', 's-cut', ?1, ?2)",
+                rusqlite::params![since_ms - 500_000, old_row_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message VALUES ('div-1', 's-cut', ?1, ?2)",
+                rusqlite::params![since_ms - 500_000, divergent_recent_json],
+            )
+            .unwrap();
+        }
+        let cutoff_recs = read_opencode_db_records(&cutoff_db, since_ms).unwrap();
+        assert_eq!(cutoff_recs.len(), 1);
+        assert_eq!(cutoff_recs[0].totals.total_tokens(), 220);
 
         let _ = fs::remove_dir_all(&dir);
     }
