@@ -1,18 +1,25 @@
 use chrono::{Datelike, Duration, NaiveDate};
-use rune::{El, TextEdit, col, row, text};
+use rune::{El, Key, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, TextInput};
 
-use crate::usage::format::{local_day_string, local_today, parse_ymd};
+use crate::usage::format::{local_today, parse_ymd};
 
 use super::UsageApp;
-use super::theme::{UsageTheme, tnum};
+use super::theme::{UsageTheme, num_font, ui_font};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomRangeErrorField {
+    Since,
+    Until,
+    Both,
+}
 
 #[derive(Default)]
 pub struct CustomRangeForm {
     pub open: bool,
     pub since: TextEdit,
     pub until: TextEdit,
-    pub error: Option<String>,
+    pub error: Option<(CustomRangeErrorField, String)>,
 }
 
 impl CustomRangeForm {
@@ -23,18 +30,36 @@ impl CustomRangeForm {
         self.until = TextEdit::new(until_day);
     }
 
-    pub fn parse_dates(&self) -> Result<(String, String), String> {
+    pub fn parse_dates(&self) -> Result<(String, String), (CustomRangeErrorField, String)> {
         let Some(since) = parse_ymd(&self.since.text) else {
-            return Err("Use YYYY-MM-DD format (e.g. 2026-01-15).".to_string());
+            return Err((
+                CustomRangeErrorField::Since,
+                "Enter start date as YYYY-MM-DD".to_string(),
+            ));
         };
         let Some(until) = parse_ymd(&self.until.text) else {
-            return Err("Use YYYY-MM-DD format (e.g. 2026-01-15).".to_string());
+            return Err((
+                CustomRangeErrorField::Until,
+                "Enter end date as YYYY-MM-DD".to_string(),
+            ));
         };
-        if !(2000..=2100).contains(&since.year()) || !(2000..=2100).contains(&until.year()) {
-            return Err("Dates must be between 2000-01-01 and 2100-12-31.".to_string());
+        if !(2000..=2100).contains(&since.year()) {
+            return Err((
+                CustomRangeErrorField::Since,
+                "Dates must be between 2000-01-01 and 2100-12-31".to_string(),
+            ));
+        }
+        if !(2000..=2100).contains(&until.year()) {
+            return Err((
+                CustomRangeErrorField::Until,
+                "Dates must be between 2000-01-01 and 2100-12-31".to_string(),
+            ));
         }
         if since > until {
-            return Err("Start date must be on or before end date.".to_string());
+            return Err((
+                CustomRangeErrorField::Both,
+                "Start date must be on or before end date".to_string(),
+            ));
         }
         Ok((
             since.format("%Y-%m-%d").to_string(),
@@ -43,7 +68,20 @@ impl CustomRangeForm {
     }
 }
 
-fn preset_ranges(now_ms: i64, earliest_day: Option<&str>) -> [(&'static str, String, String); 6] {
+/// Adjusts a valid YYYY-MM-DD draft by `delta_days`. Invalid or partial drafts are preserved
+/// unchanged so typing is never overwritten.
+fn step_date_edit(edit: &mut TextEdit, delta_days: i64) -> bool {
+    let Some(base) = parse_ymd(&edit.text) else {
+        return false;
+    };
+    let next = base + Duration::days(delta_days);
+    if (2000..=2100).contains(&next.year()) {
+        *edit = TextEdit::new(next.format("%Y-%m-%d").to_string());
+    }
+    true
+}
+
+fn calendar_presets(now_ms: i64) -> [(&'static str, String, String); 3] {
     let today = local_today(now_ms);
     let fmt = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
 
@@ -53,160 +91,410 @@ fn preset_ranges(now_ms: i64, earliest_day: Option<&str>) -> [(&'static str, Str
         NaiveDate::from_ymd_opt(prev_month_end.year(), prev_month_end.month(), 1)
             .unwrap_or(prev_month_end);
     let ytd_start = NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap_or(today);
-    let six_m_start = today - Duration::days(179);
-    let one_y_start = today - Duration::days(364);
-    let min_date = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or(today);
-    let all_start = earliest_day
-        .and_then(parse_ymd)
-        .map(|d| d.max(min_date).min(today))
-        .unwrap_or(one_y_start);
 
     [
         ("This month", fmt(this_month_start), fmt(today)),
         ("Last month", fmt(prev_month_start), fmt(prev_month_end)),
-        ("YTD", fmt(ytd_start), fmt(today)),
-        ("Last 6m", fmt(six_m_start), fmt(today)),
-        ("Last year", fmt(one_y_start), fmt(today)),
-        ("All time", fmt(all_start), fmt(today)),
+        ("Year to date", fmt(ytd_start), fmt(today)),
     ]
 }
 
-pub fn build_custom_range_dialog(state: &UsageApp, theme: &UsageTheme, layer: &mut Vec<El>) {
+pub fn build_custom_range_dialog(
+    state: &UsageApp,
+    viewport_size: (f32, f32),
+    theme: &UsageTheme,
+    layer: &mut Vec<El>,
+) {
     let form = &state.custom_range_form;
     if !form.open {
         return;
     }
 
+    let (win_w, win_h) = viewport_size;
+    let dialog_w = 440.0_f32.min((win_w - 32.0).max(320.0));
+    let scroll_max_h = (win_h - if form.error.is_some() { 196.0 } else { 172.0 }).clamp(96.0, 400.0);
+
     let now_ms = state.reference_now_ms();
-    let earliest_day = state.earliest_record_ms().map(local_day_string);
-    let presets = preset_ranges(now_ms, earliest_day.as_deref());
+    let [p0, p1, p2] = calendar_presets(now_ms);
     let make_chip = |label: &'static str, since: String, until: String| {
         row()
             .key(format!("preset-chip-{label}"))
-            .h(26.0)
-            .px(10.0)
-            .radius(6.0)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .h(32.0)
+            .px(12.0)
+            .radius(5.0)
             .center()
             .fill(theme.seg_track)
-            .border(1.0, theme.border_subtle)
+            .border(1.0, theme.border)
             .hover(theme.seg_active)
             .on_press(move |s: &mut UsageApp| {
                 s.custom_range_form.since = TextEdit::new(&since);
                 s.custom_range_form.until = TextEdit::new(&until);
                 s.custom_range_form.error = None;
             })
-            .child(text(label).font(tnum(11.5, 500.0, 14.0)).color(theme.text))
+            .child(
+                text(label)
+                    .font(ui_font(12.0, 500.0, 16.0))
+                    .color(theme.text),
+            )
     };
 
-    let [p0, p1, p2, p3, p4, p5] = presets;
     let chips_section = col()
         .w_full()
-        .gap(6.0)
+        .gap(8.0)
         .child(
-            text("Quick presets")
-                .font(tnum(11.5, 500.0, 15.0))
+            text("Calendar shortcuts")
+                .font(ui_font(12.0, 500.0, 16.0))
                 .color(theme.text_muted),
         )
         .child(
             row()
                 .w_full()
-                .gap(6.0)
+                .gap(8.0)
                 .child(make_chip(p0.0, p0.1, p0.2))
                 .child(make_chip(p1.0, p1.1, p1.2))
-                .child(make_chip(p2.0, p2.1, p2.2))
-                .child(make_chip(p3.0, p3.1, p3.2)),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(make_chip(p4.0, p4.1, p4.2))
-                .child(make_chip(p5.0, p5.1, p5.2)),
+                .child(make_chip(p2.0, p2.1, p2.2)),
         );
 
-    let field_label = |label: &str| {
-        text(label)
-            .font(tnum(11.5, 500.0, 15.0))
-            .color(theme.text_muted)
+    let field_label_row = |label: &str| {
+        row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .child(
+                text(label)
+                    .font(ui_font(12.0, 500.0, 16.0))
+                    .color(theme.text_muted),
+            )
+            .child(
+                text("YYYY-MM-DD")
+                    .font(num_font(11.0, 400.0, 16.0))
+                    .color(theme.text_faint),
+            )
+    };
+
+    let since_invalid = matches!(
+        form.error,
+        Some((CustomRangeErrorField::Since | CustomRangeErrorField::Both, _))
+    );
+    let until_invalid = matches!(
+        form.error,
+        Some((CustomRangeErrorField::Until | CustomRangeErrorField::Both, _))
+    );
+    let since_err_desc = if since_invalid {
+        form.error.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let until_err_desc = if until_invalid {
+        form.error.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let frame_date_input = |mut inner: El, focused: bool, is_invalid: bool| -> El {
+        if is_invalid {
+            inner = inner.described_by("custom-range-error");
+        }
+        let border_color = if is_invalid {
+            theme.kit.c.danger.fg
+        } else if focused {
+            theme.accent
+        } else {
+            theme.control_border
+        };
+        row()
+            .w_full()
+            .h(32.0)
+            .pl(6.0)
+            .center_y()
+            .radius(5.0)
+            .fill(theme.kit.c.bg_base)
+            .border(1.0, border_color)
+            .child(el().grow(1.0).shrink().min_w(0.0).child(inner))
+    };
+
+    let since_input = frame_date_input(
+        TextInput::new(&form.since)
+            .placeholder("YYYY-MM-DD")
+            .label("Start date (YYYY-MM-DD)")
+            .description(since_err_desc)
+            .plain()
+            .height(30.0)
+            .text_style(num_font(13.0, 400.0, 18.0))
+            .invalid(since_invalid)
+            .width(None)
+            .on_edit(|s: &mut UsageApp| &mut s.custom_range_form.since)
+            .on_key(|s: &mut UsageApp, ev, _| match ev.key {
+                Key::Up => {
+                    if step_date_edit(&mut s.custom_range_form.since, 1) {
+                        s.custom_range_form.error = None;
+                    } else {
+                        s.custom_range_form.error = Some((
+                            CustomRangeErrorField::Since,
+                            "Enter start date as YYYY-MM-DD".to_string(),
+                        ));
+                    }
+                    true
+                }
+                Key::Down => {
+                    if step_date_edit(&mut s.custom_range_form.since, -1) {
+                        s.custom_range_form.error = None;
+                    } else {
+                        s.custom_range_form.error = Some((
+                            CustomRangeErrorField::Since,
+                            "Enter start date as YYYY-MM-DD".to_string(),
+                        ));
+                    }
+                    true
+                }
+                _ => false,
+            })
+            .build(&theme.kit)
+            .key("custom-range-since"),
+        form.since.focused,
+        since_invalid,
+    );
+
+    let until_input = frame_date_input(
+        TextInput::new(&form.until)
+            .placeholder("YYYY-MM-DD")
+            .label("End date (YYYY-MM-DD)")
+            .description(until_err_desc)
+            .plain()
+            .height(30.0)
+            .text_style(num_font(13.0, 400.0, 18.0))
+            .invalid(until_invalid)
+            .width(None)
+            .on_edit(|s: &mut UsageApp| &mut s.custom_range_form.until)
+            .on_key(|s: &mut UsageApp, ev, _| match ev.key {
+                Key::Up => {
+                    if step_date_edit(&mut s.custom_range_form.until, 1) {
+                        s.custom_range_form.error = None;
+                    } else {
+                        s.custom_range_form.error = Some((
+                            CustomRangeErrorField::Until,
+                            "Enter end date as YYYY-MM-DD".to_string(),
+                        ));
+                    }
+                    true
+                }
+                Key::Down => {
+                    if step_date_edit(&mut s.custom_range_form.until, -1) {
+                        s.custom_range_form.error = None;
+                    } else {
+                        s.custom_range_form.error = Some((
+                            CustomRangeErrorField::Until,
+                            "Enter end date as YYYY-MM-DD".to_string(),
+                        ));
+                    }
+                    true
+                }
+                _ => false,
+            })
+            .build(&theme.kit)
+            .key("custom-range-until"),
+        form.until.focused,
+        until_invalid,
+    );
+
+    let make_stepper = |key_prefix: &'static str, field_name: &'static str, is_since: bool| {
+        let dec = row()
+            .key(format!("{key_prefix}-prev"))
+            .role("button")
+            .label(format!("Previous {field_name} day"))
+            .help("Subtract 1 day")
+            .focusable(true)
+            .w(24.0)
+            .h(30.0)
+            .center()
+            .radius(4.0)
+            .hover(theme.row_hover)
+            .on_press(move |s: &mut UsageApp| {
+                let ok = if is_since {
+                    step_date_edit(&mut s.custom_range_form.since, -1)
+                } else {
+                    step_date_edit(&mut s.custom_range_form.until, -1)
+                };
+                if ok {
+                    s.custom_range_form.error = None;
+                } else {
+                    s.custom_range_form.error = Some((
+                        if is_since {
+                            CustomRangeErrorField::Since
+                        } else {
+                            CustomRangeErrorField::Until
+                        },
+                        format!("Enter {field_name} date as YYYY-MM-DD"),
+                    ));
+                }
+            })
+            .child(
+                text("−")
+                    .font(ui_font(13.0, 500.0, 16.0))
+                    .color(theme.text_muted),
+            );
+        let inc = row()
+            .key(format!("{key_prefix}-next"))
+            .role("button")
+            .label(format!("Next {field_name} day"))
+            .help("Add 1 day")
+            .focusable(true)
+            .w(24.0)
+            .h(30.0)
+            .center()
+            .radius(4.0)
+            .hover(theme.row_hover)
+            .on_press(move |s: &mut UsageApp| {
+                let ok = if is_since {
+                    step_date_edit(&mut s.custom_range_form.since, 1)
+                } else {
+                    step_date_edit(&mut s.custom_range_form.until, 1)
+                };
+                if ok {
+                    s.custom_range_form.error = None;
+                } else {
+                    s.custom_range_form.error = Some((
+                        if is_since {
+                            CustomRangeErrorField::Since
+                        } else {
+                            CustomRangeErrorField::Until
+                        },
+                        format!("Enter {field_name} date as YYYY-MM-DD"),
+                    ));
+                }
+            })
+            .child(
+                text("+")
+                    .font(ui_font(13.0, 500.0, 16.0))
+                    .color(theme.text_muted),
+            );
+        row()
+            .h(32.0)
+            .radius(5.0)
+            .fill(theme.seg_track)
+            .border(1.0, theme.control_border)
+            .center_y()
+            .child(dec)
+            .child(el().w(1.0).h(16.0).fill(theme.border_subtle))
+            .child(inc)
     };
 
     let since_col = col()
         .grow(1.0)
         .shrink()
-        .gap(5.0)
-        .child(field_label("Start date"))
+        .gap(4.0)
+        .child(field_label_row("Start date"))
         .child(
-            TextInput::new(&form.since)
-                .placeholder("YYYY-MM-DD")
-                .width(None)
-                .on_edit(|s: &mut UsageApp| &mut s.custom_range_form.since)
-                .build(&theme.kit)
-                .key("custom-range-since"),
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(el().grow(1.0).shrink().min_w(0.0).child(since_input))
+                .child(make_stepper("custom-range-since", "start", true)),
         );
 
     let until_col = col()
         .grow(1.0)
         .shrink()
-        .gap(5.0)
-        .child(field_label("End date"))
+        .gap(4.0)
+        .child(field_label_row("End date"))
         .child(
-            TextInput::new(&form.until)
-                .placeholder("YYYY-MM-DD")
-                .width(None)
-                .on_edit(|s: &mut UsageApp| &mut s.custom_range_form.until)
-                .build(&theme.kit)
-                .key("custom-range-until"),
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(el().grow(1.0).shrink().min_w(0.0).child(until_input))
+                .child(make_stepper("custom-range-until", "end", false)),
         );
 
-    let mut body = col()
+    let scroll_body = col()
+        .key("custom-range-scroll")
         .w_full()
-        .px(18.0)
-        .pb(18.0)
-        .gap(14.0)
+        .max_h(scroll_max_h)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(12.0)
+        .px(16.0)
+        .pt(12.0)
+        .pb(16.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
+        .gap(16.0)
         .child(chips_section)
-        .child(row().w_full().gap(10.0).child(since_col).child(until_col));
+        .child(row().w_full().gap(12.0).child(since_col).child(until_col));
 
-    if let Some(ref err) = form.error {
-        body = body.child(
-            text(err.clone())
-                .font(tnum(11.5, 500.0, 16.0))
-                .color(theme.kit.c.danger.fg),
-        );
-    }
+    let scroll_area = theme
+        .kit
+        .scroll_bar(scroll_body)
+        .w_full()
+        .min_h(0.0);
 
     let close_dialog = |s: &mut UsageApp| {
         s.custom_range_form.open = false;
         s.custom_range_form.error = None;
     };
-    body = body.child(
-        row()
-            .w_full()
-            .pt(2.0)
-            .justify_end()
-            .gap(8.0)
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .on_press(close_dialog)
-                    .build(&theme.kit),
-            )
-            .child(
-                Button::new("Apply range")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut UsageApp| match s.custom_range_form.parse_dates() {
+    let footer_actions = row()
+        .w_full()
+        .justify_end()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(close_dialog)
+                .build(&theme.kit),
+        )
+        .child(
+            Button::new("Apply range")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(|s: &mut UsageApp, tx: &mut Tx| {
+                    match s.custom_range_form.parse_dates() {
                         Ok((since_day, until_day)) => s.apply_custom_range(since_day, until_day),
-                        Err(msg) => s.custom_range_form.error = Some(msg),
-                    })
-                    .build(&theme.kit),
-            ),
-    );
+                        Err((field, msg)) => {
+                            s.custom_range_form.error = Some((field, msg));
+                            let focus_key = match field {
+                                CustomRangeErrorField::Until => "custom-range-until",
+                                CustomRangeErrorField::Since | CustomRangeErrorField::Both => {
+                                    "custom-range-since"
+                                }
+                            };
+                            tx.focus(focus_key, true);
+                        }
+                    }
+                })
+                .build(&theme.kit)
+                .default_button(),
+        );
+
+    let mut footer_bar = col()
+        .key("custom-range-footer")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle);
+    if let Some((_, ref err)) = form.error {
+        footer_bar = footer_bar.child(
+            text(err.clone())
+                .key("custom-range-error")
+                .role("alert")
+                .font(ui_font(12.0, 500.0, 16.0))
+                .color(theme.kit.c.danger.fg),
+        );
+    }
+    footer_bar = footer_bar.child(footer_actions);
+
+    let body = col().w_full().child(scroll_area).child(footer_bar);
 
     Dialog::new("custom-range", "Custom date range")
-        .description("Choose an inclusive start and end date (YYYY-MM-DD).")
+        .description("Choose the first and last dates to include")
         .open(true)
-        .width(460.0)
+        .width(dialog_w)
         .fit()
         .child(body)
         .on_close(close_dialog)
@@ -241,20 +529,29 @@ mod tests {
     }
 
     #[test]
-    fn preset_ranges_cover_month_ytd_and_all_time() {
+    fn calendar_presets_cover_month_and_ytd() {
         let now_ms = Utc
             .with_ymd_and_hms(2026, 3, 15, 12, 0, 0)
             .unwrap()
             .timestamp_millis();
-        let presets = preset_ranges(now_ms, Some("2025-06-01"));
+        let presets = calendar_presets(now_ms);
         assert_eq!(presets[0].0, "This month");
         assert_eq!(presets[0].1, "2026-03-01");
         assert_eq!(presets[1].0, "Last month");
         assert_eq!(presets[1].1, "2026-02-01");
         assert_eq!(presets[1].2, "2026-02-28");
-        assert_eq!(presets[2].0, "YTD");
+        assert_eq!(presets[2].0, "Year to date");
         assert_eq!(presets[2].1, "2026-01-01");
-        assert_eq!(presets[5].0, "All time");
-        assert_eq!(presets[5].1, "2025-06-01");
+    }
+
+    #[test]
+    fn step_date_edit_preserves_partial_draft_and_steps_valid_dates() {
+        let mut draft = TextEdit::new("2026-11-");
+        assert!(!step_date_edit(&mut draft, 1));
+        assert_eq!(draft.text, "2026-11-");
+
+        let mut valid = TextEdit::new("2026-11-14");
+        assert!(step_date_edit(&mut valid, 1));
+        assert_eq!(valid.text, "2026-11-15");
     }
 }

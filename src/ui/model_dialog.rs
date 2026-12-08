@@ -3,16 +3,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use rune::{El, Image, ScrollSpec, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog};
 
-use crate::usage::format::{format_percent, format_tokens, format_tokens_f64, format_usd};
+use crate::usage::format::{
+    format_percent, format_tokens, format_tokens_f64, format_usd, window_range_label,
+};
 use crate::usage::types::{
-    CategoryCost, ChartMode, DailyTotals, HourlyTotals, ModelTotals, PeriodProviderValue,
-    SpeedCost, UNASSIGNED_PROJECT_KEY, UsageBucket, UsageMetric, UsageProviderKind, UsageWindow,
+    CategoryCost, ChartMode, ChartStacking, ChartStyle, DailyTotals, HourlyTotals, ModelTotals,
+    PeriodProviderValue, SpeedCost, UNASSIGNED_PROJECT_KEY, UsageBucket, UsageMetric,
+    UsageProviderKind, UsageWindow,
 };
 
 use super::chart::{ChartHover, ChartPeriods, ChartProps, render_provider_chart};
 use super::icons::provider_icon_el;
 use super::share_bar::{ShareSegment, render_share_bar};
-use super::theme::{UsageTheme, tnum};
+use super::theme::{UsageTheme, num_font, ui_font};
 
 struct ModelDetailUsage {
     daily: Vec<DailyTotals>,
@@ -114,14 +117,17 @@ pub fn build_model_dialog<S: 'static>(
     hours: &[i64],
     metric: UsageMetric,
     chart_mode: ChartMode,
+    chart_style: ChartStyle,
     plot_width_hint: f32,
+    viewport_size: (f32, f32),
     hover: Option<ChartHover>,
     antigravity_img: Option<&Image>,
+    price_source_note: &str,
     theme: &UsageTheme,
     layer: &mut Vec<El>,
     on_close: impl Fn(&mut S) + Clone + 'static,
     on_set_price: impl Fn(&mut S) + 'static,
-    on_chart_move: impl Fn(&mut S, usize, f32, f32, &mut rune::Tx) + 'static,
+    on_chart_move: impl Fn(&mut S, usize, f32, f32, bool, &mut rune::Tx) + Clone + 'static,
     on_chart_leave: impl Fn(&mut S, &mut rune::Tx) + 'static,
 ) {
     let model_usage =
@@ -129,47 +135,76 @@ pub fn build_model_dialog<S: 'static>(
     let cost_unknown = model.is_cost_unknown();
     let per_million = model.cost_per_million_tokens();
     let hit_rate = model.cache_hit_rate();
-
-    let subtitle = if cost_unknown {
-        model.provider.label().to_string()
+    let effective_metric = if cost_unknown {
+        UsageMetric::Tokens
     } else {
-        format!(
+        metric
+    };
+
+    let subtitle = match effective_metric {
+        UsageMetric::Cost => format!(
             "{} · {} of cost",
             model.provider.label(),
             format_percent(model.cost_share)
-        )
+        ),
+        UsageMetric::Tokens => format!(
+            "{} · {} of tokens",
+            model.provider.label(),
+            format_percent(model.token_share)
+        ),
     };
 
-    // 4-column KPI stat row
     let mut stats_row = row().w_full().gap(20.0);
     let stat_card = |key: &str, label: &str, value: String| {
         col()
             .key(key)
             .grow(1.0)
             .shrink()
-            .gap(2.0)
+            .gap(4.0)
             .child(
                 text(label)
-                    .font(tnum(11.5, 400.0, 15.0))
+                    .font(ui_font(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             )
-            .child(text(value).font(tnum(21.0, 600.0, 26.0)).color(theme.text))
+            .child(
+                text(value)
+                    .font(num_font(20.0, 500.0, 24.0))
+                    .color(theme.text),
+            )
     };
 
-    stats_row = stats_row.child(stat_card(
-        "stat-cost",
-        "Cost",
-        if cost_unknown {
-            "Unpriced".to_string()
-        } else {
-            format_usd(model.cost_usd)
-        },
-    ));
-    stats_row = stats_row.child(stat_card(
-        "stat-tokens",
-        "Tokens",
-        format_tokens(model.total_tokens),
-    ));
+    match effective_metric {
+        UsageMetric::Cost => {
+            stats_row = stats_row
+                .child(stat_card(
+                    "stat-cost",
+                    "Estimated cost",
+                    format_usd(model.cost_usd),
+                ))
+                .child(stat_card(
+                    "stat-tokens",
+                    "Processed tokens",
+                    format_tokens(model.total_tokens),
+                ));
+        }
+        UsageMetric::Tokens => {
+            stats_row = stats_row
+                .child(stat_card(
+                    "stat-tokens",
+                    "Processed tokens",
+                    format_tokens(model.total_tokens),
+                ))
+                .child(stat_card(
+                    "stat-cost",
+                    "Estimated cost",
+                    if cost_unknown {
+                        "Unpriced".to_string()
+                    } else {
+                        format_usd(model.cost_usd)
+                    },
+                ));
+        }
+    }
     if let Some(pm) = per_million {
         stats_row = stats_row.child(stat_card("stat-pm", "Per 1M tokens", format_usd(pm)));
     }
@@ -178,11 +213,6 @@ pub fn build_model_dialog<S: 'static>(
     }
 
     let providers = [model.provider];
-    let chart_metric = if cost_unknown {
-        UsageMetric::Tokens
-    } else {
-        metric
-    };
     let chart_periods = ChartPeriods::from_window(
         window,
         periods,
@@ -190,146 +220,169 @@ pub fn build_model_dialog<S: 'static>(
         &model_usage.daily,
         &model_usage.hourly,
     );
-    let chart = render_provider_chart(
-        ChartProps {
-            key: "model-dialog-chart",
-            providers: &providers,
-            periods: chart_periods,
-            metric: chart_metric,
-            mode: chart_mode,
-            plot_width_hint,
-            plot_height: 180.0,
-            hover,
-            antigravity_img,
-            compact: false,
-        },
-        theme,
-        on_chart_move,
-        on_chart_leave,
-    );
+    let chart_title = match (chart_mode, effective_metric) {
+        (ChartMode::Periodic, UsageMetric::Cost) => {
+            format!("{} cost", window.resolution.adjective())
+        }
+        (ChartMode::Periodic, UsageMetric::Tokens) => {
+            format!("{} tokens", window.resolution.adjective())
+        }
+        (ChartMode::Cumulative, UsageMetric::Cost) => "Cumulative cost".to_string(),
+        (ChartMode::Cumulative, UsageMetric::Tokens) => "Cumulative tokens".to_string(),
+    };
+    let chart_section = col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text(chart_title)
+                        .font(ui_font(14.0, 500.0, 20.0))
+                        .color(theme.text),
+                )
+                .child(
+                    text(window_range_label(window))
+                        .font(num_font(12.0, 400.0, 16.0))
+                        .color(theme.text_faint),
+                ),
+        )
+        .child(render_provider_chart(
+            ChartProps {
+                key: "model-dialog-chart",
+                providers: &providers,
+                periods: chart_periods,
+                metric: effective_metric,
+                mode: chart_mode,
+                style: chart_style,
+                stacking: ChartStacking::Unstacked,
+                plot_width_hint,
+                plot_height: 176.0,
+                hover,
+                antigravity_img,
+                compact: false,
+            },
+            theme,
+            on_chart_move,
+            on_chart_leave,
+        ));
 
-    // Share bars
-    let mut shares = col().w_full().gap(18.0);
-    let mut top_bars = row().w_full().gap(24.0);
-    if !cost_unknown {
-        let cost_segs = [
-            ShareSegment {
-                label: "Input",
-                value: model_usage.category_cost.input,
-                color: theme.ink_mix(60.0),
-            },
-            ShareSegment {
-                label: "Cache read",
-                value: model_usage.category_cost.cache_read,
-                color: theme.ink_mix(30.0),
-            },
-            ShareSegment {
-                label: "Cache write",
-                value: model_usage.category_cost.cache_write,
-                color: theme.ink_mix(72.0),
-            },
-            ShareSegment {
-                label: "Output",
-                value: model_usage.category_cost.output,
-                color: theme.ink_mix(100.0),
-            },
-            ShareSegment {
-                label: "Other",
-                value: if model_usage.category_cost.unsplit >= 0.005 {
-                    model_usage.category_cost.unsplit
-                } else {
-                    0.0
+    let (tone_cache_read, tone_input, tone_cache_write, tone_output, tone_other) = if theme.is_dark
+    {
+        (26.0, 52.0, 74.0, 96.0, 39.0)
+    } else {
+        (24.0, 48.0, 72.0, 96.0, 36.0)
+    };
+    let primary_share = match effective_metric {
+        UsageMetric::Cost => {
+            let cost_segs = [
+                ShareSegment {
+                    label: "Cache read",
+                    value: model_usage.category_cost.cache_read,
+                    color: theme.ink_mix(tone_cache_read),
                 },
-                color: theme.ink_mix(44.0),
-            },
-        ];
-        if let Some(bar) = render_share_bar(
-            "model-cost-bar",
-            "Cost by type",
-            &cost_segs,
-            format_usd,
-            None,
-            theme,
-        ) {
-            top_bars = top_bars.child(col().grow(1.0).shrink().child(bar));
-        }
-    }
-    let tok_segs = [
-        ShareSegment {
-            label: "Input",
-            value: model.tokens.uncached_input_tokens as f64,
-            color: theme.ink_mix(60.0),
-        },
-        ShareSegment {
-            label: "Cache read",
-            value: model.tokens.cached_input_tokens as f64,
-            color: theme.ink_mix(30.0),
-        },
-        ShareSegment {
-            label: "Cache write",
-            value: model.tokens.cache_creation_tokens as f64,
-            color: theme.ink_mix(72.0),
-        },
-        ShareSegment {
-            label: "Output",
-            value: model.tokens.output_tokens as f64,
-            color: theme.ink_mix(100.0),
-        },
-    ];
-    if let Some(bar) = render_share_bar(
-        "model-tok-bar",
-        "Tokens by type",
-        &tok_segs,
-        format_tokens_f64,
-        None,
-        theme,
-    ) {
-        top_bars = top_bars.child(col().grow(1.0).shrink().child(bar));
-    }
-    shares = shares.child(top_bars);
-
-    if model_usage.speed_cost.fast + model_usage.speed_cost.ultrafast > 0.0 {
-        let speed_segs = [
-            ShareSegment {
-                label: "Standard",
-                value: model_usage.speed_cost.standard,
-                color: theme.ink_mix(34.0),
-            },
-            ShareSegment {
-                label: "Fast",
-                value: model_usage.speed_cost.fast,
-                color: theme.ink_mix(66.0),
-            },
-            ShareSegment {
-                label: "Ultrafast",
-                value: model_usage.speed_cost.ultrafast,
-                color: theme.ink_mix(100.0),
-            },
-        ];
-        let premium_aside = row()
-            .center_y()
-            .gap(4.0)
-            .child(
-                text("Premium")
-                    .font(tnum(11.5, 400.0, 15.0))
-                    .color(theme.text_muted),
+                ShareSegment {
+                    label: "Input",
+                    value: model_usage.category_cost.input,
+                    color: theme.ink_mix(tone_input),
+                },
+                ShareSegment {
+                    label: "Cache write",
+                    value: model_usage.category_cost.cache_write,
+                    color: theme.ink_mix(tone_cache_write),
+                },
+                ShareSegment {
+                    label: "Output",
+                    value: model_usage.category_cost.output,
+                    color: theme.ink_mix(tone_output),
+                },
+                ShareSegment {
+                    label: "Other",
+                    value: if model_usage.category_cost.unsplit >= 0.005 {
+                        model_usage.category_cost.unsplit
+                    } else {
+                        0.0
+                    },
+                    color: theme.ink_mix(tone_other),
+                },
+            ];
+            render_share_bar(
+                "model-cost-bar",
+                "Cost by type",
+                &cost_segs,
+                format_usd,
+                None,
+                theme,
             )
-            .child(
-                text(format_usd(model_usage.speed_cost.premium))
-                    .font(tnum(11.5, 500.0, 15.0))
-                    .color(theme.text),
-            );
-        if let Some(bar) = render_share_bar(
-            "model-speed-bar",
-            "Cost by speed",
-            &speed_segs,
-            format_usd,
-            Some(premium_aside),
-            theme,
-        ) {
-            shares = shares.child(bar);
         }
-    }
+        UsageMetric::Tokens => {
+            let tok_segs = [
+                ShareSegment {
+                    label: "Cache read",
+                    value: model.tokens.cached_input_tokens as f64,
+                    color: theme.ink_mix(tone_cache_read),
+                },
+                ShareSegment {
+                    label: "Input",
+                    value: model.tokens.uncached_input_tokens as f64,
+                    color: theme.ink_mix(tone_input),
+                },
+                ShareSegment {
+                    label: "Cache write",
+                    value: model.tokens.cache_creation_tokens as f64,
+                    color: theme.ink_mix(tone_cache_write),
+                },
+                ShareSegment {
+                    label: "Output",
+                    value: model.tokens.output_tokens as f64,
+                    color: theme.ink_mix(tone_output),
+                },
+            ];
+            render_share_bar(
+                "model-tok-bar",
+                "Tokens by type",
+                &tok_segs,
+                format_tokens_f64,
+                None,
+                theme,
+            )
+        }
+    };
+
+    let speed_summary = if model_usage.speed_cost.fast + model_usage.speed_cost.ultrafast > 0.0 {
+        let fast_total = model_usage.speed_cost.fast + model_usage.speed_cost.ultrafast;
+        let line = if model_usage.speed_cost.premium >= 0.01 {
+            format!(
+                "{} fast (+{} surcharge)",
+                format_usd(fast_total),
+                format_usd(model_usage.speed_cost.premium)
+            )
+        } else {
+            format!("{} fast", format_usd(fast_total))
+        };
+        Some(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .pt(16.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
+                .child(
+                    text("Speed tier")
+                        .font(ui_font(12.0, 400.0, 16.0))
+                        .color(theme.text_muted),
+                )
+                .child(
+                    text(line)
+                        .font(num_font(12.0, 500.0, 16.0))
+                        .color(theme.text),
+                ),
+        )
+    } else {
+        None
+    };
 
     let badge_row = row()
         .w_full()
@@ -337,39 +390,48 @@ pub fn build_model_dialog<S: 'static>(
         .gap(8.0)
         .child(provider_icon_el(
             model.provider,
-            18.0,
-            theme.text,
+            16.0,
+            theme.provider_color(model.provider),
             antigravity_img,
         ))
         .child(
             text(subtitle)
-                .font(tnum(12.5, 400.0, 16.0))
+                .font(ui_font(13.0, 400.0, 18.0))
                 .color(theme.text_muted),
         );
 
     let footer_note = if model.unpriced_tokens > 0 {
         format!(
-            "{} tokens have no known price",
+            "{} tokens have no rate on file",
             format_tokens(model.unpriced_tokens)
         )
     } else {
-        "Override per-million USD rates or map an alias for this model".to_string()
+        price_source_note.to_string()
     };
 
+    let (win_w, win_h) = viewport_size;
+    let dialog_w = 640.0_f32.min((win_w - 32.0).max(320.0));
+    let scroll_max_h = (win_h - 156.0).clamp(110.0, 480.0);
+
     let footer = row()
+        .key("model-dialog-footer")
         .w_full()
-        .pt(12.0)
+        .px(16.0)
+        .py(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
         .justify_between()
         .center_y()
+        .gap(12.0)
         .child(
             text(footer_note)
-                .font(tnum(11.5, 400.0, 15.0))
-                .color(theme.text_muted),
+                .font(ui_font(12.0, 400.0, 16.0))
+                .color(theme.text_muted)
+                .truncate()
+                .shrink(),
         )
         .child(
             Button::new(if model.unpriced_tokens > 0 {
-                "Set price"
+                "Set price…"
             } else {
                 "Custom price…"
             })
@@ -379,28 +441,44 @@ pub fn build_model_dialog<S: 'static>(
             .build(&theme.kit),
         );
 
-    let content = col()
+    let mut scroll_body = col()
         .key("model-dialog-scroll")
         .w_full()
-        .max_h(560.0)
+        .max_h(scroll_max_h)
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .px(18.0)
-        .pb(18.0)
-        .gap(20.0)
+        .scroll_edge_fade(12.0)
+        .px(16.0)
+        .pt(12.0)
+        .pb(16.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
+        .gap(16.0)
         .child(badge_row)
         .child(stats_row)
-        .child(chart)
-        .child(shares)
-        .child(footer);
+        .child(chart_section);
+
+    if let Some(share_el) = primary_share {
+        scroll_body = scroll_body.child(share_el);
+    }
+    if let Some(speed_el) = speed_summary {
+        scroll_body = scroll_body.child(speed_el);
+    }
+
+    let scroll_area = theme
+        .kit
+        .scroll_bar(scroll_body)
+        .w_full()
+        .min_h(0.0);
+
+    let body = col().w_full().child(scroll_area).child(footer);
 
     Dialog::new("model-detail", &model.model)
         .open(true)
-        .width(680.0)
+        .width(dialog_w)
         .fit()
-        .child(content)
+        .child(body)
         .on_close(on_close)
         .build(&theme.kit, layer);
 }
@@ -410,14 +488,9 @@ pub fn render_speed_premium(premium_usd: f64, theme: &UsageTheme) -> El {
         .center_y()
         .gap(4.0)
         .child(
-            text("Premium")
-                .font(tnum(12.0, 400.0, 16.0))
+            text(format!("+{} fast surcharge", format_usd(premium_usd)))
+                .font(num_font(12.0, 400.0, 16.0))
                 .color(theme.text_muted),
-        )
-        .child(
-            text(format_usd(premium_usd))
-                .font(tnum(12.0, 500.0, 16.0))
-                .color(theme.text),
         )
 }
 

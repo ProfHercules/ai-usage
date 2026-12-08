@@ -17,9 +17,6 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSData, NSInteger, NSObject, NSPoint, NSRect, NSSize, NSString};
 
-use crate::usage::settings::{AutoRefreshInterval, TrayDisplayMode};
-use crate::usage::types::{UsageMetric, WindowPreset};
-
 use super::{
     PopoverAnchorMetrics, TrayCommand, TraySnapshot, compute_popover_top_left,
     format_menu_summary_lines, format_tray_title, format_tray_tooltip, snapshots_equal,
@@ -27,59 +24,11 @@ use super::{
 
 static TRAY_ICON_PNG: &[u8] = include_bytes!("../../assets/tray-icon.png");
 
-const MENU_WINDOW_PRESETS: [WindowPreset; 7] = [
-    WindowPreset::Past24h,
-    WindowPreset::Days7,
-    WindowPreset::Days30,
-    WindowPreset::Days90,
-    WindowPreset::Months6,
-    WindowPreset::Year1,
-    WindowPreset::AllTime,
-];
-
 const TAG_SHOW_WINDOW: NSInteger = 1;
 const TAG_HIDE_WINDOW: NSInteger = 2;
 const TAG_REFRESH: NSInteger = 3;
 const TAG_QUIT: NSInteger = 4;
-const TAG_METRIC_COST: NSInteger = 10;
-const TAG_METRIC_TOKENS: NSInteger = 11;
-const TAG_WINDOW_BASE: NSInteger = 20;
-const TAG_DISPLAY_BASE: NSInteger = 30;
-const TAG_MENU_BAR_ONLY_ON: NSInteger = 40;
-const TAG_MENU_BAR_ONLY_OFF: NSInteger = 41;
-const TAG_AUTO_REFRESH_BASE: NSInteger = 50;
-
-fn tag_for_window(preset: WindowPreset) -> Option<NSInteger> {
-    match preset {
-        WindowPreset::Past24h => Some(TAG_WINDOW_BASE),
-        WindowPreset::Days7 => Some(TAG_WINDOW_BASE + 1),
-        WindowPreset::Days30 => Some(TAG_WINDOW_BASE + 2),
-        WindowPreset::Days90 => Some(TAG_WINDOW_BASE + 3),
-        WindowPreset::Months6 => Some(TAG_WINDOW_BASE + 4),
-        WindowPreset::Year1 => Some(TAG_WINDOW_BASE + 5),
-        WindowPreset::AllTime => Some(TAG_WINDOW_BASE + 6),
-        WindowPreset::Custom => None,
-    }
-}
-
-fn tag_for_display(mode: TrayDisplayMode) -> NSInteger {
-    match mode {
-        TrayDisplayMode::TodayCost => TAG_DISPLAY_BASE,
-        TrayDisplayMode::TodayTokens => TAG_DISPLAY_BASE + 1,
-        TrayDisplayMode::ActiveWindow => TAG_DISPLAY_BASE + 2,
-        TrayDisplayMode::IconOnly => TAG_DISPLAY_BASE + 3,
-    }
-}
-
-fn tag_for_auto_refresh(interval: AutoRefreshInterval) -> NSInteger {
-    match interval {
-        AutoRefreshInterval::Off => TAG_AUTO_REFRESH_BASE,
-        AutoRefreshInterval::Seconds15 => TAG_AUTO_REFRESH_BASE + 1,
-        AutoRefreshInterval::Seconds30 => TAG_AUTO_REFRESH_BASE + 2,
-        AutoRefreshInterval::Minute1 => TAG_AUTO_REFRESH_BASE + 3,
-        AutoRefreshInterval::Minutes5 => TAG_AUTO_REFRESH_BASE + 4,
-    }
-}
+const TAG_SETTINGS: NSInteger = 5;
 
 fn command_from_tag(tag: NSInteger) -> Option<TrayCommand> {
     match tag {
@@ -87,39 +36,7 @@ fn command_from_tag(tag: NSInteger) -> Option<TrayCommand> {
         TAG_HIDE_WINDOW => Some(TrayCommand::HideWindow),
         TAG_REFRESH => Some(TrayCommand::Refresh),
         TAG_QUIT => Some(TrayCommand::Quit),
-        TAG_METRIC_COST => Some(TrayCommand::SetMetric(UsageMetric::Cost)),
-        TAG_METRIC_TOKENS => Some(TrayCommand::SetMetric(UsageMetric::Tokens)),
-        t if (TAG_WINDOW_BASE..TAG_WINDOW_BASE + MENU_WINDOW_PRESETS.len() as NSInteger)
-            .contains(&t) =>
-        {
-            let idx = (t - TAG_WINDOW_BASE) as usize;
-            MENU_WINDOW_PRESETS
-                .get(idx)
-                .copied()
-                .map(TrayCommand::SetWindow)
-        }
-        t if t == TAG_DISPLAY_BASE => Some(TrayCommand::SetTrayDisplay(TrayDisplayMode::TodayCost)),
-        t if t == TAG_DISPLAY_BASE + 1 => {
-            Some(TrayCommand::SetTrayDisplay(TrayDisplayMode::TodayTokens))
-        }
-        t if t == TAG_DISPLAY_BASE + 2 => {
-            Some(TrayCommand::SetTrayDisplay(TrayDisplayMode::ActiveWindow))
-        }
-        t if t == TAG_DISPLAY_BASE + 3 => {
-            Some(TrayCommand::SetTrayDisplay(TrayDisplayMode::IconOnly))
-        }
-        t if (TAG_AUTO_REFRESH_BASE
-            ..TAG_AUTO_REFRESH_BASE + AutoRefreshInterval::ALL.len() as NSInteger)
-            .contains(&t) =>
-        {
-            let idx = (t - TAG_AUTO_REFRESH_BASE) as usize;
-            AutoRefreshInterval::ALL
-                .get(idx)
-                .copied()
-                .map(TrayCommand::SetAutoRefresh)
-        }
-        TAG_MENU_BAR_ONLY_ON => Some(TrayCommand::SetMenuBarOnly(true)),
-        TAG_MENU_BAR_ONLY_OFF => Some(TrayCommand::SetMenuBarOnly(false)),
+        TAG_SETTINGS => Some(TrayCommand::OpenSettings),
         _ => None,
     }
 }
@@ -259,88 +176,19 @@ impl TrayActionHandler {
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        menu.addItem(&self.make_action_item(mtm, "Show Full App", "o", TAG_SHOW_WINDOW, false));
         if snap.window_visible {
-            menu.addItem(&self.make_action_item(mtm, "Hide Full App", "", TAG_HIDE_WINDOW, false));
+            menu.addItem(&self.make_action_item(mtm, "Hide AI Usage", "", TAG_HIDE_WINDOW, false));
+        } else {
+            menu.addItem(&self.make_action_item(
+                mtm,
+                "Open AI Usage",
+                "o",
+                TAG_SHOW_WINDOW,
+                false,
+            ));
         }
         menu.addItem(&self.make_action_item(mtm, "Refresh Usage", "r", TAG_REFRESH, false));
-
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-        let refresh_menu =
-            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Auto-Refresh"));
-        refresh_menu.setAutoenablesItems(false);
-        for &interval in AutoRefreshInterval::ALL {
-            refresh_menu.addItem(&self.make_action_item(
-                mtm,
-                interval.label(),
-                "",
-                tag_for_auto_refresh(interval),
-                snap.auto_refresh == interval,
-            ));
-        }
-        menu.addItem(&make_submenu_item(mtm, "Auto-Refresh", &refresh_menu));
-
-        let metric_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Metric"));
-        metric_menu.setAutoenablesItems(false);
-        metric_menu.addItem(&self.make_action_item(
-            mtm,
-            "Cost",
-            "",
-            TAG_METRIC_COST,
-            snap.metric == UsageMetric::Cost,
-        ));
-        metric_menu.addItem(&self.make_action_item(
-            mtm,
-            "Tokens",
-            "",
-            TAG_METRIC_TOKENS,
-            snap.metric == UsageMetric::Tokens,
-        ));
-        menu.addItem(&make_submenu_item(mtm, "Metric", &metric_menu));
-
-        let range_menu =
-            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Time Range"));
-        range_menu.setAutoenablesItems(false);
-        for preset in MENU_WINDOW_PRESETS {
-            if let Some(tag) = tag_for_window(preset) {
-                range_menu.addItem(&self.make_action_item(
-                    mtm,
-                    preset.short_label(),
-                    "",
-                    tag,
-                    snap.window_preset == preset,
-                ));
-            }
-        }
-        menu.addItem(&make_submenu_item(mtm, "Time Range", &range_menu));
-
-        let display_menu =
-            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Menu Bar Display"));
-        display_menu.setAutoenablesItems(false);
-        for &mode in TrayDisplayMode::ALL {
-            display_menu.addItem(&self.make_action_item(
-                mtm,
-                mode.label(),
-                "",
-                tag_for_display(mode),
-                snap.tray_display == mode,
-            ));
-        }
-        menu.addItem(&make_submenu_item(mtm, "Menu Bar Display", &display_menu));
-
-        let next_menu_bar_only_tag = if snap.menu_bar_only {
-            TAG_MENU_BAR_ONLY_OFF
-        } else {
-            TAG_MENU_BAR_ONLY_ON
-        };
-        menu.addItem(&self.make_action_item(
-            mtm,
-            "Menu Bar Only (Hide Dock Icon)",
-            "",
-            next_menu_bar_only_tag,
-            snap.menu_bar_only,
-        ));
+        menu.addItem(&self.make_action_item(mtm, "Settings…", ",", TAG_SETTINGS, false));
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -594,21 +442,6 @@ fn make_disabled_row(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem>
     item
 }
 
-fn make_submenu_item(mtm: MainThreadMarker, title: &str, submenu: &NSMenu) -> Retained<NSMenuItem> {
-    // SAFETY: Passing `None` as selector creates a standard submenu container item.
-    let item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            &NSString::from_str(title),
-            None,
-            &NSString::from_str(""),
-        )
-    };
-    item.setEnabled(true);
-    item.setSubmenu(Some(submenu));
-    item
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,42 +457,11 @@ mod tests {
             Some(TrayCommand::HideWindow)
         );
         assert_eq!(command_from_tag(TAG_REFRESH), Some(TrayCommand::Refresh));
+        assert_eq!(
+            command_from_tag(TAG_SETTINGS),
+            Some(TrayCommand::OpenSettings)
+        );
         assert_eq!(command_from_tag(TAG_QUIT), Some(TrayCommand::Quit));
-        assert_eq!(
-            command_from_tag(TAG_METRIC_COST),
-            Some(TrayCommand::SetMetric(UsageMetric::Cost))
-        );
-        assert_eq!(
-            command_from_tag(TAG_METRIC_TOKENS),
-            Some(TrayCommand::SetMetric(UsageMetric::Tokens))
-        );
-        for preset in MENU_WINDOW_PRESETS {
-            assert_eq!(
-                tag_for_window(preset).and_then(command_from_tag),
-                Some(TrayCommand::SetWindow(preset))
-            );
-        }
-        assert_eq!(tag_for_window(WindowPreset::Custom), None);
-        for &mode in TrayDisplayMode::ALL {
-            assert_eq!(
-                command_from_tag(tag_for_display(mode)),
-                Some(TrayCommand::SetTrayDisplay(mode))
-            );
-        }
-        for &interval in AutoRefreshInterval::ALL {
-            assert_eq!(
-                command_from_tag(tag_for_auto_refresh(interval)),
-                Some(TrayCommand::SetAutoRefresh(interval))
-            );
-        }
-        assert_eq!(
-            command_from_tag(TAG_MENU_BAR_ONLY_ON),
-            Some(TrayCommand::SetMenuBarOnly(true))
-        );
-        assert_eq!(
-            command_from_tag(TAG_MENU_BAR_ONLY_OFF),
-            Some(TrayCommand::SetMenuBarOnly(false))
-        );
         assert_eq!(command_from_tag(999), None);
     }
 

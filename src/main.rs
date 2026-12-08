@@ -9,6 +9,7 @@ use ai_usage::platform::TrayCommand;
 use ai_usage::ui;
 use ai_usage::ui::UsageApp;
 use ai_usage::ui::popover::{POPOVER_INITIAL_HEIGHT, POPOVER_WIDTH, PopoverState};
+use ai_usage::ui::settings_dialog::{SETTINGS_HEIGHT, SETTINGS_WIDTH, SettingsWindowState};
 use ai_usage::usage::settings::AppSettings;
 
 fn split_cli_args() -> (bool, Vec<String>) {
@@ -79,11 +80,7 @@ fn main() {
             };
 
             let mut app = App::new(spec)
-                .chrome(Chrome {
-                    full_size_content: true,
-                    traffic_lights: Some((14.0, 16.0)),
-                    drag_regions: true,
-                })
+                .titlebar(rune::Titlebar::new(52.0))
                 .window_options(window_options);
 
             if clamped_placement.is_some_and(|p| p.maximized) {
@@ -140,10 +137,52 @@ fn main() {
 
             let (popover_app_handle, popover_window_handle) = app.window(popover_win);
 
+            // Dedicated native macOS Settings window (⌘,), independent of the main window so
+            // preferences can be opened even when the main window is hidden or menu-bar-only.
+            let settings_spec = AppSpec {
+                min_size: Some((SETTINGS_WIDTH, 420.0)),
+                scenes: ui::settings_dialog::settings_scenes(),
+                on_key: Some(SettingsWindowState::on_key),
+                ..AppSpec::new(
+                    "Settings",
+                    (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+                    SettingsWindowState::new,
+                    ui::settings_dialog::settings_view,
+                )
+            };
+            let settings_options = WindowOptions {
+                resizable: false,
+                ..WindowOptions::default()
+            };
+            let mut settings_win = WindowSpec::new("settings", settings_spec)
+                .chrome(Chrome {
+                    full_size_content: true,
+                    traffic_lights: Some((16.0, 15.0)),
+                    drag_regions: true,
+                })
+                .on_close(|s: &mut SettingsWindowState, _tx| {
+                    s.notify_closed();
+                })
+                .configured_options(settings_options.into());
+
+            if !headless {
+                let settings_cmd_handle = app_handle.clone();
+                let on_settings_cmd = Arc::new(move |cmd: TrayCommand| {
+                    settings_cmd_handle.update(move |s: &mut UsageApp, tx| {
+                        s.handle_tray_command(cmd, tx);
+                    });
+                });
+                settings_win =
+                    settings_win.state(SettingsWindowState::with_callback(Some(on_settings_cmd)));
+            }
+            let (settings_app_handle, settings_window_handle) = app.window(settings_win);
+
             let init_settings = startup_settings;
             let init_app_handle = (!headless).then(|| app_handle.clone());
             let init_window_slot = window_handle_slot.clone();
             let init_popover = (!headless).then_some((popover_app_handle, popover_window_handle));
+            let init_settings_win =
+                (!headless).then_some((settings_app_handle, settings_window_handle));
             let init_visible = !start_windowless;
 
             app = app.init(move || {
@@ -152,9 +191,20 @@ fn main() {
                     init_app_handle,
                     init_window_slot,
                     init_popover,
+                    init_settings_win,
                     init_visible,
                 )
             });
+
+            if let Ok(shortcut) = "mod+comma".parse::<rune::Shortcut>() {
+                app = app.menu_item(
+                    rune::MenuItem::new("Settings…", |s: &mut UsageApp, _tx: &mut rune::Tx| {
+                        s.open_settings();
+                    })
+                    .id("app-settings")
+                    .key_equivalent(shortcut),
+                );
+            }
 
             if !headless {
                 let on_win_slot = window_handle_slot;

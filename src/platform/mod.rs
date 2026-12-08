@@ -5,8 +5,8 @@ mod macos_tray;
 pub use macos_tray::MacTrayController;
 
 use crate::usage::format::{format_count, format_tokens, format_usd};
-use crate::usage::settings::{AutoRefreshInterval, TrayDisplayMode};
-use crate::usage::types::{ChartMode, UsageMetric, WindowPreset};
+use crate::usage::settings::{AutoRefreshInterval, ThemePreset, TrayDisplayMode};
+use crate::usage::types::{ChartMode, ChartStacking, ChartStyle, UsageMetric, WindowPreset};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -14,10 +14,17 @@ pub enum TrayCommand {
     HidePopover,
     ShowWindow,
     HideWindow,
+    OpenSettings,
+    HideSettings,
+    OpenPrices,
     Refresh,
     SetMetric(UsageMetric),
     SetWindow(WindowPreset),
     SetChartMode(ChartMode),
+    SetChartStyle(ChartStyle),
+    SetChartStacking(ChartStacking),
+    SetTheme(ThemePreset),
+    SetScalePercent(u16),
     SetTrayDisplay(TrayDisplayMode),
     SetAutoRefresh(AutoRefreshInterval),
     SetMenuBarOnly(bool),

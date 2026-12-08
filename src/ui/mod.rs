@@ -6,20 +6,11 @@ pub mod model_dialog;
 pub mod popover;
 pub mod price_dialog;
 pub mod project_picker;
+pub mod settings_dialog;
 pub mod share_bar;
 pub mod theme;
 
 use std::collections::{BTreeMap, BTreeSet};
-
-type QueryInputsKey = (
-    WindowPreset,
-    Option<String>,
-    Option<String>,
-    BTreeSet<UsageProviderKind>,
-    BTreeSet<String>,
-    BTreeMap<String, crate::usage::settings::ModelPriceOverride>,
-    BTreeMap<String, String>,
-);
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,23 +39,57 @@ use crate::usage::settings::{
     AppSettings, AutoRefreshInterval, SavedWindowPlacement, ThemePreset, TrayDisplayMode,
 };
 use crate::usage::types::{
-    BreakdownMode, ChartMode, ChartResolution, MergedUsage, ProviderSourceState,
-    ProviderSourceStatus, UNASSIGNED_PROJECT_KEY, UsageMetric, UsageProviderKind, UsageRecord,
-    ViewData, WindowPreset,
+    BreakdownMode, ChartMode, ChartResolution, ChartStacking, ChartStyle, MergedUsage,
+    ProviderSourceState, ProviderSourceStatus, UNASSIGNED_PROJECT_KEY, UsageMetric,
+    UsageProviderKind, UsageRecord, ViewData, WindowPreset,
 };
 
-use self::chart::{ChartHover, ChartPeriods, ChartProps, render_provider_chart};
-use self::custom_range_dialog::{CustomRangeForm, build_custom_range_dialog};
+use self::chart::{
+    ChartHover, ChartPeriods, ChartProps, render_provider_chart, render_series_swatch,
+};
+use self::custom_range_dialog::{CustomRangeErrorField, CustomRangeForm, build_custom_range_dialog};
 use self::icons::{
-    ANTIGRAVITY_PNG_BYTES, CHEVRON_DOWN_ICON, CLOSE_ICON, FOLDER_ICON, PALETTE_ICON, REFRESH_ICON,
-    SLIDERS_ICON, provider_icon_el,
+    CHECK_ICON, CHEVRON_DOWN_ICON, CHEVRON_RIGHT_ICON, FILTER_ICON, FOLDER_ICON, REFRESH_ICON,
+    SETTINGS_ICON, provider_icon_el,
 };
 use self::model_dialog::{build_model_dialog, render_speed_premium};
 use self::popover::{POPOVER_WIDTH, PopoverSnapshot, PopoverState};
 use self::price_dialog::{PriceDialogForm, build_price_dialog};
 use self::project_picker::{ProjectPickerState, build_project_picker, project_breadcrumb_label};
+pub use self::settings_dialog::{SettingsSnapshot, SettingsWindowState};
 use self::share_bar::{ShareSegment, render_share_bar};
-use self::theme::{UsageTheme, tnum};
+use self::theme::{UsageTheme, accessible_ink_on, num_font, ui_font};
+
+type QueryInputsKey = (
+    WindowPreset,
+    Option<String>,
+    Option<String>,
+    BTreeSet<UsageProviderKind>,
+    BTreeSet<String>,
+    BTreeMap<String, crate::usage::settings::ModelPriceOverride>,
+    BTreeMap<String, String>,
+);
+
+const TOOLBAR_CORE_PRESETS: [WindowPreset; 5] = [
+    WindowPreset::Past24h,
+    WindowPreset::Days7,
+    WindowPreset::Days30,
+    WindowPreset::Days90,
+    WindowPreset::AllTime,
+];
+
+fn range_menu_label(preset: WindowPreset) -> &'static str {
+    match preset {
+        WindowPreset::Past24h => "Past 24 hours",
+        WindowPreset::Days7 => "Last 7 days",
+        WindowPreset::Days30 => "Last 30 days",
+        WindowPreset::Days90 => "Last 90 days",
+        WindowPreset::Months6 => "Last 6 months",
+        WindowPreset::Year1 => "Last year",
+        WindowPreset::AllTime => "All time",
+        WindowPreset::Custom => "Custom range…",
+    }
+}
 
 pub struct UsageApp {
     pub settings: AppSettings,
@@ -83,17 +108,18 @@ pub struct UsageApp {
     pub earliest_record_ms: Option<i64>,
     pub providers_with_data: BTreeSet<UsageProviderKind>,
 
-    // Rebuilding / shimmer state
+    // Rebuilding / progress state
     pub pending_query_gen: u64,
     pub applied_query_gen: u64,
     pub anim_phase: f32,
 
     // UI transient state
-    pub env_menu_open: bool,
     pub project_picker: ProjectPickerState,
     pub provider_menu_open: bool,
-    pub theme_menu_open: bool,
+    pub range_menu_open: bool,
+    pub settings_open: bool,
     pub selected_model: Option<(UsageProviderKind, String)>,
+    pub focused_provider: Option<UsageProviderKind>,
     pub price_form: PriceDialogForm,
     pub custom_range_form: CustomRangeForm,
     pub main_chart_hover: Option<ChartHover>,
@@ -103,12 +129,15 @@ pub struct UsageApp {
     // Runtime & native tray handles
     pub window_visible: bool,
     pub popover_visible: bool,
+    pub settings_visible: bool,
     pub last_refreshed_at_ms: Option<i64>,
     pub suppress_popover_toggle_until: Option<Instant>,
     pub app_handle: Option<AppHandle<UsageApp>>,
     pub window_handle: Arc<Mutex<Option<WindowHandle>>>,
     pub popover_app_handle: Option<AppHandle<PopoverState>>,
     pub popover_window_handle: Option<WindowHandle>,
+    pub settings_app_handle: Option<AppHandle<SettingsWindowState>>,
+    pub settings_window_handle: Option<WindowHandle>,
     pub tray: Option<MacTrayController>,
     pub waker: Option<Waker>,
     pub mailbox: Arc<Mutex<UiMailbox>>,
@@ -131,7 +160,7 @@ impl UsageApp {
         } else {
             AppSettings::load()
         };
-        Self::with_runtime(settings, None, Arc::new(Mutex::new(None)), None, true)
+        Self::with_runtime(settings, None, Arc::new(Mutex::new(None)), None, None, true)
     }
 
     pub fn with_runtime(
@@ -139,6 +168,7 @@ impl UsageApp {
         app_handle: Option<AppHandle<UsageApp>>,
         window_handle: Arc<Mutex<Option<WindowHandle>>>,
         popover_handles: Option<(AppHandle<PopoverState>, WindowHandle)>,
+        settings_handles: Option<(AppHandle<SettingsWindowState>, WindowHandle)>,
         window_visible: bool,
     ) -> Self {
         let now_ms = Utc::now().timestamp_millis();
@@ -152,6 +182,10 @@ impl UsageApp {
         let periods = periods_for_window(&window);
         let hours = hours_for_window(&window);
         let (popover_app_handle, popover_window_handle) = match popover_handles {
+            Some((ah, wh)) => (Some(ah), Some(wh)),
+            None => (None, None),
+        };
+        let (settings_app_handle, settings_window_handle) = match settings_handles {
             Some((ah, wh)) => (Some(ah), Some(wh)),
             None => (None, None),
         };
@@ -185,11 +219,12 @@ impl UsageApp {
             pending_query_gen: 0,
             applied_query_gen: 0,
             anim_phase: 0.0,
-            env_menu_open: false,
             project_picker: ProjectPickerState::default(),
             provider_menu_open: false,
-            theme_menu_open: false,
+            range_menu_open: false,
+            settings_open: false,
             selected_model: None,
+            focused_provider: None,
             price_form: PriceDialogForm::default(),
             custom_range_form: CustomRangeForm::default(),
             main_chart_hover: None,
@@ -197,12 +232,15 @@ impl UsageApp {
             settings_save_error: None,
             window_visible,
             popover_visible: false,
+            settings_visible: false,
             last_refreshed_at_ms: None,
             suppress_popover_toggle_until: None,
             app_handle,
             window_handle,
             popover_app_handle,
             popover_window_handle,
+            settings_app_handle,
+            settings_window_handle,
             tray: None,
             waker: None,
             mailbox: Arc::new(Mutex::new(UiMailbox::default())),
@@ -215,6 +253,12 @@ impl UsageApp {
 
     pub fn is_computing(&self) -> bool {
         self.pending_query_gen > self.applied_query_gen
+    }
+
+    fn close_menus(&mut self) {
+        self.project_picker.close();
+        self.provider_menu_open = false;
+        self.range_menu_open = false;
     }
 
     fn query_inputs_key(s: &AppSettings) -> QueryInputsKey {
@@ -316,9 +360,11 @@ impl UsageApp {
             })
             .unwrap_or(false);
         if !saved {
-            self.settings_save_error =
-                Some("Could not save settings.json — check permissions or retry.".to_string());
+            self.settings_save_error = Some(
+                "Could not save settings; check file permissions and try again".to_string(),
+            );
         }
+        self.sync_settings_window();
         saved
     }
 
@@ -436,8 +482,11 @@ impl UsageApp {
 
     fn build_popover_snapshot(&self) -> PopoverSnapshot {
         PopoverSnapshot {
+            theme: self.settings.theme,
             metric: self.settings.metric,
             chart_mode: self.settings.chart_mode,
+            chart_style: self.settings.chart_style,
+            chart_stacking: self.settings.chart_stacking,
             window: self.view.window.clone(),
             periods: self.view.periods.clone(),
             hours: self.view.hours.clone(),
@@ -456,6 +505,54 @@ impl UsageApp {
             last_refreshed_at_ms: self.effective_last_refreshed_at_ms(),
             window_visible: self.window_visible,
             demo_now_ms: None,
+        }
+    }
+
+    fn build_settings_snapshot(&self) -> SettingsSnapshot {
+        SettingsSnapshot {
+            theme: self.settings.theme,
+            ui_scale: self.settings.ui_scale,
+            chart_style: self.settings.chart_style,
+            chart_stacking: self.settings.chart_stacking,
+            auto_refresh: self.settings.auto_refresh,
+            tray_display: self.settings.tray_display,
+            menu_bar_only: self.settings.menu_bar_only,
+            custom_rate_count: self.settings.price_overrides.len(),
+            custom_alias_count: self.settings.model_aliases.len(),
+            save_error: self.settings_save_error.clone(),
+        }
+    }
+
+    pub fn sync_settings_window(&self) {
+        let Some(ref handle) = self.settings_app_handle else {
+            return;
+        };
+        let snap = self.build_settings_snapshot();
+        handle.update(move |s: &mut SettingsWindowState, _tx| {
+            s.apply_snapshot(snap);
+        });
+    }
+
+    pub fn open_settings(&mut self) {
+        self.hide_popover();
+        self.close_menus();
+        self.settings_open = true;
+        if let Some(ref handle) = self.settings_app_handle {
+            let snap = self.build_settings_snapshot();
+            handle.update(move |s: &mut SettingsWindowState, _tx| {
+                s.apply_snapshot(snap);
+            });
+            handle.open();
+            handle.focus();
+            self.settings_visible = true;
+        }
+    }
+
+    pub fn hide_settings(&mut self) {
+        self.settings_open = false;
+        self.settings_visible = false;
+        if let Some(ref handle) = self.settings_app_handle {
+            handle.hide();
         }
     }
 
@@ -490,8 +587,6 @@ impl UsageApp {
         pop_handle.open();
         self.popover_visible = true;
 
-        // Kick a fast silent incremental refresh if it's been >5s since the last check so
-        // clicking the top bar always reflects the very latest local AI activity.
         let now_ms = Utc::now().timestamp_millis();
         let stale = self
             .effective_last_refreshed_at_ms()
@@ -550,6 +645,7 @@ impl UsageApp {
             }
         }
         self.sync_popover(false);
+        self.sync_settings_window();
     }
 
     pub fn handle_tray_command(&mut self, cmd: TrayCommand, tx: &mut Tx) {
@@ -562,6 +658,29 @@ impl UsageApp {
             }
             TrayCommand::ShowWindow => {
                 self.hide_popover();
+                if let Some(ref handle) = self.app_handle {
+                    handle.open();
+                    handle.focus();
+                }
+                self.set_window_visible(true);
+            }
+            TrayCommand::OpenSettings => {
+                self.open_settings();
+            }
+            TrayCommand::HideSettings => {
+                self.hide_settings();
+            }
+            TrayCommand::OpenPrices => {
+                self.hide_popover();
+                self.hide_settings();
+                self.close_menus();
+                self.selected_model = None;
+                self.custom_range_form.open = false;
+                self.price_form.open_for(
+                    None,
+                    &self.settings.price_overrides,
+                    &self.settings.model_aliases,
+                );
                 if let Some(ref handle) = self.app_handle {
                     handle.open();
                     handle.focus();
@@ -587,6 +706,18 @@ impl UsageApp {
             TrayCommand::SetChartMode(mode) => {
                 self.select_chart_mode(mode);
             }
+            TrayCommand::SetChartStyle(style) => {
+                self.select_chart_style(style);
+            }
+            TrayCommand::SetChartStacking(stacking) => {
+                self.select_chart_stacking(stacking);
+            }
+            TrayCommand::SetTheme(theme) => {
+                self.select_theme(theme);
+            }
+            TrayCommand::SetScalePercent(pct) => {
+                self.set_zoom(f32::from(pct) / 100.0);
+            }
             TrayCommand::SetTrayDisplay(mode) => {
                 self.select_tray_display(mode);
             }
@@ -598,6 +729,7 @@ impl UsageApp {
             }
             TrayCommand::Quit => {
                 self.hide_popover();
+                self.hide_settings();
                 self.persist_window_placement();
                 tx.quit();
             }
@@ -606,12 +738,8 @@ impl UsageApp {
 
     pub fn setup(state: &mut Self, waker: Waker) {
         let cache = ImageCache::new(waker.clone());
-        let img = cache.load(ANTIGRAVITY_PNG_BYTES);
-        if rune::tooling::is_headless() {
-            let _ = img.wait();
-        }
         state.images = Some(cache);
-        state.antigravity_img = Some(img);
+        state.antigravity_img = None;
         state.waker = Some(waker.clone());
 
         if !state.demo_mode && !rune::tooling::is_headless() {
@@ -653,15 +781,19 @@ impl UsageApp {
         self.pending_query_gen = 0;
         self.applied_query_gen = 0;
         self.anim_phase = 0.0;
-        self.settings.theme = ThemePreset::IrisDark;
+        self.settings.theme = ThemePreset::Dark;
         self.settings.metric = UsageMetric::Tokens;
         self.settings.chart_mode = ChartMode::Periodic;
+        self.settings.chart_style = ChartStyle::Line;
+        self.settings.chart_stacking = ChartStacking::Unstacked;
         self.settings.window = WindowPreset::Days7;
-        self.settings.ui_scale = 1.15;
+        self.settings.ui_scale = 1.0;
         self.settings.hidden_providers.clear();
         self.settings.breakdown = BreakdownMode::Model;
         self.settings.selected_projects.clear();
-        self.project_picker.close();
+        self.close_menus();
+        self.settings_open = false;
+        self.focused_provider = None;
         self.view.window = demo_window();
         self.demo_records = demo_6m_records();
         self.statuses = demo_statuses();
@@ -927,9 +1059,20 @@ impl UsageApp {
             &self.settings.model_aliases,
             &mut resolver,
         );
+        for p in &mut self.view.all_projects {
+            if let Some(ref mut path) = p.display_path {
+                *path = crate::usage::format::shorten_home_path(path, Some("/Users/demo"));
+            }
+        }
+        for p in &mut self.view.merged.projects {
+            if let Some(ref mut path) = p.display_path {
+                *path = crate::usage::format::shorten_home_path(path, Some("/Users/demo"));
+            }
+        }
     }
 
     pub fn select_window(&mut self, preset: WindowPreset) {
+        self.range_menu_open = false;
         if preset == WindowPreset::Custom {
             self.custom_range_form
                 .open_with(&self.view.window.since_day, &self.view.window.until_day);
@@ -958,9 +1101,10 @@ impl UsageApp {
             s.window = WindowPreset::Custom;
         }) {
             self.settings_save_error = None;
-            self.custom_range_form.error = Some(
-                "Could not save settings.json — check file permissions and retry.".to_string(),
-            );
+            self.custom_range_form.error = Some((
+                CustomRangeErrorField::Both,
+                "Could not save settings; check file permissions and try again".to_string(),
+            ));
             return;
         }
         self.custom_range_form.open = false;
@@ -1051,14 +1195,12 @@ impl UsageApp {
     }
 
     pub fn select_tray_display(&mut self, mode: TrayDisplayMode) {
-        self.env_menu_open = false;
         if self.mutate_view_setting(false, |s| s.tray_display = mode) {
             self.sync_tray();
         }
     }
 
     pub fn select_auto_refresh(&mut self, interval: AutoRefreshInterval) {
-        self.env_menu_open = false;
         if !self.mutate_view_setting(false, |s| s.auto_refresh = interval) {
             return;
         }
@@ -1069,7 +1211,6 @@ impl UsageApp {
     }
 
     pub fn set_menu_bar_only(&mut self, menu_bar_only: bool) {
-        self.env_menu_open = false;
         if !self.mutate_view_setting(false, |s| s.menu_bar_only = menu_bar_only) {
             return;
         }
@@ -1087,7 +1228,9 @@ impl UsageApp {
 
     pub fn set_zoom(&mut self, scale: f32) {
         let clamped = (scale.clamp(0.85, 1.60) * 100.0).round() / 100.0;
-        self.mutate_view_setting(false, |s| s.ui_scale = clamped);
+        if self.mutate_view_setting(false, |s| s.ui_scale = clamped) {
+            self.sync_settings_window();
+        }
     }
 
     pub fn adjust_zoom(&mut self, delta: f32) {
@@ -1106,10 +1249,36 @@ impl UsageApp {
         }
     }
 
+    pub fn select_chart_style(&mut self, style: ChartStyle) {
+        if self.mutate_view_setting(false, |s| s.chart_style = style) {
+            self.main_chart_hover = None;
+            self.modal_chart_hover = None;
+            self.sync_popover(true);
+            self.sync_settings_window();
+        }
+    }
+
+    pub fn select_chart_stacking(&mut self, stacking: ChartStacking) {
+        if self.mutate_view_setting(false, |s| s.chart_stacking = stacking) {
+            self.main_chart_hover = None;
+            self.sync_popover(true);
+            self.sync_settings_window();
+        }
+    }
+
     pub fn select_theme(&mut self, theme: ThemePreset) {
-        self.theme_menu_open = false;
         if self.mutate_view_setting(false, |s| s.theme = theme) {
-            self.sync_popover(false);
+            self.sync_popover(true);
+            self.sync_settings_window();
+        }
+    }
+
+    pub fn toggle_focused_provider(&mut self, provider: UsageProviderKind) {
+        self.main_chart_hover = None;
+        if self.focused_provider == Some(provider) {
+            self.focused_provider = None;
+        } else {
+            self.focused_provider = Some(provider);
         }
     }
 
@@ -1168,10 +1337,13 @@ impl UsageApp {
         if ev.key == Key::Escape {
             if state.custom_range_form.open {
                 state.custom_range_form.open = false;
+                state.custom_range_form.error = None;
                 return true;
             }
             if state.price_form.open {
                 state.price_form.open = false;
+                state.price_form.last_removed = None;
+                state.price_form.error = None;
                 return true;
             }
             if state.selected_model.is_some() {
@@ -1179,22 +1351,24 @@ impl UsageApp {
                 state.modal_chart_hover = None;
                 return true;
             }
-            if state.project_picker.open {
-                state.project_picker.close();
+            if state.project_picker.open || state.provider_menu_open || state.range_menu_open {
+                state.close_menus();
                 return true;
             }
-            if state.env_menu_open || state.provider_menu_open || state.theme_menu_open {
-                state.env_menu_open = false;
-                state.provider_menu_open = false;
-                state.theme_menu_open = false;
+            if state.main_chart_hover.is_some() {
+                state.main_chart_hover = None;
+                return true;
+            }
+            if state.focused_provider.is_some() {
+                state.focused_provider = None;
                 return true;
             }
             return false;
         }
 
-        // Don't hijack typing while any modal form or search popover is open
-        if state.price_form.open || state.custom_range_form.open || state.project_picker.open {
-            return false;
+        if ev.is_command(',') {
+            state.open_settings();
+            return true;
         }
 
         let cmd_or_ctrl = ev.mods.cmd || ev.mods.ctrl;
@@ -1213,8 +1387,42 @@ impl UsageApp {
             return true;
         }
         if ev.is_command('0') || (cmd_or_ctrl && matches!(&ev.key, Key::Text(s) if s == "0")) {
-            state.set_zoom(1.15);
+            state.set_zoom(1.0);
             return true;
+        }
+
+        if state.price_form.open
+            || state.custom_range_form.open
+            || state.selected_model.is_some()
+            || state.project_picker.open
+            || state.provider_menu_open
+        {
+            return false;
+        }
+
+        if state.range_menu_open {
+            if !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && let Key::Text(ref ch) = ev.key
+            {
+                let preset = match ch.as_str() {
+                    "1" => Some(WindowPreset::Past24h),
+                    "2" => Some(WindowPreset::Days7),
+                    "3" => Some(WindowPreset::Days30),
+                    "4" => Some(WindowPreset::Days90),
+                    "5" => Some(WindowPreset::AllTime),
+                    "6" => Some(WindowPreset::Months6),
+                    "7" => Some(WindowPreset::Year1),
+                    _ => None,
+                };
+                if let Some(p) = preset {
+                    state.range_menu_open = false;
+                    state.select_window(p);
+                    return true;
+                }
+            }
+            return false;
         }
 
         if ev.is_command('r') {
@@ -1253,19 +1461,19 @@ impl UsageApp {
                     return true;
                 }
                 "5" => {
-                    state.select_window(WindowPreset::Months6);
-                    return true;
-                }
-                "6" => {
-                    state.select_window(WindowPreset::Year1);
-                    return true;
-                }
-                "7" => {
                     state.select_window(WindowPreset::AllTime);
                     return true;
                 }
+                "6" => {
+                    state.select_window(WindowPreset::Months6);
+                    return true;
+                }
+                "7" => {
+                    state.select_window(WindowPreset::Year1);
+                    return true;
+                }
                 "r" => {
-                    state.trigger_scan(false);
+                    state.trigger_scan(true);
                     return true;
                 }
                 _ => {}
@@ -1276,34 +1484,43 @@ impl UsageApp {
 }
 
 pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
-    cx.zoom(state.settings.ui_scale.clamp(0.85, 1.60));
-    let theme = UsageTheme::build(state.settings.theme);
+    let ui_scale = state.settings.ui_scale.clamp(0.85, 1.60);
+    cx.zoom(ui_scale);
+    cx.titlebar_height(52.0 * ui_scale);
+    let theme = UsageTheme::resolve_with_system(
+        state.settings.theme,
+        cx.system_dark(),
+        cx.system_increased_contrast(),
+        Some(cx.accent()),
+    );
     cx.foreground(theme.text);
-    let win_w = cx
+    cx.focus_ring(2.0, 2.0, theme.focus_ring);
+    let (win_w, win_h) = cx
         .layout_size("usage-shell")
-        .map(|s| s[0])
-        .unwrap_or(1148.0);
+        .map(|s| (s[0], s[1]))
+        .unwrap_or((1320.0 / ui_scale, 920.0 / ui_scale));
+    let viewport_size = (win_w, win_h);
     let main_plot_w = cx
         .layout_size("main-usage-chart-plot")
         .map(|s| s[0])
-        .unwrap_or(620.0);
+        .unwrap_or((win_w - 120.0).clamp(280.0, 680.0));
     let modal_plot_w = cx
         .layout_size("model-dialog-chart-plot")
         .map(|s| s[0])
-        .unwrap_or(596.0);
+        .unwrap_or((win_w - 120.0).clamp(240.0, 560.0));
     let titlebar_inset = cx.titlebar_inset();
     let mut layer: Vec<El> = Vec::new();
 
     let header = render_header(state, &theme, titlebar_inset, win_w, &mut layer);
-    let content = render_body(state, &theme, main_plot_w);
+    let content = render_body(state, &theme, main_plot_w, win_w);
 
-    // Mount multi-select Project Picker popover if open
     build_project_picker(
         &state.project_picker,
         &state.view.all_projects,
         &state.settings.selected_projects,
         state.settings.metric,
         "proj-trigger",
+        viewport_size,
         state.antigravity_img.as_ref(),
         &theme,
         &mut layer,
@@ -1315,7 +1532,6 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
         |s: &mut UsageApp| s.clear_projects(),
     );
 
-    // Mount Model Detail Dialog if open
     if let Some((prov, ref model_name)) = state.selected_model
         && let Some(model) = state
             .view
@@ -1325,6 +1541,24 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
             .find(|m| m.provider == prov && m.model == *model_name)
     {
         let open_model = model.model.clone();
+        let norm_model = model.model.to_ascii_lowercase();
+        let has_override = state
+            .settings
+            .price_overrides
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&norm_model));
+        let has_alias = state
+            .settings
+            .model_aliases
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&norm_model));
+        let price_source_note = if has_override {
+            "Using custom price override"
+        } else if has_alias {
+            "Using custom model alias"
+        } else {
+            "Estimated from LiteLLM and built-in rates"
+        };
         build_model_dialog(
             model,
             &state.view.buckets,
@@ -1334,9 +1568,12 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
             &state.view.hours,
             state.settings.metric,
             state.settings.chart_mode,
+            state.settings.chart_style,
             modal_plot_w,
+            viewport_size,
             state.modal_chart_hover,
             state.antigravity_img.as_ref(),
+            price_source_note,
             &theme,
             &mut layer,
             |s: &mut UsageApp| {
@@ -1352,25 +1589,36 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
                     &s.settings.model_aliases,
                 );
             },
-            |s: &mut UsageApp, idx, lx, ly, tx| {
+            |s: &mut UsageApp, idx, lx, ly, keyboard, tx| {
+                if s.modal_chart_hover
+                    .is_some_and(|h| h.index == idx && h.keyboard == keyboard)
+                {
+                    tx.live_only();
+                    return;
+                }
                 tx.instant();
                 s.modal_chart_hover = Some(ChartHover {
                     index: idx,
                     local_x: lx,
                     local_y: ly,
+                    keyboard,
                 });
             },
             |s: &mut UsageApp, tx| {
+                if s.modal_chart_hover.is_none() {
+                    tx.live_only();
+                    return;
+                }
                 tx.instant();
                 s.modal_chart_hover = None;
             },
         );
     }
 
-    build_custom_range_dialog(state, &theme, &mut layer);
-    build_price_dialog(state, &theme, &mut layer);
+    build_custom_range_dialog(state, viewport_size, &theme, &mut layer);
+    build_price_dialog(state, viewport_size, &theme, &mut layer);
 
-    let scroll_area = col()
+    let scroll_body = col()
         .key("usage-scroll")
         .grow(1.0)
         .min_h(0.0)
@@ -1380,6 +1628,12 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
         })
         .items_center()
         .child(content);
+    let scroll_area = theme
+        .kit
+        .scroll_bar(scroll_body)
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full();
 
     let mut shell = col()
         .key("usage-shell")
@@ -1387,20 +1641,26 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
         .h_full()
         .min_h(0.0)
         .fill(theme.canvas)
+        .on_background_press(|s: &mut UsageApp| {
+            if s.main_chart_hover.is_some_and(|h| h.keyboard) {
+                s.main_chart_hover = None;
+            }
+        })
         .child(header);
     if let Some(ref err_msg) = state.settings_save_error {
         shell = shell.child(
             row()
                 .key("settings-save-error")
+                .role("alert")
                 .w_full()
-                .px(16.0)
-                .py(6.0)
+                .px(20.0)
+                .py(8.0)
                 .fill(theme.kit.c.danger.bg)
                 .justify_between()
                 .center_y()
                 .child(
                     text(err_msg.clone())
-                        .font(tnum(12.0, 500.0, 16.0))
+                        .font(ui_font(12.0, 500.0, 16.0))
                         .color(theme.kit.c.danger.fg),
                 )
                 .child(
@@ -1419,29 +1679,46 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
     kit_root(shell, layer)
 }
 
-fn render_segmented_pills_styled<S: 'static>(
+#[allow(clippy::too_many_arguments)]
+fn render_segmented_pills_opt<S: 'static>(
     key: &str,
+    aria_label: &str,
     labels: &[&str],
-    selected: usize,
+    selected: Option<usize>,
     pill_px: f32,
-    font_size: f32,
+    numeric: bool,
     theme: &UsageTheme,
     on_pick: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
+    let n = labels.len().max(1);
     let mut group = row()
         .key(key)
+        .role("radiogroup")
+        .label(aria_label)
+        .focus_group()
         .padding(2.0)
-        .gap(1.0)
+        .gap(2.0)
         .radius(8.0)
         .fill(theme.seg_track)
         .border(1.0, theme.border_subtle);
 
     for (i, &label) in labels.iter().enumerate() {
-        let active = i == selected;
+        let active = selected == Some(i);
         let pick = on_pick.clone();
+        let font = if numeric {
+            num_font(12.0, 500.0, 16.0)
+        } else {
+            ui_font(12.0, 500.0, 16.0)
+        };
         let mut pill = row()
             .key(format!("{key}-opt-{i}"))
-            .h(24.0)
+            .role("radio")
+            .label(label)
+            .checked(active)
+            .focusable(true)
+            .focus_selected(active)
+            .position_in_set(i + 1, n)
+            .h(22.0)
             .px(pill_px)
             .center()
             .radius(6.0)
@@ -1449,11 +1726,14 @@ fn render_segmented_pills_styled<S: 'static>(
             .on_press(move |s: &mut S| pick(s, i))
             .child(
                 text(label)
-                    .font(tnum(font_size, if active { 500.0 } else { 400.0 }, 14.0))
+                    .font(font)
                     .color(if active { theme.text } else { theme.text_muted }),
             );
         if active {
             pill = pill.fill(theme.seg_active).border(1.0, theme.seg_border);
+            if let Some(sh) = theme.seg_shadow {
+                pill = pill.box_shadow(sh);
+            }
         } else {
             pill = pill.hover(theme.row_hover);
         }
@@ -1464,12 +1744,47 @@ fn render_segmented_pills_styled<S: 'static>(
 
 fn render_segmented_pills<S: 'static>(
     key: &str,
+    aria_label: &str,
     labels: &[&str],
     selected: usize,
     theme: &UsageTheme,
     on_pick: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
-    render_segmented_pills_styled(key, labels, selected, 10.0, 12.0, theme, on_pick)
+    render_segmented_pills_opt(
+        key,
+        aria_label,
+        labels,
+        Some(selected),
+        12.0,
+        false,
+        theme,
+        on_pick,
+    )
+}
+
+fn toolbar_trigger_style(el: El, active: bool, theme: &UsageTheme) -> El {
+    let fill = if !theme.is_dark {
+        theme.surface
+    } else if active {
+        theme.seg_active
+    } else {
+        theme.seg_track
+    };
+    let border = if active {
+        theme.seg_border
+    } else if !theme.is_dark {
+        theme.border
+    } else {
+        theme.border_subtle
+    };
+    let styled = el.fill(fill).border(1.0, border).hover(theme.row_hover);
+    if !theme.is_dark
+        && let Some(sh) = theme.seg_shadow
+    {
+        styled.box_shadow(sh)
+    } else {
+        styled
+    }
 }
 
 fn render_header(
@@ -1479,166 +1794,115 @@ fn render_header(
     win_w: f32,
     layer: &mut Vec<El>,
 ) -> El {
+    let compact_toolbar = win_w < 1040.0;
+    let ultra_compact = win_w < 680.0;
     let left_pad = if titlebar_inset > 0.0 {
-        titlebar_inset + 14.0
+        titlebar_inset + if ultra_compact { 8.0 } else { 12.0 }
+    } else if ultra_compact {
+        12.0
     } else {
-        18.0
+        20.0
     };
+    let trig_px = if ultra_compact { 8.0 } else { 10.0 };
+    let trig_gap = if ultra_compact { 4.0 } else { 6.0 };
 
-    // Environment / Local menu
-    let env_trigger = row()
-        .key("env-trigger")
-        .h(26.0)
-        .px(6.0)
-        .radius(6.0)
-        .center_y()
-        .gap(4.0)
-        .no_window_drag()
-        .hover(theme.row_hover)
-        .on_press(|s: &mut UsageApp| {
-            s.env_menu_open = !s.env_menu_open;
-            s.project_picker.close();
-            s.provider_menu_open = false;
-            s.theme_menu_open = false;
-        })
-        .child(
-            text("Local")
-                .font(tnum(13.0, 500.0, 16.0))
-                .color(theme.text),
-        )
-        .child(icon(&CHEVRON_DOWN_ICON, 12.0).color(theme.text_muted));
-
-    let mut env_menu = Menu::new("env-menu")
-        .trigger(env_trigger)
-        .min_width(248.0)
-        .open(state.env_menu_open)
-        .on_close(|s: &mut UsageApp| s.env_menu_open = false)
-        .group_label("Local log sources");
-
-    let status_summary = if state.is_scanning {
-        if state.scan_total_files > 0 {
-            format!("{}/{}", state.scan_scanned_files, state.scan_total_files)
-        } else {
-            "Scanning…".to_string()
-        }
-    } else if state.demo_mode {
-        "Demo snapshot".to_string()
-    } else {
-        "Ready".to_string()
-    };
-    env_menu = env_menu.item(
-        MenuItem::new("This machine")
-            .badge(status_summary)
-            .checked(true)
-            .on_select(|s: &mut UsageApp| s.env_menu_open = false),
-    );
-    env_menu = env_menu.separator().item(
-        MenuItem::new("Custom model prices…")
-            .icon(&SLIDERS_ICON)
-            .on_select(|s: &mut UsageApp| {
-                s.env_menu_open = false;
-                s.price_form
-                    .open_for(None, &s.settings.price_overrides, &s.settings.model_aliases);
-            }),
-    );
-
-    env_menu = env_menu.separator().group_label("Auto-Refresh");
-    for &interval in AutoRefreshInterval::ALL {
-        env_menu = env_menu.item(
-            MenuItem::new(interval.label())
-                .checked(state.settings.auto_refresh == interval)
-                .on_select(move |s: &mut UsageApp| s.select_auto_refresh(interval)),
-        );
-    }
-
-    env_menu = env_menu.separator().group_label("Menu Bar");
-    for &mode in TrayDisplayMode::ALL {
-        env_menu = env_menu.item(
-            MenuItem::new(mode.label())
-                .checked(state.settings.tray_display == mode)
-                .on_select(move |s: &mut UsageApp| s.select_tray_display(mode)),
-        );
-    }
-    env_menu = env_menu.separator().item(
-        MenuItem::new("Menu Bar Only (Hide Dock Icon)")
-            .checked(state.settings.menu_bar_only)
-            .on_select(|s: &mut UsageApp| {
-                let next = !s.settings.menu_bar_only;
-                s.set_menu_bar_only(next);
-            }),
-    );
-    let env_el = env_menu.build(&theme.kit, layer);
-
-    // Multi-select Project Picker trigger
-    let proj_label =
+    // Projects filter button
+    let proj_full_label =
         project_breadcrumb_label(&state.settings.selected_projects, &state.view.all_projects);
     let proj_active = !state.settings.selected_projects.is_empty();
-    let proj_el = row()
-        .key("proj-trigger")
-        .h(26.0)
-        .max_w(192.0)
-        .px(6.0)
-        .radius(6.0)
-        .center_y()
-        .gap(4.0)
-        .no_window_drag()
-        .fill(if proj_active || state.project_picker.open {
-            theme.seg_active
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .hover(theme.row_hover)
-        .on_press(|s: &mut UsageApp| {
-            s.project_picker.toggle();
-            s.env_menu_open = false;
-            s.provider_menu_open = false;
-            s.theme_menu_open = false;
-        })
-        .child(
-            text(proj_label)
-                .font(tnum(13.0, 500.0, 16.0))
-                .color(theme.text)
-                .truncate(),
-        )
-        .child(icon(&CHEVRON_DOWN_ICON, 12.0).color(theme.text_muted));
-
-    // Providers filter menu
-    let known = state.known_providers();
-    let visible_count = known
-        .iter()
-        .filter(|p| !state.settings.hidden_providers.contains(p))
-        .count();
-    let prov_label = if visible_count == 1 {
-        "1 provider".to_string()
+    let proj_label = if ultra_compact && !proj_active {
+        "Projects".to_string()
     } else {
-        format!("{visible_count} providers")
+        proj_full_label.clone()
+    };
+    let proj_el = toolbar_trigger_style(
+        row()
+            .key("proj-trigger")
+            .role("button")
+            .label(format!("Project filter: {proj_full_label}"))
+            .expanded(state.project_picker.open)
+            .focusable(true)
+            .h(28.0)
+            .max_w(if ultra_compact { 104.0 } else { 184.0 })
+            .px(trig_px)
+            .radius(8.0)
+            .center_y()
+            .gap(trig_gap)
+            .no_window_drag()
+            .on_press(|s: &mut UsageApp| {
+                let next = !s.project_picker.open;
+                s.close_menus();
+                if next {
+                    s.project_picker.open();
+                }
+            })
+            .child(
+                text(proj_label)
+                    .font(ui_font(12.0, 500.0, 16.0))
+                    .color(theme.text)
+                    .truncate(),
+            )
+            .child(icon(&CHEVRON_DOWN_ICON, 12.0).color(theme.text_muted)),
+        proj_active || state.project_picker.open,
+        theme,
+    );
+
+    // Providers filter popup
+    let known = state.known_providers();
+    let visible_providers: Vec<UsageProviderKind> = known
+        .iter()
+        .copied()
+        .filter(|p| !state.settings.hidden_providers.contains(p))
+        .collect();
+    let prov_filtered = visible_providers.len() < known.len();
+    let prov_full_label = if !prov_filtered {
+        "All providers".to_string()
+    } else if visible_providers.len() == 1 {
+        visible_providers[0].label().to_string()
+    } else {
+        format!("{} of {} providers", visible_providers.len(), known.len())
+    };
+    let prov_label = if ultra_compact && !prov_filtered {
+        "Providers".to_string()
+    } else if ultra_compact && visible_providers.len() > 1 {
+        format!("{}/{}", visible_providers.len(), known.len())
+    } else {
+        prov_full_label.clone()
     };
 
-    let prov_trigger = row()
-        .key("prov-trigger")
-        .h(26.0)
-        .px(6.0)
-        .radius(6.0)
-        .center_y()
-        .gap(4.0)
-        .no_window_drag()
-        .hover(theme.row_hover)
-        .on_press(|s: &mut UsageApp| {
-            s.provider_menu_open = !s.provider_menu_open;
-            s.env_menu_open = false;
-            s.project_picker.close();
-            s.theme_menu_open = false;
-        })
-        .child(
-            text(prov_label)
-                .font(tnum(13.0, 500.0, 16.0))
-                .color(theme.text),
-        )
-        .child(icon(&CHEVRON_DOWN_ICON, 12.0).color(theme.text_muted));
+    let prov_trigger = toolbar_trigger_style(
+        row()
+            .key("prov-trigger")
+            .role("button")
+            .label(format!("Provider filter: {prov_full_label}"))
+            .expanded(state.provider_menu_open)
+            .focusable(true)
+            .h(28.0)
+            .max_w(if ultra_compact { 104.0 } else { 184.0 })
+            .px(trig_px)
+            .radius(8.0)
+            .center_y()
+            .gap(trig_gap)
+            .no_window_drag()
+            .on_press(|s: &mut UsageApp| {
+                let next = !s.provider_menu_open;
+                s.close_menus();
+                s.provider_menu_open = next;
+            })
+            .child(
+                text(prov_label)
+                    .font(ui_font(12.0, 500.0, 16.0))
+                    .color(theme.text)
+                    .truncate(),
+            )
+            .child(icon(&CHEVRON_DOWN_ICON, 12.0).color(theme.text_muted)),
+        prov_filtered || state.provider_menu_open,
+        theme,
+    );
 
     let mut prov_menu = Menu::new("prov-menu")
         .trigger(prov_trigger)
-        .min_width(196.0)
+        .min_width(204.0)
         .open(state.provider_menu_open)
         .on_close(|s: &mut UsageApp| s.provider_menu_open = false);
 
@@ -1646,142 +1910,199 @@ fn render_header(
         let checked = !state.settings.hidden_providers.contains(&provider);
         let has_data = state.providers_with_data.contains(&provider);
         let mut item = MenuItem::new(provider.label())
-            .lead(
-                el().size(7.0, 7.0)
-                    .radius(4.0)
-                    .fill(theme.provider_color(provider)),
-            )
+            .lead(provider_icon_el(
+                provider,
+                14.0,
+                theme.provider_color(provider),
+                state.antigravity_img.as_ref(),
+            ))
             .checked(checked)
             .on_select(move |s: &mut UsageApp| s.toggle_provider(provider));
         if !has_data {
-            item = item.badge("no logs");
+            item = item.description("No local logs");
         }
         prov_menu = prov_menu.item(item);
     }
     let prov_el = prov_menu.build(&theme.kit, layer);
 
-    // Theme & Display Scale menu trigger
-    let theme_trigger = row()
-        .key("theme-trigger")
-        .size(28.0, 28.0)
-        .center()
-        .radius(6.0)
-        .no_window_drag()
-        .hover(theme.row_hover)
-        .on_press(|s: &mut UsageApp| {
-            s.theme_menu_open = !s.theme_menu_open;
-            s.env_menu_open = false;
-            s.project_picker.close();
-            s.provider_menu_open = false;
-        })
-        .child(icon(&PALETTE_ICON, 14.0).color(theme.text_muted));
-
-    let mut theme_menu = Menu::new("theme-menu")
-        .trigger(theme_trigger)
-        .min_width(204.0)
-        .open(state.theme_menu_open)
-        .on_close(|s: &mut UsageApp| s.theme_menu_open = false)
-        .group_label("Appearance");
-
-    for &preset in ThemePreset::ALL {
-        theme_menu = theme_menu.item(
-            MenuItem::new(preset.label())
-                .checked(state.settings.theme == preset)
-                .on_select(move |s: &mut UsageApp| s.select_theme(preset)),
-        );
-    }
-
-    theme_menu = theme_menu
-        .separator()
-        .group_label("Display scale")
-        .item(
-            MenuItem::new("Zoom in")
-                .badge("⌘+")
-                .on_select(|s: &mut UsageApp| s.adjust_zoom(0.10)),
-        )
-        .item(
-            MenuItem::new("Zoom out")
-                .badge("⌘−")
-                .on_select(|s: &mut UsageApp| s.adjust_zoom(-0.10)),
-        )
-        .separator();
-
-    for (label, scale) in [
-        ("100%", 1.00f32),
-        ("115% (Default)", 1.15f32),
-        ("125%", 1.25f32),
-        ("140%", 1.40f32),
-    ] {
-        let checked = (state.settings.ui_scale - scale).abs() < 0.02;
-        theme_menu = theme_menu.item(
-            MenuItem::new(label)
-                .checked(checked)
-                .on_select(move |s: &mut UsageApp| s.set_zoom(scale)),
-        );
-    }
-    let theme_el = theme_menu.build(&theme.kit, layer);
-
-    let sep = || {
-        text("/")
-            .font(tnum(13.0, 400.0, 16.0))
-            .color(theme.text_faint)
-    };
-
-    let mut left_group = row()
+    let left_group = row()
         .center_y()
-        .gap(4.0)
-        .child(
-            text("Usage")
-                .font(tnum(13.0, 500.0, 16.0))
-                .color(theme.text_muted),
-        )
-        .child(sep())
-        .child(env_el)
-        .child(sep())
-        .child(proj_el);
+        .gap(if ultra_compact { 4.0 } else { 8.0 })
+        .shrink()
+        .min_w(0.0)
+        .child(proj_el)
+        .child(prov_el);
 
-    if proj_active {
-        left_group = left_group.child(
+    // Time range control: adaptive so narrow windows and 150-160% display zoom never clip controls
+    let range_control = if compact_toolbar {
+        let full_label = if state.settings.window == WindowPreset::Custom {
+            window_range_label(&state.view.window)
+        } else {
+            range_menu_label(state.settings.window).to_string()
+        };
+        let current_label = if ultra_compact {
+            state.settings.window.short_label().to_string()
+        } else {
+            full_label.clone()
+        };
+        let trigger = toolbar_trigger_style(
             row()
-                .key("clear-project-btn")
-                .size(20.0, 20.0)
-                .center()
-                .radius(5.0)
+                .key("range-trigger")
+                .role("button")
+                .label(format!("Time range: {full_label}"))
+                .expanded(state.range_menu_open)
+                .focusable(true)
+                .h(28.0)
+                .px(trig_px)
+                .radius(8.0)
+                .center_y()
+                .gap(trig_gap)
                 .no_window_drag()
-                .hover(theme.row_hover)
-                .on_press(|s: &mut UsageApp| s.clear_projects())
-                .child(icon(&CLOSE_ICON, 11.0).color(theme.text_muted)),
+                .on_press(|s: &mut UsageApp| {
+                    let next = !s.range_menu_open;
+                    s.close_menus();
+                    s.range_menu_open = next;
+                })
+                .child(
+                    text(current_label)
+                        .font(ui_font(12.0, 500.0, 16.0))
+                        .color(theme.text),
+                )
+                .child(icon(&CHEVRON_DOWN_ICON, 12.0).color(theme.text_muted)),
+            state.range_menu_open,
+            theme,
         );
-    }
 
-    left_group = left_group.child(sep()).child(prov_el);
+        let mut menu = Menu::new("range-menu")
+            .trigger(trigger)
+            .min_width(184.0)
+            .open(state.range_menu_open)
+            .on_close(|s: &mut UsageApp| s.range_menu_open = false);
 
-    let period_labels: Vec<&str> = WindowPreset::PRESET_PILLS
+        for (i, &preset) in [
+            WindowPreset::Past24h,
+            WindowPreset::Days7,
+            WindowPreset::Days30,
+            WindowPreset::Days90,
+            WindowPreset::AllTime,
+            WindowPreset::Months6,
+            WindowPreset::Year1,
+        ]
         .iter()
-        .map(|p| p.short_label())
-        .collect();
-    let period_seg = render_segmented_pills_styled(
-        "period-seg",
-        &period_labels,
-        state.settings.window.index(),
-        7.5,
-        11.5,
-        theme,
-        |s: &mut UsageApp, idx| s.select_window(WindowPreset::from_index(idx)),
-    );
+        .enumerate()
+        {
+            let item = MenuItem::new(range_menu_label(preset))
+                .checked(state.settings.window == preset)
+                .shortcut(format!("{}", i + 1))
+                .on_select(move |s: &mut UsageApp| s.select_window(preset));
+            menu = menu.item(item);
+        }
+        menu = menu.separator().item(
+            MenuItem::new("Custom range…")
+                .checked(state.settings.window == WindowPreset::Custom)
+                .on_select(|s: &mut UsageApp| s.select_window(WindowPreset::Custom)),
+        );
+        menu.build(&theme.kit, layer)
+    } else {
+        let core_labels: Vec<&str> = TOOLBAR_CORE_PRESETS
+            .iter()
+            .map(|p| p.short_label())
+            .collect();
+        let selected_core = TOOLBAR_CORE_PRESETS
+            .iter()
+            .position(|&p| p == state.settings.window);
 
-    // Cost & Tokens only (no Limits tab!)
-    let metric_labels = ["Cost", "Tokens"];
-    let metric_idx = match state.settings.metric {
-        UsageMetric::Cost => 0,
-        UsageMetric::Tokens => 1,
+        let core_seg = render_segmented_pills_opt(
+            "period-seg",
+            "Time range",
+            &core_labels,
+            selected_core,
+            10.0,
+            true,
+            theme,
+            |s: &mut UsageApp, idx| {
+                if let Some(&preset) = TOOLBAR_CORE_PRESETS.get(idx) {
+                    s.select_window(preset);
+                }
+            },
+        );
+
+        let extended_active = selected_core.is_none();
+        let more_label = if extended_active {
+            state.settings.window.short_label()
+        } else {
+            "More"
+        };
+        let more_trigger = toolbar_trigger_style(
+            row()
+                .key("range-more-trigger")
+                .role("button")
+                .label("More time ranges")
+                .expanded(state.range_menu_open)
+                .focusable(true)
+                .h(28.0)
+                .px(10.0)
+                .radius(8.0)
+                .center_y()
+                .gap(4.0)
+                .no_window_drag()
+                .on_press(|s: &mut UsageApp| {
+                    let next = !s.range_menu_open;
+                    s.close_menus();
+                    s.range_menu_open = next;
+                })
+                .child(
+                    text(more_label)
+                        .font(ui_font(12.0, 500.0, 16.0))
+                        .color(if extended_active {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        }),
+                )
+                .child(icon(&CHEVRON_DOWN_ICON, 12.0).color(theme.text_muted)),
+            extended_active || state.range_menu_open,
+            theme,
+        );
+
+        let more_menu = Menu::new("range-more-menu")
+            .trigger(more_trigger)
+            .min_width(176.0)
+            .open(state.range_menu_open)
+            .on_close(|s: &mut UsageApp| s.range_menu_open = false)
+            .item(
+                MenuItem::new("Last 6 months")
+                    .shortcut("6")
+                    .checked(state.settings.window == WindowPreset::Months6)
+                    .on_select(|s: &mut UsageApp| s.select_window(WindowPreset::Months6)),
+            )
+            .item(
+                MenuItem::new("Last year")
+                    .shortcut("7")
+                    .checked(state.settings.window == WindowPreset::Year1)
+                    .on_select(|s: &mut UsageApp| s.select_window(WindowPreset::Year1)),
+            )
+            .separator()
+            .item(
+                MenuItem::new("Custom range…")
+                    .checked(state.settings.window == WindowPreset::Custom)
+                    .on_select(|s: &mut UsageApp| s.select_window(WindowPreset::Custom)),
+            )
+            .build(&theme.kit, layer);
+
+        row().center_y().gap(6.0).child(core_seg).child(more_menu)
     };
-    let metric_seg = render_segmented_pills_styled(
+
+    let metric_seg = render_segmented_pills_opt(
         "metric-seg",
-        &metric_labels,
-        metric_idx,
-        9.0,
-        11.5,
+        "Metric",
+        &["Cost", "Tokens"],
+        Some(match state.settings.metric {
+            UsageMetric::Cost => 0,
+            UsageMetric::Tokens => 1,
+        }),
+        if ultra_compact { 7.0 } else { 10.0 },
+        false,
         theme,
         |s: &mut UsageApp, idx| {
             s.select_metric(if idx == 0 {
@@ -1794,6 +2115,11 @@ fn render_header(
 
     let refresh_btn = row()
         .key("refresh-btn")
+        .role("button")
+        .label("Refresh usage")
+        .help("Refresh usage (⌘R)")
+        .shortcut_hint("⌘R")
+        .focusable(true)
         .size(28.0, 28.0)
         .center()
         .radius(6.0)
@@ -1801,78 +2127,112 @@ fn render_header(
         .hover(theme.row_hover)
         .opacity(if state.is_scanning { 0.45 } else { 1.0 })
         .on_press(|s: &mut UsageApp| s.trigger_scan(true))
-        .child(icon(&REFRESH_ICON, 14.0).color(theme.text_muted));
+        .child(icon(&REFRESH_ICON, 16.0).color(theme.text_muted));
 
-    let mut right_group = row().center_y().gap(6.0);
+    let settings_btn = row()
+        .key("settings-btn")
+        .role("button")
+        .label("Settings")
+        .help("Settings (⌘,)")
+        .shortcut_hint("⌘,")
+        .focusable(true)
+        .size(28.0, 28.0)
+        .center()
+        .radius(6.0)
+        .no_window_drag()
+        .fill(if state.settings_visible {
+            theme.seg_active
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover(theme.row_hover)
+        .on_press(|s: &mut UsageApp| s.open_settings())
+        .child(icon(&SETTINGS_ICON, 16.0).color(theme.text_muted));
+
+    let mut right_group = row()
+        .center_y()
+        .gap(if ultra_compact { 4.0 } else { 8.0 });
     if state.is_scanning {
         let label = if state.scan_total_files > 0 {
             format!("{}/{}", state.scan_scanned_files, state.scan_total_files)
         } else {
             "Scanning…".to_string()
         };
-        right_group = right_group.child(
-            row()
-                .key("scan-status-pill")
-                .h(24.0)
-                .px(8.0)
-                .radius(6.0)
-                .fill(theme.seg_track)
-                .border(1.0, theme.border_subtle)
-                .center_y()
-                .gap(5.0)
-                .child(
-                    el().size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(theme.provider_color(UsageProviderKind::Claude)),
-                )
-                .child(
-                    text(label)
-                        .font(tnum(11.0, 500.0, 14.0))
-                        .color(theme.text_muted),
-                ),
-        );
-    } else if state.is_computing() {
-        let label = if state.settings.window == WindowPreset::Custom {
-            "Rebuilding…".to_string()
+        if ultra_compact {
+            right_group = right_group.child(
+                el().key("scan-status-pill")
+                    .role("status")
+                    .label(format!("Scanning {label}"))
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(theme.accent),
+            );
         } else {
-            format!("Updating {}…", state.settings.window.short_label())
-        };
-        right_group = right_group.child(
-            row()
-                .key("rebuilding-status-pill")
-                .h(24.0)
-                .px(8.0)
-                .radius(6.0)
-                .fill(theme.seg_track)
-                .border(1.0, theme.border_subtle)
-                .center_y()
-                .gap(5.0)
-                .child(
-                    el().size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(theme.provider_color(UsageProviderKind::Antigravity)),
-                )
-                .child(
-                    text(label)
-                        .font(tnum(11.0, 500.0, 14.0))
-                        .color(theme.text_muted),
-                ),
-        );
+            right_group = right_group.child(
+                row()
+                    .key("scan-status-pill")
+                    .role("status")
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(theme.seg_track)
+                    .border(1.0, theme.border_subtle)
+                    .center_y()
+                    .gap(6.0)
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(theme.accent))
+                    .child(
+                        text(label)
+                            .font(num_font(12.0, 400.0, 16.0))
+                            .color(theme.text_muted),
+                    ),
+            );
+        }
+    } else if state.is_computing() {
+        if ultra_compact {
+            right_group = right_group.child(
+                el().key("rebuilding-status-pill")
+                    .role("status")
+                    .label("Updating…")
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(theme.accent),
+            );
+        } else {
+            right_group = right_group.child(
+                row()
+                    .key("rebuilding-status-pill")
+                    .role("status")
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(theme.seg_track)
+                    .border(1.0, theme.border_subtle)
+                    .center_y()
+                    .gap(6.0)
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(theme.accent))
+                    .child(
+                        text("Updating…")
+                            .font(ui_font(12.0, 400.0, 16.0))
+                            .color(theme.text_muted),
+                    ),
+            );
+        }
     }
 
     right_group = right_group
-        .child(period_seg)
+        .child(range_control)
         .child(metric_seg)
         .child(refresh_btn)
-        .child(theme_el);
+        .child(settings_btn);
 
     let top_row = row()
         .w_full()
-        .h(46.0)
+        .h(52.0)
         .pl(left_pad)
-        .pr(14.0)
+        .pr(if ultra_compact { 12.0 } else { 16.0 })
         .center_y()
         .justify_between()
+        .gap(if ultra_compact { 6.0 } else { 12.0 })
         .window_drag()
         .child(left_group)
         .child(right_group);
@@ -1880,7 +2240,7 @@ fn render_header(
     let mut header = el()
         .key("header-bar")
         .w_full()
-        .h(46.0)
+        .h(52.0)
         .fill(theme.header_bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
         .window_drag()
@@ -1893,7 +2253,7 @@ fn render_header(
             let fill_w = (win_w * frac).max(24.0);
             header = header.child(
                 el().key("scan-progress-track")
-                    .absolute(0.0, 44.0)
+                    .absolute(0.0, 50.0)
                     .w_full()
                     .h(2.0)
                     .fill(theme.border_subtle)
@@ -1901,7 +2261,7 @@ fn render_header(
                         el().key("scan-progress-fill")
                             .w(fill_w)
                             .h(2.0)
-                            .fill(theme.provider_color(UsageProviderKind::Claude)),
+                            .fill(theme.accent),
                     ),
             );
         } else {
@@ -1911,7 +2271,7 @@ fn render_header(
             let visible_w = ((raw_x + bar_w).min(win_w) - start_x).max(0.0);
             header = header.child(
                 el().key("scan-progress-track")
-                    .absolute(0.0, 44.0)
+                    .absolute(0.0, 50.0)
                     .w_full()
                     .h(2.0)
                     .fill(theme.border_subtle)
@@ -1921,18 +2281,18 @@ fn render_header(
                             .w(visible_w)
                             .h(2.0)
                             .radius(1.0)
-                            .fill(theme.provider_color(UsageProviderKind::Claude)),
+                            .fill(theme.accent),
                     ),
             );
         }
     } else if state.is_computing() {
-        let bar_w = (win_w * 0.26).clamp(130.0, 340.0);
+        let bar_w = (win_w * 0.24).clamp(120.0, 320.0);
         let raw_x = -bar_w + state.anim_phase * (win_w + bar_w);
         let start_x = raw_x.max(0.0);
         let visible_w = ((raw_x + bar_w).min(win_w) - start_x).max(0.0);
         header = header.child(
             el().key("rebuild-shimmer-track")
-                .absolute(0.0, 44.0)
+                .absolute(0.0, 50.0)
                 .w_full()
                 .h(2.0)
                 .fill(theme.border_subtle)
@@ -1942,7 +2302,7 @@ fn render_header(
                         .w(visible_w)
                         .h(2.0)
                         .radius(1.0)
-                        .fill(theme.provider_color(UsageProviderKind::Antigravity)),
+                        .fill(theme.accent),
                 ),
         );
     }
@@ -1950,56 +2310,57 @@ fn render_header(
     header
 }
 
-fn render_body(state: &UsageApp, theme: &UsageTheme, main_plot_w: f32) -> El {
+fn render_body(state: &UsageApp, theme: &UsageTheme, main_plot_w: f32, win_w: f32) -> El {
     let active_providers = state.active_providers_ranked();
+    let stack_layout = win_w < 740.0;
+    let page_px = if stack_layout { 20.0 } else { 32.0 };
 
-    // Empty / initial cold scanning state before cache or streaming snapshots arrive
     if !state.has_hydrated_data && !state.has_scanned_once && state.is_scanning {
         let sub = if state.scan_total_files > 0 {
             format!(
-                "Indexed {} of {} local log files across Claude Code, Codex, Antigravity, OpenCode, Grok, Pi, and Muse Code…",
+                "Indexed {} of {} local log files across installed coding tools",
                 state.scan_scanned_files, state.scan_total_files
             )
         } else {
-            "Checking Claude Code, Codex, Antigravity, OpenCode, Grok, Pi, and Muse Code logs locally.".to_string()
+            "Scanning Claude Code, Codex, Antigravity, OpenCode, Grok, Pi, and Muse Code logs"
+                .to_string()
         };
         return col()
             .w_full()
-            .max_w(1040.0)
-            .px(32.0)
-            .py(72.0)
+            .max_w(1120.0)
+            .px(page_px)
+            .py(64.0)
             .items_center()
             .gap(8.0)
             .child(
                 text("Scanning local AI transcripts…")
-                    .font(tnum(16.0, 500.0, 22.0))
+                    .font(ui_font(16.0, 500.0, 22.0))
                     .color(theme.text),
             )
             .child(
                 text(sub)
-                    .font(tnum(13.0, 400.0, 18.0))
+                    .font(ui_font(13.0, 400.0, 18.0))
                     .color(theme.text_muted),
             );
     }
 
-    let hero_section = render_hero_and_chart(state, theme, &active_providers, main_plot_w);
-    let totals_section = render_totals_strip(state, theme);
-    let share_section = render_share_section(state, theme);
-    let breakdown_section = render_breakdown_section(state, theme, &active_providers);
+    let hero_section =
+        render_hero_and_chart(state, theme, &active_providers, main_plot_w, stack_layout);
+    let composition_section = render_composition_section(state, theme, stack_layout);
+    let breakdown_section =
+        render_breakdown_section(state, theme, &active_providers, stack_layout, win_w);
 
     let mut page = col()
         .key("usage-content")
         .w_full()
-        .max_w(1040.0)
-        .px(32.0)
+        .max_w(1120.0)
+        .px(page_px)
         .py(28.0)
-        .gap(36.0)
-        .opacity(if state.is_computing() { 0.65 } else { 1.0 })
-        .child(hero_section)
-        .child(totals_section);
+        .gap(28.0)
+        .child(hero_section);
 
-    if let Some(share) = share_section {
-        page = page.child(share);
+    if let Some(comp) = composition_section {
+        page = page.child(comp);
     }
 
     page = page.child(breakdown_section);
@@ -2011,6 +2372,7 @@ fn render_hero_and_chart(
     theme: &UsageTheme,
     active_providers: &[UsageProviderKind],
     plot_width_hint: f32,
+    stack_layout: bool,
 ) -> El {
     let metric = state.settings.metric;
     let hero_value = match metric {
@@ -2022,34 +2384,58 @@ fn render_hero_and_chart(
     } else {
         format!("{} sessions", format_count(state.view.merged.sessions))
     };
-    let hero_sub =
-        if metric == UsageMetric::Cost && state.view.merged.cost_quality.model_priced_records > 0 {
-            format!("{sessions_str} · API estimate")
-        } else {
-            sessions_str
-        };
+    let hero_sub = match metric {
+        UsageMetric::Cost => {
+            if state.view.merged.cost_quality.model_priced_records > 0 {
+                format!("{sessions_str} · Estimated from API rates")
+            } else {
+                format!("{sessions_str} · Estimated cost")
+            }
+        }
+        UsageMetric::Tokens => format!(
+            "{sessions_str} · {} estimated cost",
+            format_usd(state.view.merged.cost_usd)
+        ),
+    };
 
-    let mut left_col = col()
-        .key("hero-left")
-        .w(292.0)
-        .child(
-            text(hero_value)
-                .font(tnum(38.0, 600.0, 44.0).tracking(-0.8))
-                .color(theme.text),
-        )
-        .child(
-            text(hero_sub)
-                .mt(3.0)
-                .font(tnum(12.5, 400.0, 16.0))
-                .color(theme.text_muted),
-        );
+    let mut left_col = if stack_layout {
+        col().key("hero-left").w_full()
+    } else {
+        col().key("hero-left").w(288.0)
+    }
+    .child(
+        text(hero_value)
+            .font(num_font(32.0, 600.0, 36.0))
+            .color(theme.text),
+    )
+    .child(
+        text(hero_sub)
+            .mt(4.0)
+            .font(ui_font(13.0, 400.0, 18.0))
+            .color(theme.text_muted),
+    );
 
-    let mut provider_list = col().mt(22.0).gap(16.0).w_full();
+    let focused = state
+        .focused_provider
+        .filter(|p| active_providers.contains(p));
+    let mut provider_list = col().mt(20.0).gap(6.0).w_full();
     for &provider in active_providers {
         let Some(pt) = state.view.merged.provider_totals(provider) else {
             continue;
         };
+        let is_focused = focused == Some(provider);
+        let unfocused = focused.is_some() && !is_focused;
         let p_color = theme.provider_color(provider);
+        let title_color = if unfocused {
+            theme.text_muted
+        } else {
+            theme.text
+        };
+        let sub_color = if unfocused {
+            theme.text_faint
+        } else {
+            theme.text_muted
+        };
         let p_sessions = if pt.sessions == 1 {
             "1 session".to_string()
         } else {
@@ -2061,90 +2447,106 @@ fn render_hero_and_chart(
         };
         let subline = match metric {
             UsageMetric::Tokens => format!(
-                "{} of tokens · {}",
+                "{} · {} · {}",
                 format_percent(pt.token_share),
-                format_usd(pt.cost_usd)
+                format_usd(pt.cost_usd),
+                p_sessions,
             ),
             UsageMetric::Cost => format!(
-                "{} of cost · {} tokens",
+                "{} · {} tokens · {}",
                 format_percent(pt.cost_share),
-                format_tokens(pt.total_tokens)
+                format_tokens(pt.total_tokens),
+                p_sessions,
             ),
         };
 
-        provider_list = provider_list.child(
-            col()
-                .key(format!("prov-card-{}", provider.id()))
-                .w_full()
-                .gap(3.0)
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .gap(8.0)
-                        .child(
-                            row()
-                                .center_y()
-                                .gap(7.0)
-                                .child(el().size(7.0, 7.0).radius(3.5).fill(p_color))
-                                .child(provider_icon_el(
-                                    provider,
-                                    15.0,
-                                    theme.text,
-                                    state.antigravity_img.as_ref(),
-                                ))
-                                .child(
-                                    text(provider.label())
-                                        .font(tnum(13.5, 500.0, 18.0))
-                                        .color(theme.text),
-                                )
-                                .child(
-                                    text(p_sessions)
-                                        .font(tnum(11.0, 400.0, 14.0))
-                                        .color(theme.text_faint),
-                                ),
-                        )
-                        .child(
-                            text(right_val)
-                                .font(tnum(13.5, 500.0, 18.0))
-                                .color(theme.text),
-                        ),
-                )
-                .child(
+        let mut card = col()
+            .key(format!("prov-card-{}", provider.id()))
+            .role("button")
+            .checked(is_focused)
+            .label(if is_focused {
+                format!("Show all providers (currently isolating {})", provider.label())
+            } else {
+                format!("Isolate {} on chart", provider.label())
+            })
+            .help(if is_focused {
+                "Click to show all providers on the chart"
+            } else {
+                "Click to isolate this provider on the chart"
+            })
+            .focusable(true)
+            .px(8.0)
+            .py(6.0)
+            .mx(-8.0)
+            .radius(8.0)
+            .gap(4.0)
+            .hover(theme.row_hover)
+            .on_press(move |s: &mut UsageApp| s.toggle_focused_provider(provider))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .center_y()
+                            .gap(8.0)
+                            .child(render_series_swatch(
+                                provider,
+                                p_color,
+                                state.settings.chart_style,
+                            ))
+                            .child(provider_icon_el(
+                                provider,
+                                14.0,
+                                p_color,
+                                state.antigravity_img.as_ref(),
+                            ))
+                            .child(
+                                text(provider.label())
+                                    .font(ui_font(13.0, 500.0, 18.0))
+                                    .color(title_color),
+                            ),
+                    )
+                    .child(
+                        text(right_val)
+                            .font(num_font(13.0, 500.0, 18.0))
+                            .color(title_color),
+                    ),
+            )
+            .child(
+                el().pl(44.0).child(
                     text(subline)
-                        .font(tnum(11.5, 400.0, 15.0))
-                        .color(theme.text_muted),
+                        .font(num_font(12.0, 400.0, 16.0))
+                        .color(sub_color),
                 ),
-        );
+            );
+        if is_focused {
+            card = card.fill(theme.row_selected);
+        }
+        provider_list = provider_list.child(card);
     }
 
     if active_providers.is_empty() && state.has_scanned_once {
         provider_list = provider_list.child(
-            text("No local AI usage found in this window.")
-                .font(tnum(12.5, 400.0, 18.0))
+            text("No local AI usage in this window")
+                .font(ui_font(13.0, 400.0, 18.0))
                 .color(theme.text_muted),
         );
     }
 
     left_col = left_col.child(provider_list);
 
-    let chart_title = match state.settings.chart_mode {
-        ChartMode::Periodic => format!(
-            "{} {}",
-            state.view.window.resolution.adjective(),
-            match metric {
-                UsageMetric::Tokens => "processed tokens",
-                UsageMetric::Cost => "cost",
-            }
-        ),
-        ChartMode::Cumulative => format!(
-            "Cumulative {}",
-            match metric {
-                UsageMetric::Tokens => "processed tokens",
-                UsageMetric::Cost => "cost",
-            }
-        ),
+    let chart_providers: Vec<UsageProviderKind> = match focused {
+        Some(p) => vec![p],
+        None => active_providers.to_vec(),
+    };
+    let chart_title = match (metric, focused) {
+        (UsageMetric::Tokens, Some(p)) => format!("{} tokens", p.label()),
+        (UsageMetric::Cost, Some(p)) => format!("{} cost", p.label()),
+        (UsageMetric::Tokens, None) => "Tokens by provider".to_string(),
+        (UsageMetric::Cost, None) => "Cost by provider".to_string(),
     };
 
     let chart_periods = ChartPeriods::from_window(
@@ -2158,52 +2560,61 @@ fn render_hero_and_chart(
     let chart_el = render_provider_chart(
         ChartProps {
             key: "main-usage-chart",
-            providers: active_providers,
+            providers: &chart_providers,
             periods: chart_periods,
             metric,
             mode: state.settings.chart_mode,
+            style: state.settings.chart_style,
+            stacking: state.settings.chart_stacking,
             plot_width_hint,
-            plot_height: 224.0,
+            plot_height: 240.0,
             hover: state.main_chart_hover,
             antigravity_img: state.antigravity_img.as_ref(),
             compact: false,
         },
         theme,
-        |s: &mut UsageApp, idx, lx, ly, tx| {
+        |s: &mut UsageApp, idx, lx, ly, keyboard, tx| {
+            if s.main_chart_hover
+                .is_some_and(|h| h.index == idx && h.keyboard == keyboard)
+            {
+                tx.live_only();
+                return;
+            }
             tx.instant();
             s.main_chart_hover = Some(ChartHover {
                 index: idx,
                 local_x: lx,
                 local_y: ly,
+                keyboard,
             });
         },
         |s: &mut UsageApp, tx| {
+            if s.main_chart_hover.is_none() {
+                tx.live_only();
+                return;
+            }
             tx.instant();
             s.main_chart_hover = None;
         },
     );
 
-    let range_caption = if !state.settings.selected_projects.is_empty() {
-        format!(
-            "{} · {}",
-            window_range_label(&state.view.window),
-            project_breadcrumb_label(&state.settings.selected_projects, &state.view.all_projects)
-        )
-    } else {
-        window_range_label(&state.view.window)
-    };
+    let mut range_caption = window_range_label(&state.view.window);
+    if state.is_computing() {
+        range_caption.push_str(" · updating");
+    }
 
     let mode_labels = [state.view.window.resolution.adjective(), "Cumulative"];
     let mode_idx = match state.settings.chart_mode {
         ChartMode::Periodic => 0,
         ChartMode::Cumulative => 1,
     };
-    let chart_mode_seg = render_segmented_pills_styled(
+    let chart_mode_seg = render_segmented_pills_opt(
         "chart-mode-seg",
+        "Chart mode",
         &mode_labels,
-        mode_idx,
-        8.0,
-        11.0,
+        Some(mode_idx),
+        10.0,
+        false,
         theme,
         |s: &mut UsageApp, idx| {
             s.select_chart_mode(if idx == 0 {
@@ -2214,8 +2625,82 @@ fn render_hero_and_chart(
         },
     );
 
+    let title_block = if plot_width_hint < 450.0 {
+        col()
+            .shrink()
+            .min_w(0.0)
+            .gap(2.0)
+            .child(
+                text(chart_title)
+                    .role("heading")
+                    .level(2)
+                    .font(ui_font(14.0, 500.0, 20.0))
+                    .color(theme.text)
+                    .truncate(),
+            )
+            .child(
+                text(range_caption)
+                    .font(num_font(12.0, 400.0, 16.0))
+                    .color(theme.text_faint)
+                    .truncate(),
+            )
+    } else {
+        row()
+            .center_y()
+            .gap(12.0)
+            .shrink()
+            .min_w(0.0)
+            .child(
+                text(chart_title)
+                    .role("heading")
+                    .level(2)
+                    .font(ui_font(14.0, 500.0, 20.0))
+                    .color(theme.text)
+                    .truncate(),
+            )
+            .child(
+                text(range_caption)
+                    .font(num_font(12.0, 400.0, 16.0))
+                    .color(theme.text_faint)
+                    .truncate(),
+            )
+    };
+    let mut chart_title_row = row()
+        .center_y()
+        .gap(12.0)
+        .shrink()
+        .min_w(0.0)
+        .child(title_block);
+
+    if focused.is_some() {
+        chart_title_row = chart_title_row.child(
+            row()
+                .key("chart-show-all-providers")
+                .role("button")
+                .label("Show all providers")
+                .focusable(true)
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .fill(theme.seg_track)
+                .border(1.0, theme.border)
+                .hover(theme.row_hover)
+                .on_press(|s: &mut UsageApp| {
+                    s.focused_provider = None;
+                    s.main_chart_hover = None;
+                })
+                .child(
+                    text("Show all")
+                        .font(ui_font(12.0, 500.0, 16.0))
+                        .color(theme.text_muted),
+                ),
+        );
+    }
+
     let right_col = col()
         .key("hero-chart")
+        .w_full()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
@@ -2226,42 +2711,38 @@ fn render_hero_and_chart(
                 .justify_between()
                 .center_y()
                 .gap(12.0)
-                .child(
-                    text(chart_title)
-                        .font(tnum(13.5, 500.0, 18.0))
-                        .color(theme.text)
-                        .truncate()
-                        .shrink(),
-                )
-                .child(
-                    row()
-                        .center_y()
-                        .gap(10.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .child(
-                            text(range_caption)
-                                .font(tnum(11.5, 400.0, 16.0))
-                                .color(theme.text_faint)
-                                .truncate()
-                                .shrink(),
-                        )
-                        .child(chart_mode_seg),
-                ),
+                .child(chart_title_row)
+                .child(chart_mode_seg),
         )
         .child(chart_el);
 
-    row()
-        .key("hero-section")
-        .w_full()
-        .gap(44.0)
-        .items_start()
-        .child(left_col)
-        .child(right_col)
+    if stack_layout {
+        col()
+            .key("hero-section")
+            .w_full()
+            .gap(24.0)
+            .child(left_col)
+            .child(right_col)
+    } else {
+        row()
+            .key("hero-section")
+            .w_full()
+            .gap(40.0)
+            .items_start()
+            .child(left_col)
+            .child(right_col)
+    }
 }
 
-fn render_totals_strip(state: &UsageApp, theme: &UsageTheme) -> El {
-    let metric_cell = |key: &str, label: &str, value: String| {
+fn render_efficiency_stats(state: &UsageApp, theme: &UsageTheme) -> El {
+    let prompt_tokens = state.view.merged.totals.prompt_tokens();
+    let hit_rate = if prompt_tokens > 0 {
+        state.view.merged.totals.cached_input_tokens as f64 / prompt_tokens as f64
+    } else {
+        0.0
+    };
+
+    let stat_cell = |key: &str, label: &str, value: String, note: &str| {
         col()
             .key(key)
             .grow(1.0)
@@ -2269,120 +2750,108 @@ fn render_totals_strip(state: &UsageApp, theme: &UsageTheme) -> El {
             .gap(4.0)
             .child(
                 text(label)
-                    .font(tnum(12.0, 400.0, 16.0))
+                    .font(ui_font(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             )
-            .child(text(value).font(tnum(16.0, 500.0, 21.0)).color(theme.text))
+            .child(
+                text(value)
+                    .font(num_font(20.0, 500.0, 24.0))
+                    .color(theme.text),
+            )
+            .child(
+                text(note)
+                    .font(ui_font(12.0, 400.0, 16.0))
+                    .color(theme.text_faint),
+            )
     };
 
-    col()
-        .key("totals-section")
+    row()
+        .key("efficiency-stats")
         .w_full()
-        .gap(10.0)
-        .child(
-            text("Totals")
-                .font(tnum(13.5, 500.0, 18.0))
-                .color(theme.text),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(20.0)
-                .child(metric_cell(
-                    "tot-processed",
-                    "Processed tokens",
-                    format_tokens(state.view.merged.total_tokens),
-                ))
-                .child(metric_cell(
-                    "tot-cached",
-                    "Cached input",
-                    format_tokens(state.view.merged.totals.cached_input_tokens),
-                ))
-                .child(metric_cell(
-                    "tot-uncached",
-                    "Uncached input",
-                    format_tokens(state.view.merged.totals.uncached_input_tokens),
-                ))
-                .child(metric_cell(
-                    "tot-output",
-                    "Output",
-                    format_tokens(state.view.merged.totals.output_tokens),
-                ))
-                .child(metric_cell(
-                    "tot-savings",
-                    "Cache savings",
-                    format_usd(state.view.merged.cost_quality.cache_savings_usd),
-                )),
-        )
+        .gap(24.0)
+        .child(stat_cell(
+            "eff-cache-hit",
+            "Cache hit rate",
+            format_percent(hit_rate),
+            "of prompt input",
+        ))
+        .child(stat_cell(
+            "eff-cache-savings",
+            "Cache savings",
+            format_usd(state.view.merged.cost_quality.cache_savings_usd),
+            "vs uncached input",
+        ))
 }
 
-fn render_share_section(state: &UsageApp, theme: &UsageTheme) -> Option<El> {
+fn render_composition_section(
+    state: &UsageApp,
+    theme: &UsageTheme,
+    stack_layout: bool,
+) -> Option<El> {
     if state.view.merged.total_tokens == 0 {
         return None;
     }
-    match state.settings.metric {
+
+    let (tone_cache_read, tone_input, tone_cache_write, tone_output, tone_other) = if theme.is_dark
+    {
+        (26.0, 52.0, 74.0, 96.0, 39.0)
+    } else {
+        (24.0, 48.0, 72.0, 96.0, 36.0)
+    };
+    let left_block = match state.settings.metric {
         UsageMetric::Tokens => {
             let segs = [
                 ShareSegment {
-                    label: "Input",
-                    value: state.view.merged.totals.uncached_input_tokens as f64,
-                    color: theme.ink_mix(60.0),
-                },
-                ShareSegment {
                     label: "Cache read",
                     value: state.view.merged.totals.cached_input_tokens as f64,
-                    color: theme.ink_mix(30.0),
+                    color: theme.ink_mix(tone_cache_read),
+                },
+                ShareSegment {
+                    label: "Input",
+                    value: state.view.merged.totals.uncached_input_tokens as f64,
+                    color: theme.ink_mix(tone_input),
                 },
                 ShareSegment {
                     label: "Cache write",
                     value: state.view.merged.totals.cache_creation_tokens as f64,
-                    color: theme.ink_mix(72.0),
+                    color: theme.ink_mix(tone_cache_write),
                 },
                 ShareSegment {
                     label: "Output",
                     value: state.view.merged.totals.output_tokens as f64,
-                    color: theme.ink_mix(100.0),
+                    color: theme.ink_mix(tone_output),
                 },
             ];
-            let bar = render_share_bar(
+            render_share_bar(
                 "tokens-by-type",
                 "Tokens by type",
                 &segs,
                 format_tokens_f64,
                 None,
                 theme,
-            )?;
-            // Matches T3 Code's `lg:grid-cols-2` where Tokens by type spans the left column
-            Some(
-                row()
-                    .key("share-section")
-                    .w_full()
-                    .gap(48.0)
-                    .child(col().grow(1.0).shrink().child(bar))
-                    .child(el().grow(1.0).shrink()),
-            )
+            )?
         }
         UsageMetric::Cost => {
             let cost_segs = [
                 ShareSegment {
-                    label: "Input",
-                    value: state.view.merged.category_cost.input,
-                    color: theme.ink_mix(60.0),
-                },
-                ShareSegment {
                     label: "Cache read",
                     value: state.view.merged.category_cost.cache_read,
-                    color: theme.ink_mix(30.0),
+                    color: theme.ink_mix(tone_cache_read),
+                },
+                ShareSegment {
+                    label: "Input",
+                    value: state.view.merged.category_cost.input,
+                    color: theme.ink_mix(tone_input),
                 },
                 ShareSegment {
                     label: "Cache write",
                     value: state.view.merged.category_cost.cache_write,
-                    color: theme.ink_mix(72.0),
+                    color: theme.ink_mix(tone_cache_write),
                 },
                 ShareSegment {
                     label: "Output",
                     value: state.view.merged.category_cost.output,
-                    color: theme.ink_mix(100.0),
+                    color: theme.ink_mix(tone_output),
                 },
                 ShareSegment {
                     label: "Other",
@@ -2391,65 +2860,138 @@ fn render_share_section(state: &UsageApp, theme: &UsageTheme) -> Option<El> {
                     } else {
                         0.0
                     },
-                    color: theme.ink_mix(44.0),
+                    color: theme.ink_mix(tone_other),
                 },
             ];
-            let left = render_share_bar(
+            render_share_bar(
                 "cost-by-type",
                 "Cost by type",
                 &cost_segs,
                 format_usd,
                 None,
                 theme,
-            );
-            let right =
-                if state.view.merged.speed_cost.fast + state.view.merged.speed_cost.ultrafast > 0.0
-                {
-                    let speed_segs = [
-                        ShareSegment {
-                            label: "Standard",
-                            value: state.view.merged.speed_cost.standard,
-                            color: theme.ink_mix(34.0),
-                        },
-                        ShareSegment {
-                            label: "Fast",
-                            value: state.view.merged.speed_cost.fast,
-                            color: theme.ink_mix(66.0),
-                        },
-                        ShareSegment {
-                            label: "Ultrafast",
-                            value: state.view.merged.speed_cost.ultrafast,
-                            color: theme.ink_mix(100.0),
-                        },
-                    ];
-                    render_share_bar(
-                        "cost-by-speed",
-                        "Cost by speed",
-                        &speed_segs,
-                        format_usd,
-                        Some(render_speed_premium(
-                            state.view.merged.speed_cost.premium,
-                            theme,
-                        )),
-                        theme,
-                    )
-                } else {
-                    None
-                };
-            if left.is_none() && right.is_none() {
-                return None;
-            }
-            let mut grid = row().key("share-section").w_full().gap(48.0);
-            if let Some(l) = left {
-                grid = grid.child(col().grow(1.0).shrink().child(l));
-            }
-            if let Some(r) = right {
-                grid = grid.child(col().grow(1.0).shrink().child(r));
-            } else {
-                grid = grid.child(el().grow(1.0).shrink());
-            }
-            Some(grid)
+            )?
         }
+    };
+
+    let right_block = if state.settings.metric == UsageMetric::Cost
+        && state.view.merged.speed_cost.fast + state.view.merged.speed_cost.ultrafast > 0.0
+    {
+        let speed_segs = [
+            ShareSegment {
+                label: "Standard",
+                value: state.view.merged.speed_cost.standard,
+                color: theme.ink_mix(32.0),
+            },
+            ShareSegment {
+                label: "Fast",
+                value: state.view.merged.speed_cost.fast,
+                color: theme.ink_mix(74.0),
+            },
+            ShareSegment {
+                label: "Ultrafast",
+                value: state.view.merged.speed_cost.ultrafast,
+                color: theme.ink_mix(96.0),
+            },
+        ];
+        if let Some(speed_bar) = render_share_bar(
+            "cost-by-speed",
+            "Cost by speed",
+            &speed_segs,
+            format_usd,
+            Some(render_speed_premium(
+                state.view.merged.speed_cost.premium,
+                theme,
+            )),
+            theme,
+        ) {
+            let prompt_tokens = state.view.merged.totals.prompt_tokens();
+            let hit_rate = if prompt_tokens > 0 {
+                state.view.merged.totals.cached_input_tokens as f64 / prompt_tokens as f64
+            } else {
+                0.0
+            };
+            let cache_row = row()
+                .w_full()
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    row()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text("Cache hit")
+                                .font(ui_font(12.0, 400.0, 16.0))
+                                .color(theme.text_muted),
+                        )
+                        .child(
+                            text(format_percent(hit_rate))
+                                .font(num_font(12.0, 500.0, 16.0))
+                                .color(theme.text),
+                        ),
+                )
+                .child(
+                    row()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text("Cache savings")
+                                .font(ui_font(12.0, 400.0, 16.0))
+                                .color(theme.text_muted),
+                        )
+                        .child(
+                            text(format_usd(state.view.merged.cost_quality.cache_savings_usd))
+                                .font(num_font(12.0, 500.0, 16.0))
+                                .color(theme.text),
+                        ),
+                );
+            col().w_full().gap(12.0).child(speed_bar).child(cache_row)
+        } else {
+            render_efficiency_stats(state, theme)
+        }
+    } else {
+        render_efficiency_stats(state, theme)
+    };
+
+    if stack_layout {
+        Some(
+            col()
+                .key("composition-section")
+                .w_full()
+                .pt(24.0)
+                .gap(20.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
+                .child(left_block)
+                .child(
+                    col()
+                        .w_full()
+                        .pt(20.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
+                        .child(right_block),
+                ),
+        )
+    } else {
+        Some(
+            row()
+                .key("composition-section")
+                .w_full()
+                .pt(24.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
+                .items_stretch()
+                .child(col().grow(3.0).shrink().min_w(0.0).pr(28.0).child(left_block))
+                .child(
+                    col()
+                        .grow(2.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .pl(28.0)
+                        .border_sides([0.0, 0.0, 0.0, 1.0], theme.border_subtle)
+                        .child(right_block),
+                ),
+        )
     }
 }
 
@@ -2457,10 +2999,13 @@ fn render_breakdown_section(
     state: &UsageApp,
     theme: &UsageTheme,
     active_providers: &[UsageProviderKind],
+    stack_layout: bool,
+    win_w: f32,
 ) -> El {
     let time_label = state.view.window.resolution.period_noun();
     let toggle = render_segmented_pills(
         "breakdown-seg",
+        "Breakdown mode",
         &["Model", "Project", time_label],
         match state.settings.breakdown {
             BreakdownMode::Model => 0,
@@ -2484,20 +3029,25 @@ fn render_breakdown_section(
         .center_y()
         .child(
             text("Breakdown")
-                .font(tnum(13.5, 500.0, 18.0))
+                .role("heading")
+                .level(2)
+                .font(ui_font(14.0, 500.0, 20.0))
                 .color(theme.text),
         )
         .child(toggle);
 
+    let compact_time_rows = stack_layout || (active_providers.len() >= 5 && win_w < 960.0);
     let table = match state.settings.breakdown {
         BreakdownMode::Model => render_model_table(state, theme),
         BreakdownMode::Project => render_project_table(state, theme),
-        BreakdownMode::Time => render_time_table(state, theme, active_providers),
+        BreakdownMode::Time => render_time_table(state, theme, active_providers, compact_time_rows),
     };
 
     col()
         .key("breakdown-section")
         .w_full()
+        .pt(24.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
         .gap(12.0)
         .child(header)
         .child(table)
@@ -2515,161 +3065,171 @@ fn render_model_table(state: &UsageApp, theme: &UsageTheme) -> El {
                 .then_with(|| a.provider.cmp(&b.provider))
         });
     }
-    let peak = models
-        .iter()
-        .map(|m| match metric {
-            UsageMetric::Tokens => m.total_tokens as f64,
-            UsageMetric::Cost => m.cost_usd,
-        })
-        .fold(0.0f64, f64::max);
+
+    let (primary_col_hdr, secondary_col_hdr) = match metric {
+        UsageMetric::Cost => ("Cost", "Tokens"),
+        UsageMetric::Tokens => ("Tokens", "Cost"),
+    };
 
     let header_row = row()
+        .role("row")
         .w_full()
         .py(8.0)
         .px(8.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .center_y()
         .child(
-            el().w(28.0).child(
+            el().role("columnheader").w(28.0).child(
                 text("#")
-                    .font(tnum(11.5, 400.0, 15.0))
+                    .font(num_font(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             ),
         )
         .child(
-            el().grow(1.0).shrink().child(
+            el().role("columnheader").grow(1.0).shrink().child(
                 text("Model")
-                    .font(tnum(11.5, 400.0, 15.0))
+                    .font(ui_font(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             ),
         )
         .child(
-            row().w(108.0).justify_end().child(
-                text("Cost")
-                    .font(tnum(11.5, 400.0, 15.0))
+            row().role("columnheader").w(104.0).justify_end().child(
+                text(primary_col_hdr)
+                    .font(ui_font(12.0, 500.0, 16.0))
                     .color(theme.text_muted),
             ),
         )
         .child(
-            row().w(76.0).justify_end().child(
+            row().role("columnheader").w(72.0).justify_end().child(
                 text("Share")
-                    .font(tnum(11.5, 400.0, 15.0))
+                    .font(ui_font(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             ),
         )
         .child(
-            row().w(86.0).justify_end().child(
-                text("Tokens")
-                    .font(tnum(11.5, 400.0, 15.0))
+            row().role("columnheader").w(104.0).justify_end().child(
+                text(secondary_col_hdr)
+                    .font(ui_font(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             ),
-        );
+        )
+        .child(el().w(24.0));
 
-    let mut table = col().w_full().child(header_row);
+    let mut table = col()
+        .role("table")
+        .label("Usage by model")
+        .w_full()
+        .child(header_row);
 
     if models.is_empty() {
         return table.child(
             row().w_full().py(28.0).center().child(
-                text("No activity in this window.")
-                    .font(tnum(13.0, 400.0, 18.0))
+                text("No activity in this window")
+                    .font(ui_font(13.0, 400.0, 18.0))
                     .color(theme.text_muted),
             ),
         );
     }
 
     for (idx, model) in models.into_iter().enumerate() {
-        let val = match metric {
-            UsageMetric::Tokens => model.total_tokens as f64,
-            UsageMetric::Cost => model.cost_usd,
-        };
-        let bar_px = if val > 0.0 && peak > 0.0 {
-            Some(((val / peak) as f32 * 192.0).clamp(8.0, 192.0))
-        } else {
-            None
-        };
         let share_str = match metric {
             UsageMetric::Tokens => format_percent(model.token_share),
             UsageMetric::Cost => {
                 if model.is_cost_unknown() {
-                    String::new()
+                    "—".to_string()
                 } else {
                     format_percent(model.cost_share)
                 }
             }
         };
-        let cost_el = if model.is_cost_unknown() {
-            text("Unpriced")
-                .font(tnum(13.0, 400.0, 18.0))
-                .color(theme.text_muted)
+        let cost_str = if model.is_cost_unknown() {
+            "Unpriced".to_string()
         } else {
-            text(format_usd(model.cost_usd))
-                .font(tnum(13.0, 400.0, 18.0))
-                .color(theme.text)
+            format_usd(model.cost_usd)
+        };
+        let tokens_str = format_tokens(model.total_tokens);
+        let (primary_str, secondary_str) = match metric {
+            UsageMetric::Cost => (cost_str, tokens_str),
+            UsageMetric::Tokens => (tokens_str, cost_str),
         };
 
-        let mut model_cell = col().grow(1.0).shrink().gap(6.0).child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(provider_icon_el(
-                    model.provider,
-                    14.0,
-                    theme.text,
-                    state.antigravity_img.as_ref(),
-                ))
-                .child(
-                    text(model.model.clone())
-                        .font(tnum(13.0, 400.0, 18.0))
-                        .color(theme.text)
-                        .truncate(),
-                ),
-        );
-        if let Some(w_px) = bar_px {
-            model_cell = model_cell.child(
-                el().w(w_px)
-                    .h(2.0)
-                    .radius(1.0)
-                    .fill(theme.provider_color(model.provider)),
+        let model_cell = row()
+            .role("cell")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .child(provider_icon_el(
+                model.provider,
+                16.0,
+                theme.provider_color(model.provider),
+                state.antigravity_img.as_ref(),
+            ))
+            .child(
+                text(model.model.clone())
+                    .font(ui_font(13.0, 500.0, 18.0))
+                    .color(theme.text)
+                    .truncate(),
             );
-        }
 
         let sel_prov = model.provider;
         let sel_name = model.model.clone();
         let row_el = row()
             .key(format!("model-row-{}-{}", sel_prov.id(), sel_name))
+            .role("row")
+            .label(format!(
+                "Inspect {}, {} {}, {}",
+                model.model, primary_str, primary_col_hdr, secondary_str
+            ))
+            .focusable(true)
             .w_full()
-            .py(11.0)
+            .h(36.0)
             .px(8.0)
-            .radius(4.0)
+            .radius(6.0)
             .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
             .center_y()
+            .hover_group()
             .hover(theme.row_hover)
             .on_press(move |s: &mut UsageApp| {
                 s.selected_model = Some((sel_prov, sel_name.clone()));
                 s.modal_chart_hover = None;
             })
             .child(
-                el().w(28.0).child(
+                el().role("cell").w(28.0).child(
                     text(format!("{}", idx + 1))
-                        .font(tnum(11.5, 400.0, 15.0))
+                        .font(num_font(12.0, 400.0, 16.0))
                         .color(theme.text_faint),
                 ),
             )
             .child(model_cell)
-            .child(row().w(108.0).justify_end().child(cost_el))
             .child(
-                row().w(76.0).justify_end().child(
+                row().role("cell").w(104.0).justify_end().child(
+                    text(primary_str)
+                        .font(num_font(13.0, 500.0, 18.0))
+                        .color(theme.text),
+                ),
+            )
+            .child(
+                row().role("cell").w(72.0).justify_end().child(
                     text(share_str)
-                        .font(tnum(13.0, 400.0, 18.0))
+                        .font(num_font(13.0, 400.0, 18.0))
                         .color(theme.text_muted),
                 ),
             )
             .child(
-                row().w(86.0).justify_end().child(
-                    text(format_tokens(model.total_tokens))
-                        .font(tnum(13.0, 400.0, 18.0))
+                row().role("cell").w(104.0).justify_end().child(
+                    text(secondary_str)
+                        .font(num_font(13.0, 400.0, 18.0))
                         .color(theme.text_muted),
                 ),
+            )
+            .child(
+                row()
+                    .w(24.0)
+                    .justify_end()
+                    .group_opacity(0.65, 1.0)
+                    .child(icon(&CHEVRON_RIGHT_ICON, 14.0).color(theme.text_muted)),
             );
         table = table.child(row_el);
     }
@@ -2689,98 +3249,105 @@ fn render_project_table(state: &UsageApp, theme: &UsageTheme) -> El {
                 .then_with(|| a.project_key.cmp(&b.project_key))
         });
     }
-    let peak = projects
-        .iter()
-        .map(|p| match metric {
-            UsageMetric::Tokens => p.total_tokens as f64,
-            UsageMetric::Cost => p.cost_usd,
-        })
-        .fold(0.0f64, f64::max);
+
+    let (primary_col_hdr, secondary_col_hdr) = match metric {
+        UsageMetric::Cost => ("Cost", "Tokens"),
+        UsageMetric::Tokens => ("Tokens", "Cost"),
+    };
 
     let header_row = row()
+        .role("row")
         .w_full()
         .py(8.0)
         .px(8.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .center_y()
         .child(
-            el().w(28.0).child(
+            el().role("columnheader").w(28.0).child(
                 text("#")
-                    .font(tnum(11.5, 400.0, 15.0))
+                    .font(num_font(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             ),
         )
         .child(
-            el().grow(1.0).shrink().child(
+            el().role("columnheader").grow(1.0).shrink().child(
                 text("Project")
-                    .font(tnum(11.5, 400.0, 15.0))
+                    .font(ui_font(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             ),
         )
         .child(
-            row().w(108.0).justify_end().child(
-                text("Cost")
-                    .font(tnum(11.5, 400.0, 15.0))
+            row().role("columnheader").w(104.0).justify_end().child(
+                text(primary_col_hdr)
+                    .font(ui_font(12.0, 500.0, 16.0))
                     .color(theme.text_muted),
             ),
         )
         .child(
-            row().w(76.0).justify_end().child(
+            row().role("columnheader").w(72.0).justify_end().child(
                 text("Share")
-                    .font(tnum(11.5, 400.0, 15.0))
+                    .font(ui_font(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             ),
         )
         .child(
-            row().w(86.0).justify_end().child(
-                text("Tokens")
-                    .font(tnum(11.5, 400.0, 15.0))
+            row().role("columnheader").w(104.0).justify_end().child(
+                text(secondary_col_hdr)
+                    .font(ui_font(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             ),
-        );
+        )
+        .child(el().w(24.0));
 
-    let mut table = col().w_full().child(header_row);
+    let mut table = col()
+        .role("table")
+        .label("Usage by project")
+        .w_full()
+        .child(header_row);
 
     if projects.is_empty() {
         if state.settings.selected_projects.is_empty() {
             return table.child(
                 row().w_full().py(28.0).center().child(
-                    text("No project activity in this window.")
-                        .font(tnum(13.0, 400.0, 18.0))
+                    text("No project activity in this window")
+                        .font(ui_font(13.0, 400.0, 18.0))
                         .color(theme.text_muted),
                 ),
             );
         }
         let msg = if state.settings.selected_projects.len() == 1 {
-            "No activity for the selected project in this window."
+            "No activity for the selected project in this window"
         } else {
-            "No activity for the selected projects in this window."
+            "No activity for the selected projects in this window"
         };
         return table.child(
             col()
                 .w_full()
                 .py(28.0)
                 .center()
-                .gap(10.0)
+                .gap(12.0)
                 .child(
                     text(msg)
-                        .font(tnum(13.0, 400.0, 18.0))
+                        .font(ui_font(13.0, 400.0, 18.0))
                         .color(theme.text_muted),
                 )
                 .child(
                     row()
                         .key("project-table-empty-clear")
-                        .h(26.0)
-                        .px(10.0)
+                        .role("button")
+                        .label("Show all projects")
+                        .focusable(true)
+                        .h(28.0)
+                        .px(12.0)
                         .center()
-                        .radius(6.0)
+                        .radius(8.0)
                         .fill(theme.seg_track)
-                        .border(1.0, theme.border_subtle)
+                        .border(1.0, theme.border)
                         .hover(theme.row_hover)
                         .on_press(|s: &mut UsageApp| s.clear_projects())
                         .child(
                             text("Show all projects")
-                                .font(tnum(12.0, 500.0, 15.0))
+                                .font(ui_font(12.0, 500.0, 16.0))
                                 .color(theme.text),
                         ),
                 ),
@@ -2790,120 +3357,139 @@ fn render_project_table(state: &UsageApp, theme: &UsageTheme) -> El {
     let shown_count = projects.len();
 
     for (idx, proj) in projects.into_iter().enumerate() {
-        let val = match metric {
-            UsageMetric::Tokens => proj.total_tokens as f64,
-            UsageMetric::Cost => proj.cost_usd,
-        };
-        let bar_px = if val > 0.0 && peak > 0.0 {
-            Some(((val / peak) as f32 * 220.0).clamp(8.0, 220.0))
-        } else {
-            None
-        };
+        let is_selected = state.settings.selected_projects.contains(&proj.project_key);
         let share_str = match metric {
             UsageMetric::Tokens => format_percent(proj.token_share),
             UsageMetric::Cost => format_percent(proj.cost_share),
         };
-        let dominant = proj
-            .providers
-            .first()
-            .copied()
-            .unwrap_or(UsageProviderKind::Claude);
-
-        let mut title_row = row().center_y().gap(7.0);
-        if proj.providers.is_empty() {
-            title_row = title_row.child(icon(&FOLDER_ICON, 13.5).color(theme.text_muted));
-        } else {
-            let mut icons_row = row().center_y().gap(4.0);
-            for &prov in proj.providers.iter().take(3) {
-                icons_row = icons_row.child(provider_icon_el(
-                    prov,
-                    13.5,
-                    theme.text,
-                    state.antigravity_img.as_ref(),
-                ));
-            }
-            title_row = title_row.child(icons_row);
-        }
-
-        title_row = title_row.child(
-            text(proj.display_name.clone())
-                .font(tnum(13.0, 500.0, 18.0))
-                .color(theme.text)
-                .truncate(),
-        );
+        let (primary_str, secondary_str) = match metric {
+            UsageMetric::Cost => (format_usd(proj.cost_usd), format_tokens(proj.total_tokens)),
+            UsageMetric::Tokens => (format_tokens(proj.total_tokens), format_usd(proj.cost_usd)),
+        };
 
         let sessions_lbl = if proj.sessions == 1 {
             "1 session".to_string()
         } else {
             format!("{} sessions", format_count(proj.sessions))
         };
-        title_row = title_row.child(
+
+        // Fixed 16px folder column so every project title aligns cleanly on one vertical edge
+        let title_row = row()
+            .center_y()
+            .gap(8.0)
+            .child(icon(&FOLDER_ICON, 16.0).color(theme.text_muted))
+            .child(
+                text(proj.display_name.clone())
+                    .font(ui_font(13.0, 500.0, 18.0))
+                    .color(theme.text)
+                    .truncate(),
+            );
+
+        let mut meta_row = row().pl(24.0).center_y().gap(6.0);
+        if let Some(ref path) = proj.display_path {
+            meta_row = meta_row
+                .child(
+                    text(path.clone())
+                        .font(ui_font(12.0, 400.0, 16.0))
+                        .color(theme.text_faint)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(
+                    text("·")
+                        .font(ui_font(12.0, 400.0, 16.0))
+                        .color(theme.text_faint),
+                );
+        }
+        meta_row = meta_row.child(
             text(sessions_lbl)
-                .font(tnum(11.0, 400.0, 14.0))
+                .font(num_font(12.0, 400.0, 16.0))
                 .color(theme.text_faint),
         );
 
-        let mut proj_cell = col().grow(1.0).shrink().gap(4.0).child(title_row);
-        if let Some(ref path) = proj.display_path {
-            proj_cell = proj_cell.child(
-                text(path.clone())
-                    .font(tnum(11.0, 400.0, 14.0))
-                    .color(theme.text_faint)
-                    .truncate(),
-            );
-        }
-        if let Some(w_px) = bar_px {
-            proj_cell = proj_cell.child(
-                el().mt(2.0)
-                    .w(w_px)
-                    .h(2.0)
-                    .radius(1.0)
-                    .fill(theme.provider_color(dominant)),
-            );
-        }
+        let proj_cell = col()
+            .role("cell")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(2.0)
+            .child(title_row)
+            .child(meta_row);
+
+        // Compact 24px filter indicator matching Model's 24px chevron column
+        let filter_indicator = if is_selected {
+            row().w(24.0).justify_end().child(
+                el().size(16.0, 16.0)
+                    .radius(4.0)
+                    .center()
+                    .fill(theme.accent)
+                    .child(icon(&CHECK_ICON, 12.0).color(accessible_ink_on(theme.accent))),
+            )
+        } else {
+            row()
+                .w(24.0)
+                .justify_end()
+                .group_opacity(0.55, 1.0)
+                .child(icon(&FILTER_ICON, 12.0).color(theme.text_muted))
+        };
 
         let pk = proj.project_key.clone();
         let row_el = row()
             .key(format!("breakdown-project-row-{}", proj.project_key))
+            .role("row")
+            .label(if is_selected {
+                format!("Remove {} project filter", proj.display_name)
+            } else {
+                format!("Filter by project {}", proj.display_name)
+            })
+            .help(if is_selected {
+                "Click to remove from project filter"
+            } else {
+                "Click to filter dashboard by this project"
+            })
+            .checked(is_selected)
+            .focusable(true)
             .w_full()
-            .py(11.0)
+            .py(10.0)
             .px(8.0)
-            .radius(4.0)
+            .radius(6.0)
             .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
             .center_y()
+            .hover_group()
             .hover(theme.row_hover)
             .on_press(move |s: &mut UsageApp| {
                 s.toggle_project(pk.clone());
             })
             .child(
-                el().w(28.0).child(
+                el().role("cell").w(28.0).child(
                     text(format!("{}", idx + 1))
-                        .font(tnum(11.5, 400.0, 15.0))
+                        .font(num_font(12.0, 400.0, 16.0))
                         .color(theme.text_faint),
                 ),
             )
             .child(proj_cell)
             .child(
-                row().w(108.0).justify_end().child(
-                    text(format_usd(proj.cost_usd))
-                        .font(tnum(13.0, 400.0, 18.0))
+                row().role("cell").w(104.0).justify_end().child(
+                    text(primary_str)
+                        .font(num_font(13.0, 500.0, 18.0))
                         .color(theme.text),
                 ),
             )
             .child(
-                row().w(76.0).justify_end().child(
+                row().role("cell").w(72.0).justify_end().child(
                     text(share_str)
-                        .font(tnum(13.0, 400.0, 18.0))
+                        .font(num_font(13.0, 400.0, 18.0))
                         .color(theme.text_muted),
                 ),
             )
             .child(
-                row().w(86.0).justify_end().child(
-                    text(format_tokens(proj.total_tokens))
-                        .font(tnum(13.0, 400.0, 18.0))
+                row().role("cell").w(104.0).justify_end().child(
+                    text(secondary_str)
+                        .font(num_font(13.0, 400.0, 18.0))
                         .color(theme.text_muted),
                 ),
-            );
+            )
+            .child(filter_indicator);
 
         table = table.child(row_el);
     }
@@ -2922,29 +3508,32 @@ fn render_project_table(state: &UsageApp, theme: &UsageTheme) -> El {
             row()
                 .key("project-table-filter-footer")
                 .w_full()
-                .py(10.0)
+                .py(12.0)
                 .px(8.0)
                 .justify_between()
                 .center_y()
                 .child(
                     text(footer_label)
-                        .font(tnum(11.5, 400.0, 15.0))
+                        .font(ui_font(12.0, 400.0, 16.0))
                         .color(theme.text_muted),
                 )
                 .child(
                     row()
                         .key("project-table-clear-filter")
-                        .h(21.0)
+                        .role("button")
+                        .label("Show all projects")
+                        .focusable(true)
+                        .h(24.0)
                         .px(8.0)
                         .center()
                         .radius(6.0)
                         .fill(theme.seg_track)
-                        .border(1.0, theme.border_subtle)
+                        .border(1.0, theme.border)
                         .hover(theme.row_hover)
                         .on_press(|s: &mut UsageApp| s.clear_projects())
                         .child(
                             text("Show all")
-                                .font(tnum(11.0, 500.0, 13.0))
+                                .font(ui_font(12.0, 500.0, 16.0))
                                 .color(theme.text_muted),
                         ),
                 ),
@@ -2958,68 +3547,105 @@ fn render_time_table(
     state: &UsageApp,
     theme: &UsageTheme,
     active_providers: &[UsageProviderKind],
+    compact_rows: bool,
 ) -> El {
+    let metric = state.settings.metric;
     let col_label = state.view.window.resolution.period_noun();
     let provider_col_w = match active_providers.len() {
         0..=3 => 112.0,
-        4 => 98.0,
-        5 => 86.0,
+        4 => 96.0,
+        5 => 84.0,
         _ => 76.0,
     };
-    let total_col_w = if active_providers.len() >= 6 {
-        86.0
+    let total_col_w = if compact_rows {
+        96.0
+    } else if active_providers.len() >= 6 {
+        88.0
     } else {
         104.0
     };
-    let tokens_col_w = if active_providers.len() >= 6 {
-        72.0
-    } else {
+    let secondary_col_w = if compact_rows {
         88.0
+    } else if active_providers.len() >= 6 {
+        80.0
+    } else {
+        100.0
     };
+    let total_hdr = match metric {
+        UsageMetric::Cost => "Total cost",
+        UsageMetric::Tokens => "Total tokens",
+    };
+    let secondary_hdr = match metric {
+        UsageMetric::Cost => "Tokens",
+        UsageMetric::Tokens => "Cost",
+    };
+
     let mut header_row = row()
+        .role("row")
         .w_full()
         .py(8.0)
         .px(8.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .center_y()
         .child(
-            el().grow(1.0).shrink().min_w(104.0).child(
+            el().role("columnheader").grow(1.0).shrink().min_w(104.0).child(
                 text(col_label)
-                    .font(tnum(11.5, 400.0, 15.0))
+                    .font(ui_font(12.0, 400.0, 16.0))
                     .color(theme.text_muted),
             ),
         );
 
-    for &provider in active_providers {
-        header_row = header_row.child(
-            row().w(provider_col_w).shrink().justify_end().child(
-                text(provider.label())
-                    .font(tnum(11.5, 400.0, 15.0))
-                    .color(theme.text_muted)
-                    .truncate(),
-            ),
-        );
+    if !compact_rows {
+        for &provider in active_providers {
+            header_row = header_row.child(
+                row()
+                    .role("columnheader")
+                    .w(provider_col_w)
+                    .shrink()
+                    .justify_end()
+                    .child(
+                        text(provider.label())
+                            .font(ui_font(12.0, 400.0, 16.0))
+                            .color(theme.text_muted)
+                            .truncate(),
+                    ),
+            );
+        }
     }
     header_row = header_row
         .child(
-            row().w(total_col_w).shrink().justify_end().child(
-                text("Total")
-                    .font(tnum(11.5, 400.0, 15.0))
-                    .color(theme.text_muted),
-            ),
+            row()
+                .role("columnheader")
+                .w(total_col_w)
+                .shrink()
+                .justify_end()
+                .child(
+                    text(total_hdr)
+                        .font(ui_font(12.0, 500.0, 16.0))
+                        .color(theme.text_muted),
+                ),
         )
         .child(
-            row().w(tokens_col_w).shrink().justify_end().child(
-                text("Tokens")
-                    .font(tnum(11.5, 400.0, 15.0))
-                    .color(theme.text_muted),
-            ),
+            row()
+                .role("columnheader")
+                .w(secondary_col_w)
+                .shrink()
+                .justify_end()
+                .child(
+                    text(secondary_hdr)
+                        .font(ui_font(12.0, 400.0, 16.0))
+                        .color(theme.text_muted),
+                ),
         );
 
-    let mut table = col().w_full().child(header_row);
+    let mut table = col()
+        .role("table")
+        .label(format!("Usage by {}", col_label.to_ascii_lowercase()))
+        .w_full()
+        .child(header_row);
     let include_year = state.view.window.since_day.get(..4) != state.view.window.until_day.get(..4);
 
-    let rows_data: Vec<(String, f64, u64, Vec<f64>)> =
+    let rows_data: Vec<(String, String, String, Vec<String>)> =
         if state.view.window.resolution == ChartResolution::Hour {
             state
                 .view
@@ -3030,14 +3656,24 @@ fn render_time_table(
                 .map(|h| {
                     let per_p = active_providers
                         .iter()
-                        .map(|p| h.by_provider.get(p).map_or(0.0, |v| v.cost_usd))
+                        .map(|p| match metric {
+                            UsageMetric::Cost => {
+                                format_usd(h.by_provider.get(p).map_or(0.0, |v| v.cost_usd))
+                            }
+                            UsageMetric::Tokens => {
+                                format_tokens(h.by_provider.get(p).map_or(0, |v| v.total_tokens))
+                            }
+                        })
                         .collect();
-                    (
-                        format_hour_short(h.hour_start_ms),
-                        h.cost_usd,
-                        h.total_tokens,
-                        per_p,
-                    )
+                    let (tot, sec) = match metric {
+                        UsageMetric::Cost => {
+                            (format_usd(h.cost_usd), format_tokens(h.total_tokens))
+                        }
+                        UsageMetric::Tokens => {
+                            (format_tokens(h.total_tokens), format_usd(h.cost_usd))
+                        }
+                    };
+                    (format_hour_short(h.hour_start_ms), tot, sec, per_p)
                 })
                 .collect()
         } else {
@@ -3050,7 +3686,14 @@ fn render_time_table(
                 .map(|d| {
                     let per_p = active_providers
                         .iter()
-                        .map(|p| d.by_provider.get(p).map_or(0.0, |v| v.cost_usd))
+                        .map(|p| match metric {
+                            UsageMetric::Cost => {
+                                format_usd(d.by_provider.get(p).map_or(0.0, |v| v.cost_usd))
+                            }
+                            UsageMetric::Tokens => {
+                                format_tokens(d.by_provider.get(p).map_or(0, |v| v.total_tokens))
+                            }
+                        })
                         .collect();
                     let label = match state.view.window.resolution {
                         ChartResolution::Hour | ChartResolution::Day => {
@@ -3061,7 +3704,15 @@ fn render_time_table(
                         }
                         ChartResolution::Month => format_month_short(&d.day),
                     };
-                    (label, d.cost_usd, d.total_tokens, per_p)
+                    let (tot, sec) = match metric {
+                        UsageMetric::Cost => {
+                            (format_usd(d.cost_usd), format_tokens(d.total_tokens))
+                        }
+                        UsageMetric::Tokens => {
+                            (format_tokens(d.total_tokens), format_usd(d.cost_usd))
+                        }
+                    };
+                    (label, tot, sec, per_p)
                 })
                 .collect()
         };
@@ -3069,54 +3720,116 @@ fn render_time_table(
     if rows_data.is_empty() {
         return table.child(
             row().w_full().py(28.0).center().child(
-                text("No activity in this window.")
-                    .font(tnum(13.0, 400.0, 18.0))
+                text("No activity in this window")
+                    .font(ui_font(13.0, 400.0, 18.0))
                     .color(theme.text_muted),
             ),
         );
     }
 
-    for (idx, (label, total_cost, total_toks, per_provider)) in rows_data.into_iter().enumerate() {
-        let mut r = row()
-            .key(format!("time-row-{idx}"))
-            .w_full()
-            .py(10.0)
-            .px(8.0)
-            .radius(4.0)
-            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
-            .center_y()
-            .hover(theme.row_hover)
-            .child(
-                el().grow(1.0)
-                    .shrink()
-                    .min_w(104.0)
-                    .child(text(label).font(tnum(13.0, 400.0, 18.0)).color(theme.text)),
-            );
-        for cost in per_provider {
-            r = r.child(
-                row().w(provider_col_w).shrink().justify_end().child(
-                    text(format_usd(cost))
-                        .font(tnum(13.0, 400.0, 18.0))
-                        .color(theme.text_muted),
-                ),
-            );
-        }
-        r = r
-            .child(
-                row().w(total_col_w).shrink().justify_end().child(
-                    text(format_usd(total_cost))
-                        .font(tnum(13.0, 500.0, 18.0))
+    for (idx, (label, total_str, sec_str, per_provider)) in rows_data.into_iter().enumerate() {
+        if compact_rows {
+            let mut day_cell = col()
+                .role("cell")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(label)
+                        .font(num_font(13.0, 500.0, 18.0))
                         .color(theme.text),
-                ),
-            )
-            .child(
-                row().w(tokens_col_w).shrink().justify_end().child(
-                    text(format_tokens(total_toks))
-                        .font(tnum(13.0, 400.0, 18.0))
-                        .color(theme.text_muted),
-                ),
-            );
-        table = table.child(r);
+                );
+            if !active_providers.is_empty() {
+                let mut prov_strip = row().w_full().flex_wrap().gaps(4.0, 12.0);
+                for (p_idx, val_str) in per_provider.into_iter().enumerate() {
+                    if let Some(&provider) = active_providers.get(p_idx) {
+                        prov_strip = prov_strip.child(
+                            row()
+                                .center_y()
+                                .gap(4.0)
+                                .child(
+                                    text(provider.label())
+                                        .font(ui_font(11.0, 400.0, 16.0))
+                                        .color(theme.text_faint),
+                                )
+                                .child(
+                                    text(val_str)
+                                        .font(num_font(11.0, 500.0, 16.0))
+                                        .color(theme.text_muted),
+                                ),
+                        );
+                    }
+                }
+                day_cell = day_cell.child(prov_strip);
+            }
+            let r = row()
+                .key(format!("time-row-{idx}"))
+                .role("row")
+                .w_full()
+                .py(8.0)
+                .px(8.0)
+                .gap(8.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+                .items_start()
+                .child(day_cell)
+                .child(
+                    row().role("cell").w(total_col_w).shrink().justify_end().child(
+                        text(total_str)
+                            .font(num_font(13.0, 500.0, 18.0))
+                            .color(theme.text),
+                    ),
+                )
+                .child(
+                    row().role("cell").w(secondary_col_w).shrink().justify_end().child(
+                        text(sec_str)
+                            .font(num_font(13.0, 400.0, 18.0))
+                            .color(theme.text_muted),
+                    ),
+                );
+            table = table.child(r);
+        } else {
+            let mut r = row()
+                .key(format!("time-row-{idx}"))
+                .role("row")
+                .w_full()
+                .h(36.0)
+                .px(8.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+                .center_y()
+                .child(
+                    el().role("cell")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(104.0)
+                        .child(text(label).font(num_font(13.0, 400.0, 18.0)).color(theme.text)),
+                );
+            for val_str in per_provider {
+                r = r.child(
+                    row().role("cell").w(provider_col_w).shrink().justify_end().child(
+                        text(val_str)
+                            .font(num_font(13.0, 400.0, 18.0))
+                            .color(theme.text_muted),
+                    ),
+                );
+            }
+            r = r
+                .child(
+                    row().role("cell").w(total_col_w).shrink().justify_end().child(
+                        text(total_str)
+                            .font(num_font(13.0, 500.0, 18.0))
+                            .color(theme.text),
+                    ),
+                )
+                .child(
+                    row().role("cell").w(secondary_col_w).shrink().justify_end().child(
+                        text(sec_str)
+                            .font(num_font(13.0, 400.0, 18.0))
+                            .color(theme.text_muted),
+                    ),
+                );
+            table = table.child(r);
+        }
     }
 
     table
@@ -3159,6 +3872,10 @@ pub fn scenes() -> &'static [SceneEntry] {
             s.project_picker.open();
             s.recompute();
         }),
+        ("demo-focus-provider", |s| {
+            s.load_demo();
+            s.focused_provider = Some(UsageProviderKind::Antigravity);
+        }),
         ("demo-rebuilding", |s| {
             s.load_demo();
             s.settings.window = WindowPreset::Year1;
@@ -3168,7 +3885,9 @@ pub fn scenes() -> &'static [SceneEntry] {
         }),
         ("demo-custom-range", |s| {
             s.load_demo();
-            s.custom_range_form.open_with("2026-06-01", "2026-11-20");
+            let since = s.view.window.since_day.clone();
+            let until = s.view.window.until_day.clone();
+            s.custom_range_form.open_with(&since, &until);
         }),
         ("demo-scanning", |s| {
             s.load_demo();
@@ -3191,6 +3910,7 @@ pub fn scenes() -> &'static [SceneEntry] {
                 index: 5,
                 local_x: 495.0,
                 local_y: 95.0,
+                keyboard: false,
             });
         }),
         ("demo-cumulative", |s| {
@@ -3204,6 +3924,7 @@ pub fn scenes() -> &'static [SceneEntry] {
                 index: 5,
                 local_x: 495.0,
                 local_y: 95.0,
+                keyboard: false,
             });
         }),
         ("demo-model", |s| {
@@ -3222,6 +3943,46 @@ pub fn scenes() -> &'static [SceneEntry] {
             s.load_demo();
             s.settings.theme = ThemePreset::Light;
         }),
+        ("demo-zoom-160", |s| {
+            s.load_demo();
+            s.settings.metric = UsageMetric::Cost;
+            s.settings.ui_scale = 1.60;
+        }),
+        ("demo-model-zoom-160", |s| {
+            s.load_demo();
+            s.settings.ui_scale = 1.60;
+            s.selected_model = Some((UsageProviderKind::Claude, "claude-opus-5-5".to_string()));
+        }),
+        ("demo-bar-stacked", |s| {
+            s.load_demo();
+            s.settings.metric = UsageMetric::Cost;
+            s.settings.chart_style = ChartStyle::Bar;
+            s.settings.chart_stacking = ChartStacking::Stacked;
+        }),
+        ("demo-bar-unstacked", |s| {
+            s.load_demo();
+            s.settings.metric = UsageMetric::Cost;
+            s.settings.chart_style = ChartStyle::Bar;
+            s.settings.chart_stacking = ChartStacking::Unstacked;
+        }),
+        ("demo-bar-hover", |s| {
+            s.load_demo();
+            s.settings.metric = UsageMetric::Cost;
+            s.settings.chart_style = ChartStyle::Bar;
+            s.settings.chart_stacking = ChartStacking::Stacked;
+            s.main_chart_hover = Some(ChartHover {
+                index: 5,
+                local_x: 520.0,
+                local_y: 80.0,
+                keyboard: false,
+            });
+        }),
+        ("demo-line-stacked", |s| {
+            s.load_demo();
+            s.settings.metric = UsageMetric::Cost;
+            s.settings.chart_style = ChartStyle::Line;
+            s.settings.chart_stacking = ChartStacking::Stacked;
+        }),
     ]
 }
 
@@ -3236,6 +3997,7 @@ mod tests {
             AppSettings::default(),
             None,
             Arc::new(Mutex::new(None)),
+            None,
             None,
             true,
         );
@@ -3272,6 +4034,7 @@ mod tests {
             None,
             Arc::new(Mutex::new(None)),
             None,
+            None,
             true,
         );
         app.is_scanning = true;
@@ -3300,6 +4063,7 @@ mod tests {
             AppSettings::default(),
             None,
             Arc::new(Mutex::new(None)),
+            None,
             None,
             true,
         );
@@ -3342,6 +4106,7 @@ mod tests {
             None,
             Arc::new(Mutex::new(None)),
             None,
+            None,
             true,
         );
         app.pending_query_gen = 5;
@@ -3365,6 +4130,7 @@ mod tests {
             AppSettings::default(),
             None,
             Arc::new(Mutex::new(None)),
+            None,
             None,
             true,
         );

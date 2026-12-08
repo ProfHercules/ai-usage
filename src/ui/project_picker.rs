@@ -9,8 +9,8 @@ use rune_kit::TextInput;
 use crate::usage::format::{format_tokens, format_usd};
 use crate::usage::types::{ProjectTotals, UNASSIGNED_PROJECT_KEY, UsageMetric};
 
-use super::icons::{CHECK_ICON, CLOSE_ICON, SEARCH_ICON, provider_icon_el};
-use super::theme::{UsageTheme, tnum};
+use super::icons::{CHECK_ICON, CLOSE_ICON, SEARCH_ICON};
+use super::theme::{UsageTheme, num_font, ui_font};
 
 #[derive(Default)]
 pub struct ProjectPickerState {
@@ -56,7 +56,6 @@ pub fn project_matches_query(project: &ProjectTotals, query: &str) -> bool {
         return true;
     }
 
-    // Multi-word queries match if every whitespace-separated term appears in name or path.
     let mut terms = q.split_whitespace();
     let first = terms.next();
     let second = terms.next();
@@ -85,10 +84,6 @@ fn resolve_project_label(key: &str, all_projects: &[ProjectTotals]) -> String {
         .to_string()
 }
 
-/// Formats the header breadcrumb trigger label for the current multi-project selection:
-/// - empty -> `"All projects"`
-/// - 1 selected -> `"wave-rewrite"`
-/// - K selected -> `"wave-rewrite +2"` (leading with the highest-ranked visible project)
 pub fn project_breadcrumb_label(
     selected: &BTreeSet<String>,
     all_projects: &[ProjectTotals],
@@ -113,57 +108,10 @@ pub fn project_breadcrumb_label(
     }
 }
 
-/// Compact USD formatter for narrow checklist badges (`$10.7K`, `$1.2M`, `$842.50`).
-fn format_compact_usd(value: f64) -> String {
-    if !value.is_finite() || value <= 0.0 {
-        return "$0.00".to_string();
-    }
-    if value >= 999_500.0 {
-        let scaled = value / 1_000_000.0;
-        let s = if scaled >= 100.0 {
-            format!("{scaled:.0}")
-        } else if scaled >= 10.0 {
-            format!("{scaled:.1}")
-        } else {
-            format!("{scaled:.2}")
-        };
-        let trimmed = if s.contains('.') {
-            s.trim_end_matches('0').trim_end_matches('.')
-        } else {
-            s.as_str()
-        };
-        format!("${trimmed}M")
-    } else if value >= 999.995 {
-        let scaled = value / 1_000.0;
-        let s = if scaled >= 100.0 {
-            format!("{scaled:.0}")
-        } else if scaled >= 10.0 {
-            format!("{scaled:.1}")
-        } else {
-            format!("{scaled:.2}")
-        };
-        let trimmed = if s.contains('.') {
-            s.trim_end_matches('0').trim_end_matches('.')
-        } else {
-            s.as_str()
-        };
-        format!("${trimmed}K")
-    } else {
-        format_usd(value)
-    }
-}
-
 fn checkmark_ink(bg: Color) -> Color {
-    let luma = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b;
-    if luma > 0.65 {
-        Color::BLACK
-    } else {
-        Color::WHITE
-    }
+    super::theme::accessible_ink_on(bg)
 }
 
-/// Builds the floating multi-select Project Picker popover and pushes its click-outside
-/// backdrop + anchored frosted-glass card into `layer`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_project_picker<S: 'static>(
     picker: &ProjectPickerState,
@@ -171,7 +119,8 @@ pub fn build_project_picker<S: 'static>(
     selected_projects: &BTreeSet<String>,
     metric: UsageMetric,
     anchor_key: &str,
-    antigravity_img: Option<&Image>,
+    viewport_size: (f32, f32),
+    _antigravity_img: Option<&Image>,
     theme: &UsageTheme,
     layer: &mut Vec<El>,
     get_picker: fn(&mut S) -> &mut ProjectPickerState,
@@ -185,18 +134,6 @@ pub fn build_project_picker<S: 'static>(
         return;
     }
 
-    // 1. Full-window transparent click-outside backdrop
-    let close_backdrop = on_close.clone();
-    layer.push(
-        el().key("project-picker-backdrop")
-            .role("none")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .on_background_press(move |s: &mut S| close_backdrop(s)),
-    );
-
-    // 2. Sort all projects by active metric descending (no 18-item cap)
     let mut sorted: Vec<&ProjectTotals> = all_projects.iter().collect();
     sorted.sort_by(|a, b| match metric {
         UsageMetric::Tokens => b
@@ -213,14 +150,6 @@ pub fn build_project_picker<S: 'static>(
             .then_with(|| a.project_key.cmp(&b.project_key)),
     });
 
-    let max_metric_val = sorted
-        .first()
-        .map(|p| match metric {
-            UsageMetric::Tokens => p.total_tokens as f64,
-            UsageMetric::Cost => p.cost_usd,
-        })
-        .unwrap_or(0.0);
-
     let query = picker.search.text.trim();
     let filtered: Vec<&ProjectTotals> = sorted
         .iter()
@@ -228,17 +157,16 @@ pub fn build_project_picker<S: 'static>(
         .filter(|p| project_matches_query(p, query))
         .collect();
 
-    // 3. Header + Search bar
     let close_esc = on_close.clone();
     let mut search_input_builder = TextInput::new(&picker.search)
-        .placeholder("Filter projects…")
-        .label("Filter projects")
+        .placeholder("Search projects")
+        .label("Search projects")
         .leading_icon(&SEARCH_ICON)
-        .leading_icon_size(13.5)
+        .leading_icon_size(14.0)
         .plain()
         .width(None)
-        .height(30.0)
-        .text_style(tnum(12.5, 400.0, 16.0))
+        .height(32.0)
+        .text_style(ui_font(13.0, 400.0, 18.0))
         .on_edit(move |s: &mut S| &mut get_picker(s).search)
         .on_key(move |s: &mut S, ev, _| {
             if ev.key == Key::Escape {
@@ -253,20 +181,24 @@ pub fn build_project_picker<S: 'static>(
         search_input_builder = search_input_builder.trailing(
             row()
                 .key("project-picker-search-clear")
-                .size(18.0, 18.0)
+                .role("button")
+                .label("Clear search")
+                .focusable(true)
+                .size(20.0, 20.0)
                 .center()
                 .radius(4.0)
                 .hover(theme.row_hover)
                 .on_press(move |s: &mut S| {
                     get_picker(s).search = TextEdit::new("");
                 })
-                .child(icon(&CLOSE_ICON, 10.5).color(theme.text_muted)),
+                .child(icon(&CLOSE_ICON, 12.0).color(theme.text_muted)),
         );
     }
 
     let search_input = search_input_builder
         .build(&theme.kit)
-        .key("project-picker-search-input");
+        .key("project-picker-search-input")
+        .autofocus();
 
     let search_box = row()
         .key("project-picker-search")
@@ -278,9 +210,9 @@ pub fn build_project_picker<S: 'static>(
         .border(
             1.0,
             if picker.search.focused {
-                theme.accent.alpha(0.65)
+                theme.accent
             } else {
-                theme.border_subtle
+                theme.control_border
             },
         )
         .child(el().grow(1.0).shrink().min_w(0.0).child(search_input));
@@ -288,15 +220,14 @@ pub fn build_project_picker<S: 'static>(
     let search_header = col()
         .key("project-picker-header")
         .w_full()
-        .px(10.0)
-        .pt(10.0)
+        .px(12.0)
+        .pt(12.0)
         .pb(8.0)
         .child(search_box);
 
-    // 4. Smart Action Strip
     let summary_el = if selected_projects.is_empty() {
-        text(format!("All projects ({})", all_projects.len()))
-            .font(tnum(11.5, 500.0, 15.0))
+        text(format!("Showing all {} projects", all_projects.len()))
+            .font(ui_font(12.0, 400.0, 16.0))
             .color(theme.text_muted)
             .truncate()
     } else {
@@ -317,16 +248,25 @@ pub fn build_project_picker<S: 'static>(
             .gap(6.0)
             .shrink()
             .min_w(0.0)
-            .child(el().size(6.0, 6.0).radius(3.0).fill(theme.accent))
             .child(
-                text(format!("{} selected · {sum_str}", selected_projects.len()))
-                    .font(tnum(11.5, 500.0, 15.0))
-                    .color(theme.text)
+                text(format!("{} selected", selected_projects.len()))
+                    .font(ui_font(12.0, 500.0, 16.0))
+                    .color(theme.text),
+            )
+            .child(
+                text("·")
+                    .font(ui_font(12.0, 400.0, 16.0))
+                    .color(theme.text_muted),
+            )
+            .child(
+                text(sum_str)
+                    .font(num_font(12.0, 400.0, 16.0))
+                    .color(theme.text_muted)
                     .truncate(),
             )
     };
 
-    let mut action_pills = row().center_y().gap(6.0);
+    let mut action_pills = row().center_y().gap(8.0);
     if !query.is_empty() && !filtered.is_empty() {
         let match_count = filtered.len();
         let matching_keys: Vec<String> = filtered.iter().map(|p| p.project_key.clone()).collect();
@@ -334,26 +274,20 @@ pub fn build_project_picker<S: 'static>(
         action_pills = action_pills.child(
             row()
                 .key("project-picker-select-matches")
-                .h(21.0)
+                .role("button")
+                .label(format!("Include {match_count} matching projects"))
+                .focusable(true)
+                .h(24.0)
                 .px(8.0)
                 .center()
                 .radius(6.0)
-                .fill(
-                    theme
-                        .accent
-                        .alpha(if all_matched_selected { 0.09 } else { 0.18 }),
-                )
-                .border(
-                    1.0,
-                    theme
-                        .accent
-                        .alpha(if all_matched_selected { 0.22 } else { 0.45 }),
-                )
-                .hover(theme.accent.alpha(0.28))
+                .fill(theme.seg_track)
+                .border(1.0, theme.border)
+                .hover(theme.row_hover)
                 .on_press(move |s: &mut S| on_select_many(s, matching_keys.clone()))
                 .child(
-                    text(format!("Select {match_count}"))
-                        .font(tnum(11.0, 500.0, 13.0))
+                    text(format!("Include {match_count}"))
+                        .font(ui_font(12.0, 500.0, 16.0))
                         .color(if all_matched_selected {
                             theme.text_muted
                         } else {
@@ -367,18 +301,21 @@ pub fn build_project_picker<S: 'static>(
         action_pills = action_pills.child(
             row()
                 .key("project-picker-clear")
-                .h(21.0)
+                .role("button")
+                .label("Show all projects")
+                .focusable(true)
+                .h(24.0)
                 .px(8.0)
                 .center()
                 .radius(6.0)
                 .fill(theme.seg_track)
-                .border(1.0, theme.border_subtle)
+                .border(1.0, theme.border)
                 .hover(theme.row_hover)
                 .on_press(move |s: &mut S| on_clear(s))
                 .child(
-                    text("Clear")
-                        .font(tnum(11.0, 500.0, 13.0))
-                        .color(theme.text_muted),
+                    text("Show all")
+                        .font(ui_font(12.0, 500.0, 16.0))
+                        .color(theme.text),
                 ),
         );
     }
@@ -387,7 +324,7 @@ pub fn build_project_picker<S: 'static>(
         .key("project-picker-actions")
         .w_full()
         .px(12.0)
-        .py(7.0)
+        .py(8.0)
         .justify_between()
         .center_y()
         .gap(8.0)
@@ -395,21 +332,26 @@ pub fn build_project_picker<S: 'static>(
         .child(el().grow(1.0).shrink().min_w(0.0).child(summary_el))
         .child(action_pills);
 
-    // 5. Scrollable Checklist (all matching projects, no 18-item cap)
-    let mut rows_col = col().w_full().padding(6.0).gap(2.0);
+    let mut name_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for p in &filtered {
+        *name_counts.entry(p.display_name.as_str()).or_insert(0) += 1;
+    }
+
+    let show_only_col = all_projects.len() > 1;
+    let mut rows_col = col().w_full().padding(8.0).gap(2.0);
     if all_projects.is_empty() {
         rows_col = rows_col.child(
-            row().w_full().py(28.0).center().child(
+            row().w_full().py(24.0).center().child(
                 text("No projects in this time range")
-                    .font(tnum(12.0, 400.0, 16.0))
+                    .font(ui_font(13.0, 400.0, 18.0))
                     .color(theme.text_muted),
             ),
         );
     } else if filtered.is_empty() {
         rows_col = rows_col.child(
-            row().w_full().py(28.0).px(12.0).center().child(
+            row().w_full().py(24.0).px(12.0).center().child(
                 text(format!("No projects matching \"{query}\""))
-                    .font(tnum(12.0, 400.0, 16.0))
+                    .font(ui_font(13.0, 400.0, 18.0))
                     .color(theme.text_muted)
                     .truncate(),
             ),
@@ -418,150 +360,139 @@ pub fn build_project_picker<S: 'static>(
         for proj in &filtered {
             let is_selected = selected_projects.contains(&proj.project_key);
             let is_solo_selected = is_selected && selected_projects.len() == 1;
-            let dom_color = proj
-                .providers
-                .first()
-                .map(|&p| theme.provider_color(p))
-                .unwrap_or(theme.accent);
-            let metric_val = match metric {
-                UsageMetric::Tokens => proj.total_tokens as f64,
-                UsageMetric::Cost => proj.cost_usd,
-            };
-            let spark_frac = if max_metric_val > 0.0 && metric_val > 0.0 {
-                (metric_val / max_metric_val).clamp(0.03, 1.0) as f32
+            let has_name_collision = name_counts
+                .get(proj.display_name.as_str())
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let a11y_label = if has_name_collision
+                && let Some(ref path) = proj.display_path
+            {
+                format!("{} ({path})", proj.display_name)
             } else {
-                0.0
+                proj.display_name.clone()
             };
 
             let checkbox = if is_selected {
-                el().size(15.0, 15.0)
+                el().size(16.0, 16.0)
                     .radius(4.0)
                     .center()
-                    .fill(dom_color)
-                    .child(icon(&CHECK_ICON, 10.5).color(checkmark_ink(dom_color)))
+                    .fill(theme.accent)
+                    .child(icon(&CHECK_ICON, 12.0).color(checkmark_ink(theme.accent)))
             } else {
-                el().size(15.0, 15.0)
+                el().size(16.0, 16.0)
                     .radius(4.0)
                     .fill(Color::TRANSPARENT)
-                    .border(1.25, theme.border)
+                    .border(1.5, theme.control_border)
             };
-
-            let mut title_row = row().w_full().center_y().gap(5.0).child(
-                text(proj.display_name.clone())
-                    .font(tnum(12.5, if is_selected { 600.0 } else { 500.0 }, 16.0))
-                    .color(theme.text)
-                    .truncate()
-                    .shrink(),
-            );
-            for &prov in proj.providers.iter().take(2) {
-                title_row = title_row.child(provider_icon_el(
-                    prov,
-                    11.0,
-                    theme.text_muted,
-                    antigravity_img,
-                ));
-            }
 
             let mut info_col = col()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .gap(3.0)
-                .child(title_row);
+                .gap(2.0)
+                .child(
+                    text(proj.display_name.clone())
+                        .font(ui_font(13.0, 500.0, 18.0))
+                        .color(theme.text)
+                        .truncate(),
+                );
 
             if let Some(ref path) = proj.display_path {
                 info_col = info_col.child(
                     text(path.clone())
-                        .font(tnum(10.5, 400.0, 13.0))
+                        .font(ui_font(12.0, 400.0, 16.0))
                         .color(theme.text_faint)
                         .truncate(),
                 );
             }
 
-            let mut spark_track = el().w_full().h(2.0).radius(1.0).fill(theme.border_subtle);
-            if spark_frac > 0.0 {
-                spark_track = spark_track.child(
-                    el().w_frac(spark_frac)
-                        .h(2.0)
-                        .radius(1.0)
-                        .fill(dom_color.alpha(if is_selected { 0.95 } else { 0.72 })),
-                );
-            }
-            info_col = info_col.child(spark_track);
-
             let badge_text = match metric {
                 UsageMetric::Tokens => format_tokens(proj.total_tokens),
-                UsageMetric::Cost => format_compact_usd(proj.cost_usd),
+                UsageMetric::Cost => format_usd(proj.cost_usd),
             };
 
-            let solo_fn = on_solo.clone();
-            let pk_solo = proj.project_key.clone();
-            let only_btn = row()
-                .key(format!("project-only-{}", proj.project_key))
-                .h(20.0)
-                .px(6.0)
-                .center()
-                .radius(5.0)
-                .fill(theme.seg_track)
-                .border(1.0, theme.border_subtle)
-                .hover(theme.seg_active)
-                .hover_alone()
-                .group_opacity(if is_solo_selected { 0.45 } else { 0.72 }, 1.0)
-                .on_press(move |s: &mut S| solo_fn(s, pk_solo.clone()))
-                .child(
-                    text("Only")
-                        .font(tnum(10.5, 500.0, 12.0))
-                        .color(theme.text_muted),
-                );
-
-            let right_group = row()
+            let toggle_fn = on_toggle.clone();
+            let pk_toggle = proj.project_key.clone();
+            let checkbox_btn = row()
+                .key(format!("project-check-{}", proj.project_key))
+                .role("checkbox")
+                .label(a11y_label.clone())
+                .checked(is_selected)
+                .focusable(true)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .py(8.0)
+                .pl(8.0)
+                .pr(if show_only_col { 8.0 } else { 10.0 })
+                .gap(12.0)
                 .center_y()
-                .gap(6.0)
+                .radius(6.0)
+                .on_press(move |s: &mut S| toggle_fn(s, pk_toggle.clone()))
+                .child(checkbox)
+                .child(info_col)
                 .child(
                     text(badge_text)
-                        .font(tnum(11.5, 500.0, 15.0))
+                        .font(num_font(12.0, 500.0, 16.0))
                         .color(if is_selected {
                             theme.text
                         } else {
                             theme.text_muted
                         }),
-                )
-                .child(only_btn);
+                );
 
-            let toggle_fn = on_toggle.clone();
-            let pk_toggle = proj.project_key.clone();
             let mut item_row = row()
                 .key(format!("project-row-{}", proj.project_key))
                 .w_full()
-                .px(8.0)
-                .py(7.0)
-                .gap(9.0)
+                .pr(if show_only_col { 6.0 } else { 0.0 })
                 .center_y()
                 .radius(8.0)
-                .hover_group()
                 .hover(theme.row_hover)
-                .on_press(move |s: &mut S| toggle_fn(s, pk_toggle.clone()))
-                .child(checkbox)
-                .child(info_col)
-                .child(right_group);
+                .child(checkbox_btn);
+
+            if show_only_col {
+                if !is_solo_selected {
+                    let solo_fn = on_solo.clone();
+                    let pk_solo = proj.project_key.clone();
+                    let only_btn = row()
+                        .key(format!("project-only-{}", proj.project_key))
+                        .role("button")
+                        .label(format!("Show only {a11y_label}"))
+                        .focusable(true)
+                        .w(40.0)
+                        .h(24.0)
+                        .center()
+                        .radius(6.0)
+                        .hover(theme.seg_active)
+                        .on_press(move |s: &mut S| solo_fn(s, pk_solo.clone()))
+                        .child(
+                            text("Only")
+                                .font(ui_font(11.0, 500.0, 14.0))
+                                .color(theme.text_faint),
+                        );
+                    item_row = item_row.child(only_btn);
+                } else {
+                    item_row = item_row.child(el().w(40.0));
+                }
+            }
 
             if is_selected {
-                item_row = item_row
-                    .fill(dom_color.alpha(if theme.is_dark { 0.12 } else { 0.09 }))
-                    .border(
-                        1.0,
-                        dom_color.alpha(if theme.is_dark { 0.26 } else { 0.22 }),
-                    );
+                item_row = item_row.fill(theme.row_selected);
             }
 
             rows_col = rows_col.child(item_row);
         }
     }
 
+    let (win_w, win_h) = viewport_size;
+    let picker_w = 368.0_f32.min((win_w - 24.0).max(260.0));
+    let list_max_h = (win_h - 180.0).clamp(110.0, 360.0);
+
     let scroll_viewport = col()
         .key("project-picker-scroll")
         .w_full()
-        .max_h(360.0)
+        .max_h(list_max_h)
         .min_h(0.0)
         .shrink()
         .scroll(ScrollSpec {
@@ -577,37 +508,34 @@ pub fn build_project_picker<S: 'static>(
         .shrink()
         .min_h(0.0);
 
-    // 6. Floating frosted-glass popover card anchored crisply below `anchor_key`
-    let popover_card = col()
+    let close_modal = on_close;
+    let mut popover_card = col()
         .key("project-picker-popover")
         .role("dialog")
         .label("Filter by project")
-        .w(372.0)
+        .modal(true, move |s: &mut S| close_modal(s))
+        .focus_return(anchor_key)
+        .w(picker_w)
         .min_h(0.0)
         .radius(12.0)
         .continuous_corners()
-        .backdrop_blur(14.0)
-        .fill(theme.surface_tooltip)
+        .fill(theme.surface)
         .border(1.0, theme.border)
-        .box_shadow(Shadow {
-            y: 12.0,
-            blur: 32.0,
-            spread: -4.0,
-            color: Color::BLACK.alpha(if theme.is_dark { 0.48 } else { 0.16 }),
-            ..Default::default()
-        })
-        .box_shadow(Shadow {
-            y: 2.0,
-            blur: 8.0,
-            color: Color::BLACK.alpha(if theme.is_dark { 0.28 } else { 0.08 }),
-            ..Default::default()
-        })
         .on_background_press(|_: &mut S| {})
-        .anchored_fit(anchor_key, Side::Bottom, Align::Start, 6.0)
+        .anchored_fit(anchor_key, Side::Bottom, Align::Start, 8.0)
         .anchored_round()
         .child(search_header)
         .child(action_strip)
         .child(list_area);
+
+    if !theme.is_dark {
+        popover_card = popover_card.box_shadow(Shadow {
+            y: 8.0,
+            blur: 24.0,
+            color: Color::BLACK.alpha(0.08),
+            ..Default::default()
+        });
+    }
 
     layer.push(popover_card);
 }
@@ -677,7 +605,6 @@ mod tests {
             "wave-rewrite +2"
         );
 
-        // Fallback when selected project isn't in current window's `all_projects`
         let unassigned: BTreeSet<String> =
             [UNASSIGNED_PROJECT_KEY.to_string()].into_iter().collect();
         assert_eq!(
@@ -729,12 +656,10 @@ mod tests {
         assert!(project_matches_query(&re_wave, "WaVe"));
         assert!(!project_matches_query(&billing, "wave"));
 
-        // Matches against display_path
         assert!(project_matches_query(&re_wave, "labs"));
         assert!(project_matches_query(&billing, "~/WORK/billing"));
         assert!(!project_matches_query(&wave, "labs"));
 
-        // Multi-term query across path and name
         assert!(project_matches_query(&re_wave, "labs wave"));
         assert!(!project_matches_query(&wave, "labs wave"));
     }
@@ -749,23 +674,5 @@ mod tests {
         picker.close();
         assert!(!picker.open);
         assert!(picker.search.text.is_empty());
-    }
-
-    #[test]
-    fn compact_usd_formats_cleanly() {
-        assert_eq!(format_compact_usd(0.0), "$0.00");
-        assert_eq!(format_compact_usd(42.5), "$42.50");
-        assert_eq!(format_compact_usd(999.99), "$999.99");
-        assert_eq!(format_compact_usd(999.995), "$1K");
-        assert_eq!(format_compact_usd(999.999), "$1K");
-        assert_eq!(format_compact_usd(1_250.0), "$1.25K");
-        assert_eq!(format_compact_usd(10_700.0), "$10.7K");
-        assert_eq!(format_compact_usd(100_000.0), "$100K");
-        assert_eq!(format_compact_usd(120_000.0), "$120K");
-        assert_eq!(format_compact_usd(999_499.0), "$999K");
-        assert_eq!(format_compact_usd(999_500.0), "$1M");
-        assert_eq!(format_compact_usd(999_999.0), "$1M");
-        assert_eq!(format_compact_usd(1_500_000.0), "$1.5M");
-        assert_eq!(format_compact_usd(100_000_000.0), "$100M");
     }
 }

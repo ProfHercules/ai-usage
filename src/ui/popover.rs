@@ -3,8 +3,7 @@ use std::time::Duration;
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use rune::{
-    Color, Cx, El, Image, ImageCache, Key, KeyEvent, SystemMaterial, Tx, Waker, col, el, icon, row,
-    text,
+    Cx, El, Image, ImageCache, Key, KeyEvent, SystemMaterial, Tx, Waker, col, el, icon, row, text,
 };
 use rune_kit::{Menu, MenuItem};
 
@@ -19,19 +18,21 @@ use crate::usage::project::ProjectRootResolver;
 use crate::usage::scanner::{compute_view_data, hours_for_window, periods_for_window};
 use crate::usage::settings::{AutoRefreshInterval, ThemePreset, TrayDisplayMode};
 use crate::usage::types::{
-    ChartMode, ChartResolution, MergedUsage, UsageMetric, UsageProviderKind, UsageWindow,
-    WindowPreset,
+    ChartMode, ChartStacking, ChartStyle, MergedUsage, UsageMetric, UsageProviderKind,
+    UsageWindow, WindowPreset,
 };
 
-use super::chart::{ChartHover, ChartPeriods, ChartProps, render_provider_chart};
+use super::chart::{
+    ChartHover, ChartPeriods, ChartProps, render_provider_chart, render_series_swatch,
+};
 use super::glass::GlassPalette;
 use super::icons::{
     ANTIGRAVITY_PNG_BYTES, EXPAND_APP_ICON, MORE_HORIZONTAL_ICON, REFRESH_ICON, provider_icon_el,
 };
-use super::theme::{UsageTheme, tnum};
+use super::theme::{UsageTheme, num_font, render_keycap, ui_font};
 
-pub const POPOVER_WIDTH: f32 = 396.0;
-pub const POPOVER_INITIAL_HEIGHT: f32 = 530.0;
+pub const POPOVER_WIDTH: f32 = 392.0;
+pub const POPOVER_INITIAL_HEIGHT: f32 = 576.0;
 
 const POPOVER_WINDOW_PRESETS: [WindowPreset; 5] = [
     WindowPreset::Past24h,
@@ -43,8 +44,11 @@ const POPOVER_WINDOW_PRESETS: [WindowPreset; 5] = [
 
 #[derive(Clone)]
 pub struct PopoverSnapshot {
+    pub theme: ThemePreset,
     pub metric: UsageMetric,
     pub chart_mode: ChartMode,
+    pub chart_style: ChartStyle,
+    pub chart_stacking: ChartStacking,
     pub window: UsageWindow,
     pub periods: Vec<String>,
     pub hours: Vec<i64>,
@@ -72,8 +76,11 @@ impl Default for PopoverSnapshot {
         let periods = periods_for_window(&window);
         let hours = hours_for_window(&window);
         Self {
+            theme: ThemePreset::System,
             metric: UsageMetric::Tokens,
             chart_mode: ChartMode::Periodic,
+            chart_style: ChartStyle::default(),
+            chart_stacking: ChartStacking::default(),
             window,
             periods,
             hours,
@@ -186,6 +193,10 @@ impl PopoverState {
                 state.menu_open = false;
                 return true;
             }
+            if state.hover.is_some() {
+                state.hover = None;
+                return true;
+            }
             state.dispatch(TrayCommand::HidePopover);
             return true;
         }
@@ -193,13 +204,20 @@ impl PopoverState {
             state.dispatch(TrayCommand::Quit);
             return true;
         }
-        if ev.is_command('o') || ev.key == Key::Enter {
+        if ev.is_command(',') {
+            state.dispatch(TrayCommand::OpenSettings);
+            return true;
+        }
+        if ev.is_command('o') {
             state.dispatch(TrayCommand::ShowWindow);
             return true;
         }
         if ev.is_command('r') {
             state.dispatch(TrayCommand::Refresh);
             return true;
+        }
+        if state.menu_open {
+            return false;
         }
         if !ev.mods.cmd
             && !ev.mods.ctrl
@@ -258,7 +276,10 @@ impl PopoverState {
     fn dispatch(&mut self, cmd: TrayCommand) {
         if matches!(
             cmd,
-            TrayCommand::ShowWindow | TrayCommand::HidePopover | TrayCommand::Quit
+            TrayCommand::ShowWindow
+                | TrayCommand::OpenSettings
+                | TrayCommand::HidePopover
+                | TrayCommand::Quit
         ) {
             self.menu_open = false;
             self.hover = None;
@@ -270,6 +291,8 @@ impl PopoverState {
             match cmd {
                 TrayCommand::SetMetric(m) => self.data.metric = m,
                 TrayCommand::SetChartMode(cm) => self.data.chart_mode = cm,
+                TrayCommand::SetChartStyle(cs) => self.data.chart_style = cs,
+                TrayCommand::SetChartStacking(st) => self.data.chart_stacking = st,
                 TrayCommand::SetAutoRefresh(iv) => self.data.auto_refresh = iv,
                 TrayCommand::SetTrayDisplay(td) => self.data.tray_display = td,
                 TrayCommand::SetMenuBarOnly(v) => self.data.menu_bar_only = v,
@@ -313,8 +336,11 @@ impl PopoverState {
         self.appearance_override = Some(theme != ThemePreset::Light);
         self.contrast_override = Some(false);
         self.data = PopoverSnapshot {
+            theme,
             metric,
             chart_mode: ChartMode::Periodic,
+            chart_style: ChartStyle::Line,
+            chart_stacking: ChartStacking::Unstacked,
             window: view.window,
             periods: view.periods,
             hours: view.hours,
@@ -341,12 +367,15 @@ pub fn format_freshness_label(
     last_refreshed_at_ms: Option<i64>,
     now_ms: i64,
     is_scanning: bool,
-    auto_refresh: AutoRefreshInterval,
+    is_computing: bool,
 ) -> String {
     if is_scanning {
         return "Refreshing usage…".to_string();
     }
-    let ago = match last_refreshed_at_ms {
+    if is_computing {
+        return "Updating…".to_string();
+    }
+    match last_refreshed_at_ms {
         None => "Waiting for first scan".to_string(),
         Some(ts) => {
             let elapsed_s = ((now_ms - ts).max(0)) / 1000;
@@ -358,43 +387,29 @@ pub fn format_freshness_label(
                 format!("Updated {}h ago", elapsed_s / 3600)
             }
         }
-    };
-    match auto_refresh {
-        AutoRefreshInterval::Off => format!("{ago} · Manual"),
-        interval => format!("{ago} · Auto {}", interval.short_label()),
     }
 }
 
 fn active_window_heading(window: &UsageWindow) -> String {
     match window.preset {
-        WindowPreset::Past24h => "PAST 24 HOURS".to_string(),
-        WindowPreset::Days7 => "LAST 7 DAYS".to_string(),
-        WindowPreset::Days30 => "LAST 30 DAYS".to_string(),
-        WindowPreset::Days90 => "LAST 90 DAYS".to_string(),
-        WindowPreset::Months6 => "LAST 6 MONTHS".to_string(),
-        WindowPreset::Year1 => "LAST YEAR".to_string(),
-        WindowPreset::AllTime => "ALL TIME".to_string(),
-        WindowPreset::Custom => window_range_label(window).to_ascii_uppercase(),
+        WindowPreset::Past24h => "Past 24 hours".to_string(),
+        WindowPreset::Days7 => "Last 7 days".to_string(),
+        WindowPreset::Days30 => "Last 30 days".to_string(),
+        WindowPreset::Days90 => "Last 90 days".to_string(),
+        WindowPreset::Months6 => "Last 6 months".to_string(),
+        WindowPreset::Year1 => "Last year".to_string(),
+        WindowPreset::AllTime => "All time".to_string(),
+        WindowPreset::Custom => window_range_label(window),
     }
-}
-
-fn glass_platter_col(key: &str, glass: &GlassPalette) -> El {
-    let border_w = if glass.increased_contrast { 1.25 } else { 1.0 };
-    col()
-        .key(key)
-        .w_full()
-        .radius(12.0)
-        .continuous_corners()
-        .fill(glass.platter_fill)
-        .gradient(glass.platter_sheen, Color::TRANSPARENT)
-        .border_gradient(border_w, glass.platter_rim_top, glass.platter_rim_bottom)
 }
 
 pub fn popover_view(state: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
     let data = &state.data;
-    let dark = state
-        .appearance_override
-        .unwrap_or_else(|| cx.system_dark());
+    let dark = state.appearance_override.unwrap_or_else(|| match data.theme {
+        ThemePreset::System => cx.system_dark(),
+        ThemePreset::Light => false,
+        ThemePreset::Dark | ThemePreset::IrisDark | ThemePreset::T3ChatDark => true,
+    });
     let increased_contrast = state
         .contrast_override
         .unwrap_or_else(|| cx.system_increased_contrast());
@@ -407,28 +422,17 @@ pub fn popover_view(state: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
     let plot_w = cx
         .layout_size("popover-chart-plot")
         .map(|s| s[0])
-        .unwrap_or(314.0);
+        .unwrap_or(316.0);
 
     let mut layer: Vec<El> = Vec::new();
 
     let header = render_popover_header(state, &glass, &theme, &mut layer);
     let hero = render_popover_hero(data, &glass);
-    let chart_card = render_popover_chart_card(state, &glass, &theme, plot_w);
+    let chart_section = render_popover_chart(state, &glass, &theme, plot_w);
     let providers_section = render_popover_providers(state, &glass);
-    let footer = render_popover_footer(data, &glass);
+    let footer = render_popover_footer(data, &glass, &theme);
 
-    let mut body = col()
-        .w_full()
-        .px(14.0)
-        .pb(10.0)
-        .gap(9.0)
-        .opacity(if data.is_computing { 0.72 } else { 1.0 })
-        .child(hero)
-        .child(chart_card);
-
-    if let Some(providers_el) = providers_section {
-        body = body.child(providers_el);
-    }
+    let divider = || el().w_full().h(1.0).fill(glass.separator);
 
     let card_border_w = if glass.increased_contrast { 1.25 } else { 1.0 };
     let mut card = col()
@@ -438,15 +442,18 @@ pub fn popover_view(state: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
         .continuous_corners()
         .clip_rounded(16.0)
         .fill(glass.frost_veil)
-        .gradient(glass.top_sheen, Color::TRANSPARENT)
-        .border_gradient(card_border_w, glass.rim_top, glass.rim_bottom)
+        .border(card_border_w, glass.rim_top)
         .child(header)
-        .child(body)
-        .child(footer);
+        .child(divider())
+        .child(hero)
+        .child(divider())
+        .child(chart_section);
 
-    if state.menu_open {
-        card = card.min_h(530.0);
+    if let Some(providers_el) = providers_section {
+        card = card.child(divider()).child(providers_el);
     }
+
+    card = card.child(divider()).child(footer);
 
     el().key("popover-root")
         .w(POPOVER_WIDTH)
@@ -454,6 +461,11 @@ pub fn popover_view(state: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
         .continuous_corners()
         .system_material(SystemMaterial::Glass)
         .fill(glass.headless_backdrop)
+        .on_background_press(|s: &mut PopoverState| {
+            if s.hover.is_some_and(|h| h.keyboard) {
+                s.hover = None;
+            }
+        })
         .child(card)
         .children(layer)
 }
@@ -465,7 +477,7 @@ fn render_popover_header(
     layer: &mut Vec<El>,
 ) -> El {
     let data = &state.data;
-    let status_dot_color: Color = if data.is_scanning {
+    let status_dot_color = if data.is_scanning || data.is_computing {
         glass.status_scanning
     } else if data.auto_refresh != AutoRefreshInterval::Off {
         glass.status_live
@@ -477,12 +489,14 @@ fn render_popover_header(
         data.last_refreshed_at_ms,
         state.now_ms,
         data.is_scanning,
-        data.auto_refresh,
+        data.is_computing,
     );
 
-    let mut title_row = row().center_y().gap(6.0).child(
+    let mut title_row = row().center_y().gap(8.0).child(
         text("AI Usage")
-            .font(tnum(14.0, 620.0, 17.5))
+            .role("heading")
+            .level(1)
+            .font(ui_font(14.0, 500.0, 20.0))
             .color(glass.label),
     );
 
@@ -491,17 +505,16 @@ fn render_popover_header(
     {
         title_row = title_row.child(
             row()
-                .h(18.0)
-                .px(6.5)
-                .max_w(134.0)
+                .h(20.0)
+                .px(8.0)
+                .max_w(136.0)
                 .center_y()
-                .radius(5.5)
-                .continuous_corners()
+                .radius(6.0)
                 .fill(glass.seg_track)
                 .border(1.0, glass.seg_track_border)
                 .child(
                     text(filter.clone())
-                        .font(tnum(10.0, 500.0, 12.0))
+                        .font(ui_font(11.0, 500.0, 14.0))
                         .color(glass.secondary_label)
                         .truncate(),
                 ),
@@ -516,12 +529,13 @@ fn render_popover_header(
         .child(title_row)
         .child(
             row()
+                .role("status")
                 .center_y()
-                .gap(5.0)
+                .gap(6.0)
                 .child(el().size(6.0, 6.0).radius(3.0).fill(status_dot_color))
                 .child(
                     text(freshness)
-                        .font(tnum(10.5, 450.0, 13.0))
+                        .font(ui_font(12.0, 400.0, 16.0))
                         .color(glass.tertiary_label)
                         .truncate(),
                 ),
@@ -529,12 +543,14 @@ fn render_popover_header(
 
     let metric_seg = render_glass_segmented(
         "pop-metric",
+        "Metric",
         &["Cost", "Tokens"],
         match data.metric {
             UsageMetric::Cost => 0,
             UsageMetric::Tokens => 1,
         },
         8.0,
+        false,
         glass,
         |s: &mut PopoverState, idx| {
             s.dispatch(TrayCommand::SetMetric(if idx == 0 {
@@ -549,23 +565,27 @@ fn render_popover_header(
         .key("pop-refresh-btn")
         .role("button")
         .label("Refresh usage")
-        .size(26.0, 26.0)
+        .help("Refresh usage (⌘R)")
+        .shortcut_hint("⌘R")
+        .focusable(true)
+        .size(28.0, 28.0)
         .center()
-        .radius(7.0)
-        .continuous_corners()
+        .radius(6.0)
         .hover(glass.control_hover)
-        .opacity(if data.is_scanning { 0.48 } else { 1.0 })
+        .opacity(if data.is_scanning { 0.45 } else { 1.0 })
         .on_press(|s: &mut PopoverState| s.dispatch(TrayCommand::Refresh))
-        .child(icon(&REFRESH_ICON, 13.0).color(glass.secondary_label));
+        .child(icon(&REFRESH_ICON, 14.0).color(glass.secondary_label));
 
     let mut menu_trigger = row()
         .key("pop-menu-trigger")
         .role("button")
         .label("More options")
-        .size(26.0, 26.0)
+        .help("More options")
+        .expanded(state.menu_open)
+        .focusable(true)
+        .size(28.0, 28.0)
         .center()
-        .radius(7.0)
-        .continuous_corners()
+        .radius(6.0)
         .hover(glass.control_hover)
         .on_press(|s: &mut PopoverState| {
             s.menu_open = !s.menu_open;
@@ -579,61 +599,27 @@ fn render_popover_header(
 
     let mut menu = Menu::new("pop-actions-menu")
         .trigger(menu_trigger)
-        .min_width(220.0)
+        .min_width(184.0)
         .open(state.menu_open)
-        .on_close(|s: &mut PopoverState| s.menu_open = false)
-        .item(
-            MenuItem::new("Show Full App")
-                .icon(&EXPAND_APP_ICON)
-                .badge("⌘O")
-                .on_select(|s: &mut PopoverState| s.dispatch(TrayCommand::ShowWindow)),
-        );
+        .on_close(|s: &mut PopoverState| s.menu_open = false);
 
     if data.window_visible {
         menu = menu.item(
-            MenuItem::new("Hide Full App")
+            MenuItem::new("Hide AI Usage")
                 .on_select(|s: &mut PopoverState| s.dispatch(TrayCommand::HideWindow)),
         );
     }
 
-    menu = menu.separator().group_label("Auto-Refresh");
-    for &interval in AutoRefreshInterval::ALL {
-        menu = menu.item(
-            MenuItem::new(interval.label())
-                .checked(data.auto_refresh == interval)
-                .on_select(move |s: &mut PopoverState| {
-                    s.menu_open = false;
-                    s.dispatch(TrayCommand::SetAutoRefresh(interval));
-                }),
-        );
-    }
-
-    menu = menu.separator().group_label("Menu Bar Display");
-    for &mode in TrayDisplayMode::ALL {
-        menu = menu.item(
-            MenuItem::new(mode.label())
-                .checked(data.tray_display == mode)
-                .on_select(move |s: &mut PopoverState| {
-                    s.menu_open = false;
-                    s.dispatch(TrayCommand::SetTrayDisplay(mode));
-                }),
-        );
-    }
-
     menu = menu
+        .item(
+            MenuItem::new("Settings…")
+                .shortcut("⌘,")
+                .on_select(|s: &mut PopoverState| s.dispatch(TrayCommand::OpenSettings)),
+        )
         .separator()
         .item(
-            MenuItem::new("Menu Bar Only (Hide Dock)")
-                .checked(data.menu_bar_only)
-                .on_select(|s: &mut PopoverState| {
-                    let next = !s.data.menu_bar_only;
-                    s.menu_open = false;
-                    s.dispatch(TrayCommand::SetMenuBarOnly(next));
-                }),
-        )
-        .item(
             MenuItem::new("Quit AI Usage")
-                .badge("⌘Q")
+                .shortcut("⌘Q")
                 .on_select(|s: &mut PopoverState| s.dispatch(TrayCommand::Quit)),
         );
 
@@ -649,9 +635,8 @@ fn render_popover_header(
     row()
         .key("popover-header")
         .w_full()
-        .px(14.0)
-        .pt(12.0)
-        .pb(9.0)
+        .px(16.0)
+        .py(12.0)
         .justify_between()
         .center_y()
         .gap(8.0)
@@ -686,54 +671,51 @@ fn render_popover_hero(data: &PopoverSnapshot, glass: &GlassPalette) -> El {
     let today_secondary = if today_has_activity {
         match metric {
             UsageMetric::Cost => format!(
-                "{} · {}",
+                "{} tokens · {}",
                 format_tokens(data.today_tokens),
-                short_sessions(data.today_sessions),
+                plural_sessions(data.today_sessions),
             ),
             UsageMetric::Tokens => format!(
                 "{} · {}",
                 format_usd(data.today_cost_usd),
-                short_sessions(data.today_sessions),
+                plural_sessions(data.today_sessions),
             ),
         }
     } else {
         "No usage yet".to_string()
     };
 
+    let window_heading = if metric == UsageMetric::Cost {
+        format!("{} · Estimated", active_window_heading(&data.window))
+    } else {
+        active_window_heading(&data.window)
+    };
+
     let window_col = col()
         .key("pop-hero-window")
-        .grow(1.3)
+        .grow(1.1)
         .shrink()
         .min_w(0.0)
-        .gap(2.0)
+        .pr(12.0)
+        .gap(4.0)
         .child(
-            text(active_window_heading(&data.window))
-                .font(tnum(10.0, 620.0, 13.0).tracking(0.5))
-                .color(glass.tertiary_label)
+            text(window_heading)
+                .font(ui_font(12.0, 500.0, 16.0))
+                .color(glass.secondary_label)
                 .truncate(),
         )
         .child(
             text(window_primary)
-                .font(tnum(25.0, 650.0, 29.0).tracking(-0.55))
+                .font(num_font(26.0, 600.0, 30.0))
                 .color(glass.label)
                 .truncate(),
         )
         .child(
             text(window_secondary)
-                .font(tnum(11.0, 450.0, 14.5))
-                .color(glass.secondary_label)
+                .font(num_font(11.0, 400.0, 16.0))
+                .color(glass.tertiary_label)
                 .truncate(),
         );
-
-    let mut today_label_row = row().center_y().gap(5.0);
-    if today_has_activity {
-        today_label_row = today_label_row.child(el().size(5.5, 5.5).radius(3.0).fill(glass.accent));
-    }
-    today_label_row = today_label_row.child(
-        text("TODAY")
-            .font(tnum(10.0, 620.0, 13.0).tracking(0.5))
-            .color(glass.tertiary_label),
-    );
 
     let today_col = col()
         .key("pop-hero-today")
@@ -741,42 +723,37 @@ fn render_popover_hero(data: &PopoverSnapshot, glass: &GlassPalette) -> El {
         .shrink()
         .min_w(0.0)
         .pl(12.0)
-        .gap(2.0)
-        .child(today_label_row)
+        .gap(4.0)
+        .child(
+            text("Today")
+                .font(ui_font(12.0, 500.0, 16.0))
+                .color(glass.secondary_label),
+        )
         .child(
             text(today_primary)
-                .font(tnum(19.5, 620.0, 24.5).tracking(-0.35))
+                .font(num_font(20.0, 500.0, 30.0))
                 .color(glass.label)
                 .truncate(),
         )
         .child(
             text(today_secondary)
-                .font(tnum(11.0, 450.0, 14.5))
-                .color(glass.secondary_label)
+                .font(num_font(11.0, 400.0, 16.0))
+                .color(glass.tertiary_label)
                 .truncate(),
         );
 
     row()
         .key("popover-hero")
         .w_full()
-        .px(13.0)
-        .py(10.0)
-        .radius(12.0)
-        .continuous_corners()
-        .fill(glass.platter_fill)
-        .gradient(glass.platter_sheen, Color::TRANSPARENT)
-        .border_gradient(
-            if glass.increased_contrast { 1.25 } else { 1.0 },
-            glass.platter_rim_top,
-            glass.platter_rim_bottom,
-        )
-        .items_center()
+        .px(16.0)
+        .py(12.0)
+        .items_start()
         .child(window_col)
-        .child(el().w(1.0).h(42.0).fill(glass.separator))
+        .child(el().w(1.0).h(54.0).mt(4.0).fill(glass.separator))
         .child(today_col)
 }
 
-fn render_popover_chart_card(
+fn render_popover_chart(
     state: &PopoverState,
     glass: &GlassPalette,
     theme: &UsageTheme,
@@ -793,9 +770,11 @@ fn render_popover_chart_card(
 
     let range_seg = render_glass_segmented_opt(
         "pop-range",
+        "Time range",
         &range_labels,
         selected_range,
-        6.5,
+        6.0,
+        true,
         glass,
         |s: &mut PopoverState, idx| {
             if let Some(&preset) = POPOVER_WINDOW_PRESETS.get(idx) {
@@ -804,41 +783,17 @@ fn render_popover_chart_card(
         },
     );
 
-    let mut left_controls = row().center_y().gap(5.0).child(range_seg);
-    if selected_range.is_none() {
-        let mut custom_badge = row()
-            .h(22.0)
-            .px(7.0)
-            .center()
-            .radius(6.5)
-            .continuous_corners()
-            .fill(glass.seg_active)
-            .border(1.0, glass.seg_border)
-            .child(
-                text(data.window.preset.short_label())
-                    .font(tnum(10.5, 550.0, 13.0))
-                    .color(glass.label),
-            );
-        if let Some(sh) = glass.seg_shadow {
-            custom_badge = custom_badge.box_shadow(sh);
-        }
-        left_controls = left_controls.child(custom_badge);
-    }
-
-    let mode_first = match data.window.resolution {
-        ChartResolution::Hour => "Hr",
-        ChartResolution::Day => "Day",
-        ChartResolution::Week => "Wk",
-        ChartResolution::Month => "Mo",
-    };
+    let mode_first = data.window.resolution.adjective();
     let mode_seg = render_glass_segmented(
         "pop-chart-mode",
-        &[mode_first, "Cumul."],
+        "Chart mode",
+        &[mode_first, "Cumulative"],
         match data.chart_mode {
             ChartMode::Periodic => 0,
             ChartMode::Cumulative => 1,
         },
-        6.5,
+        8.0,
+        false,
         glass,
         |s: &mut PopoverState, idx| {
             s.dispatch(TrayCommand::SetChartMode(if idx == 0 {
@@ -853,30 +808,30 @@ fn render_popover_chart_card(
         .w_full()
         .justify_between()
         .center_y()
-        .gap(6.0)
-        .child(left_controls)
+        .gap(8.0)
+        .child(range_seg)
         .child(mode_seg);
 
     let plot_area = if !data.has_data && data.is_scanning {
         row()
             .key("popover-chart-loading")
             .w_full()
-            .h(128.0)
+            .h(116.0)
             .center()
             .child(
                 text("Scanning local AI transcripts…")
-                    .font(tnum(12.0, 450.0, 16.0))
+                    .font(ui_font(12.0, 400.0, 16.0))
                     .color(glass.secondary_label),
             )
     } else if data.active_providers.is_empty() {
         row()
             .key("popover-chart-empty")
             .w_full()
-            .h(128.0)
+            .h(116.0)
             .center()
             .child(
                 text("No local AI usage in this window")
-                    .font(tnum(12.0, 450.0, 16.0))
+                    .font(ui_font(12.0, 400.0, 16.0))
                     .color(glass.secondary_label),
             )
     } else {
@@ -895,31 +850,46 @@ fn render_popover_chart_card(
                 periods: chart_periods,
                 metric: data.metric,
                 mode: data.chart_mode,
+                style: data.chart_style,
+                stacking: data.chart_stacking,
                 plot_width_hint: plot_w,
-                plot_height: 112.0,
+                plot_height: 116.0,
                 hover: state.hover,
                 antigravity_img: state.antigravity_img.as_ref(),
                 compact: true,
             },
             theme,
-            |s: &mut PopoverState, idx, lx, ly, tx| {
+            |s: &mut PopoverState, idx, lx, ly, keyboard, tx| {
+                if s.hover
+                    .is_some_and(|h| h.index == idx && h.keyboard == keyboard)
+                {
+                    tx.live_only();
+                    return;
+                }
                 tx.instant();
                 s.hover = Some(ChartHover {
                     index: idx,
                     local_x: lx,
                     local_y: ly,
+                    keyboard,
                 });
             },
             |s: &mut PopoverState, tx| {
+                if s.hover.is_none() {
+                    tx.live_only();
+                    return;
+                }
                 tx.instant();
                 s.hover = None;
             },
         )
     };
 
-    glass_platter_col("popover-chart-card", glass)
-        .px(12.0)
-        .py(10.0)
+    col()
+        .key("popover-chart-section")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
         .gap(8.0)
         .child(controls_row)
         .child(plot_area)
@@ -931,7 +901,12 @@ fn render_popover_providers(state: &PopoverState, glass: &GlassPalette) -> Optio
         return None;
     }
 
-    let mut bar = row().w_full().h(6.0).gap(2.0).clip_rounded(3.0);
+    let mut bar = row()
+        .w_full()
+        .h(6.0)
+        .gap(1.5)
+        .radius(3.0)
+        .clip_rounded(3.0);
     for &provider in &data.active_providers {
         let Some(pt) = data.merged.provider_totals(provider) else {
             continue;
@@ -948,14 +923,13 @@ fn render_popover_providers(state: &PopoverState, glass: &GlassPalette) -> Optio
             el().key(format!("pop-share-{}", provider.id()))
                 .grow(weight)
                 .shrink()
-                .min_w(4.0)
+                .min_w(3.0)
                 .h(6.0)
-                .radius(2.0)
                 .fill(glass.provider_color(provider)),
         );
     }
 
-    let mut rows_col = col().w_full().gap(4.5);
+    let mut rows_col = col().w_full().gap(4.0);
     for &provider in data.active_providers.iter().take(4) {
         let Some(pt) = data.merged.provider_totals(provider) else {
             continue;
@@ -974,32 +948,38 @@ fn render_popover_providers(state: &PopoverState, glass: &GlassPalette) -> Optio
             row()
                 .key(format!("pop-prov-{}", provider.id()))
                 .w_full()
-                .h(22.0)
+                .h(24.0)
                 .justify_between()
                 .center_y()
                 .gap(8.0)
                 .child(
                     row()
                         .center_y()
-                        .gap(6.0)
+                        .gap(8.0)
                         .shrink()
                         .min_w(0.0)
-                        .child(el().size(6.5, 6.5).radius(3.25).fill(p_color))
-                        .child(provider_icon_el(
-                            provider,
-                            13.5,
-                            glass.label,
-                            state.antigravity_img.as_ref(),
-                        ))
                         .child(
-                            text(provider.label())
-                                .font(tnum(12.0, 520.0, 15.0))
-                                .color(glass.label)
-                                .truncate(),
+                            row()
+                                .min_w(132.0)
+                                .center_y()
+                                .gap(6.0)
+                                .child(render_series_swatch(provider, p_color, data.chart_style))
+                                .child(provider_icon_el(
+                                    provider,
+                                    14.0,
+                                    p_color,
+                                    state.antigravity_img.as_ref(),
+                                ))
+                                .child(
+                                    text(provider.label())
+                                        .font(ui_font(13.0, 500.0, 18.0))
+                                        .color(glass.label)
+                                        .truncate(),
+                                ),
                         )
                         .child(
-                            text(short_sessions(pt.sessions))
-                                .font(tnum(10.5, 450.0, 13.0))
+                            text(plural_sessions(pt.sessions))
+                                .font(num_font(11.0, 400.0, 16.0))
                                 .color(glass.tertiary_label),
                         ),
                 )
@@ -1009,13 +989,13 @@ fn render_popover_providers(state: &PopoverState, glass: &GlassPalette) -> Optio
                         .gap(8.0)
                         .child(
                             text(value_str)
-                                .font(tnum(12.0, 560.0, 15.0))
+                                .font(num_font(13.0, 500.0, 18.0))
                                 .color(glass.label),
                         )
                         .child(
-                            row().w(40.0).justify_end().child(
+                            row().w(44.0).justify_end().child(
                                 text(share_str)
-                                    .font(tnum(11.0, 450.0, 14.0))
+                                    .font(num_font(12.0, 400.0, 16.0))
                                     .color(glass.secondary_label),
                             ),
                         ),
@@ -1023,33 +1003,101 @@ fn render_popover_providers(state: &PopoverState, glass: &GlassPalette) -> Optio
         );
     }
 
-    let mut card = glass_platter_col("popover-providers", glass)
-        .px(12.0)
-        .py(10.0)
-        .gap(7.5)
+    if data.active_providers.len() > 4 {
+        let mut other_cost = 0.0;
+        let mut other_tokens = 0u64;
+        let mut other_sessions = 0u64;
+        let mut other_share = 0.0;
+        for &provider in data.active_providers.iter().skip(4) {
+            if let Some(pt) = data.merged.provider_totals(provider) {
+                crate::usage::types::saturating_add_f64(&mut other_cost, pt.cost_usd);
+                other_tokens = other_tokens.saturating_add(pt.total_tokens);
+                other_sessions = other_sessions.saturating_add(pt.sessions);
+                other_share += match data.metric {
+                    UsageMetric::Cost => pt.cost_share,
+                    UsageMetric::Tokens => pt.token_share,
+                };
+            }
+        }
+        let other_val = match data.metric {
+            UsageMetric::Cost => format_usd(other_cost),
+            UsageMetric::Tokens => format_tokens(other_tokens),
+        };
+        rows_col = rows_col.child(
+            row()
+                .key("pop-prov-other")
+                .w_full()
+                .h(24.0)
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            row().min_w(132.0).center_y().child(
+                                text("Other providers")
+                                    .font(ui_font(12.0, 400.0, 16.0))
+                                    .color(glass.secondary_label),
+                            ),
+                        )
+                        .child(
+                            text(plural_sessions(other_sessions))
+                                .font(num_font(11.0, 400.0, 16.0))
+                                .color(glass.tertiary_label),
+                        ),
+                )
+                .child(
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(other_val)
+                                .font(num_font(12.0, 500.0, 16.0))
+                                .color(glass.secondary_label),
+                        )
+                        .child(
+                            row().w(44.0).justify_end().child(
+                                text(format_percent(other_share))
+                                    .font(num_font(12.0, 400.0, 16.0))
+                                    .color(glass.tertiary_label),
+                            ),
+                        ),
+                ),
+        );
+    }
+
+    let mut section = col()
+        .key("popover-providers")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
         .child(bar)
         .child(rows_col);
 
     let top_model = top_model_name(data);
-    let cache_note = if data.merged.cost_quality.cache_savings_usd >= 0.01 {
-        Some(format!(
-            "Cache saved {}",
-            format_usd(data.merged.cost_quality.cache_savings_usd)
-        ))
-    } else {
-        let prompt = data.merged.totals.prompt_tokens();
-        (prompt > 0 && data.merged.totals.cached_input_tokens > 0).then(|| {
-            format!(
-                "Cache hit {}",
-                format_percent(data.merged.totals.cached_input_tokens as f64 / prompt as f64)
-            )
-        })
-    };
+    let cache_note: Option<(&'static str, String)> =
+        if data.merged.cost_quality.cache_savings_usd >= 0.01 {
+            Some((
+                "Cache savings",
+                format_usd(data.merged.cost_quality.cache_savings_usd),
+            ))
+        } else {
+            let prompt = data.merged.totals.prompt_tokens();
+            (prompt > 0 && data.merged.totals.cached_input_tokens > 0).then(|| {
+                (
+                    "Cache hit",
+                    format_percent(data.merged.totals.cached_input_tokens as f64 / prompt as f64),
+                )
+            })
+        };
 
     if top_model.is_some() || cache_note.is_some() {
         let mut meta = row()
             .w_full()
-            .pt(7.0)
+            .pt(8.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], glass.separator)
             .justify_between()
             .center_y()
@@ -1058,155 +1106,162 @@ fn render_popover_providers(state: &PopoverState, glass: &GlassPalette) -> Optio
             meta = meta.child(
                 row()
                     .center_y()
-                    .gap(4.5)
+                    .gap(6.0)
                     .shrink()
                     .min_w(0.0)
                     .child(
-                        text("Top")
-                            .font(tnum(10.5, 450.0, 13.0))
+                        text("Top model")
+                            .font(ui_font(11.0, 400.0, 16.0))
                             .color(glass.tertiary_label),
                     )
                     .child(
                         text(model)
-                            .font(tnum(10.5, 550.0, 13.0))
+                            .font(ui_font(11.0, 500.0, 16.0))
                             .color(glass.secondary_label)
                             .truncate(),
                     ),
             );
         }
-        if let Some(note) = cache_note {
+        if let Some((label, value)) = cache_note {
             meta = meta.child(
-                text(note)
-                    .font(tnum(10.5, 500.0, 13.0))
-                    .color(glass.tertiary_label),
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text(label)
+                            .font(ui_font(11.0, 400.0, 16.0))
+                            .color(glass.tertiary_label),
+                    )
+                    .child(
+                        text(value)
+                            .font(num_font(11.0, 500.0, 16.0))
+                            .color(glass.secondary_label),
+                    ),
             );
         }
-        card = card.child(meta);
+        section = section.child(meta);
     }
 
-    Some(card)
+    Some(section)
 }
 
-fn render_popover_footer(data: &PopoverSnapshot, glass: &GlassPalette) -> El {
-    let show_app_btn = row()
+fn render_popover_footer(data: &PopoverSnapshot, glass: &GlassPalette, theme: &UsageTheme) -> El {
+    let cta_label = if data.window_visible {
+        "Show AI Usage"
+    } else {
+        "Open AI Usage"
+    };
+    let open_btn = row()
         .key("pop-show-full-app")
         .role("button")
-        .label("Show Full App")
-        .grow(1.0)
+        .label(cta_label)
+        .shortcut_hint("⌘O")
+        .focusable(true)
+        .w_full()
         .h(32.0)
         .px(12.0)
-        .radius(9.0)
-        .continuous_corners()
-        .fill(glass.accent_tint)
-        .border(1.0, glass.accent_border)
-        .hover(glass.accent_hover)
+        .radius(8.0)
+        .fill(glass.button_fill)
+        .border(1.0, glass.button_border)
+        .hover(glass.button_hover)
         .justify_between()
         .center_y()
         .on_press(|s: &mut PopoverState| s.dispatch(TrayCommand::ShowWindow))
         .child(
             row()
                 .center_y()
-                .gap(7.0)
-                .child(icon(&EXPAND_APP_ICON, 13.5).color(glass.accent_text))
+                .gap(8.0)
+                .child(icon(&EXPAND_APP_ICON, 14.0).color(glass.secondary_label))
                 .child(
-                    text("Show Full App")
-                        .font(tnum(12.0, 560.0, 15.0))
+                    text(cta_label)
+                        .font(ui_font(13.0, 500.0, 18.0))
                         .color(glass.label),
                 ),
         )
-        .child(
-            text("⌘O")
-                .font(tnum(10.5, 550.0, 13.0))
-                .color(glass.tertiary_label),
-        );
-
-    let auto_lbl = match data.auto_refresh {
-        AutoRefreshInterval::Off => "Auto: Off".to_string(),
-        iv => format!("Auto: {}", iv.short_label()),
-    };
-    let auto_btn = row()
-        .key("pop-auto-refresh-cycle")
-        .role("button")
-        .label("Cycle auto-refresh interval")
-        .h(32.0)
-        .px(11.0)
-        .radius(9.0)
-        .continuous_corners()
-        .fill(glass.button_fill)
-        .border(1.0, glass.button_border)
-        .hover(glass.button_hover)
-        .center()
-        .on_press(|s: &mut PopoverState| {
-            let next = s.data.auto_refresh.next();
-            s.dispatch(TrayCommand::SetAutoRefresh(next));
-        })
-        .child(
-            text(auto_lbl)
-                .font(tnum(11.0, 520.0, 14.0))
-                .color(glass.secondary_label),
-        );
+        .child(render_keycap("⌘O", theme));
 
     row()
         .key("popover-footer")
         .w_full()
-        .px(14.0)
-        .py(9.5)
-        .gap(8.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], glass.separator)
+        .px(16.0)
+        .py(12.0)
         .center_y()
-        .child(show_app_btn)
-        .child(auto_btn)
+        .child(open_btn)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_glass_segmented<S: 'static>(
     key: &str,
+    aria_label: &str,
     labels: &[&str],
     selected: usize,
     pill_px: f32,
+    numeric: bool,
     glass: &GlassPalette,
     on_pick: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
-    render_glass_segmented_opt(key, labels, Some(selected), pill_px, glass, on_pick)
+    render_glass_segmented_opt(
+        key,
+        aria_label,
+        labels,
+        Some(selected),
+        pill_px,
+        numeric,
+        glass,
+        on_pick,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_glass_segmented_opt<S: 'static>(
     key: &str,
+    aria_label: &str,
     labels: &[&str],
     selected: Option<usize>,
     pill_px: f32,
+    numeric: bool,
     glass: &GlassPalette,
     on_pick: impl Fn(&mut S, usize) + Clone + 'static,
 ) -> El {
+    let n = labels.len().max(1);
     let mut group = row()
         .key(key)
+        .role("radiogroup")
+        .label(aria_label)
+        .focus_group()
         .padding(2.0)
-        .gap(1.5)
+        .gap(2.0)
         .radius(8.0)
-        .continuous_corners()
         .fill(glass.seg_track)
         .border(1.0, glass.seg_track_border);
 
     for (i, &label) in labels.iter().enumerate() {
         let active = selected == Some(i);
         let pick = on_pick.clone();
+        let font = if numeric {
+            num_font(11.0, 500.0, 14.0)
+        } else {
+            ui_font(11.0, 500.0, 14.0)
+        };
         let mut pill = row()
             .key(format!("{key}-opt-{i}"))
-            .role("button")
+            .role("radio")
             .label(label)
-            .h(20.0)
+            .checked(active)
+            .focusable(true)
+            .focus_selected(active)
+            .position_in_set(i + 1, n)
+            .h(22.0)
             .px(pill_px)
             .center()
             .radius(6.0)
-            .continuous_corners()
             .on_press(move |s: &mut S| pick(s, i))
             .child(
-                text(label)
-                    .font(tnum(10.5, if active { 580.0 } else { 460.0 }, 13.0))
-                    .color(if active {
-                        glass.label
-                    } else {
-                        glass.secondary_label
-                    }),
+                text(label).font(font).color(if active {
+                    glass.label
+                } else {
+                    glass.secondary_label
+                }),
             );
         if active {
             pill = pill.fill(glass.seg_active).border(1.0, glass.seg_border);
@@ -1249,51 +1304,46 @@ fn plural_sessions(count: u64) -> String {
     }
 }
 
-fn short_sessions(count: u64) -> String {
-    format!("{} sess.", format_count(count))
-}
-
 #[allow(clippy::type_complexity)]
 pub fn popover_scenes() -> &'static [(&'static str, fn(&mut PopoverState))] {
     &[
         ("demo", |s| {
-            s.load_demo(
-                UsageMetric::Tokens,
-                ThemePreset::IrisDark,
-                WindowPreset::Days7,
-            );
+            s.load_demo(UsageMetric::Tokens, ThemePreset::Dark, WindowPreset::Days7);
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
         }),
         ("demo-cost", |s| {
-            s.load_demo(
-                UsageMetric::Cost,
-                ThemePreset::IrisDark,
-                WindowPreset::Days7,
-            );
+            s.load_demo(UsageMetric::Cost, ThemePreset::Dark, WindowPreset::Days7);
+            s.appearance_override = Some(true);
+            s.contrast_override = Some(false);
+        }),
+        ("demo-bar-stacked", |s| {
+            s.load_demo(UsageMetric::Cost, ThemePreset::Dark, WindowPreset::Days7);
+            s.data.chart_style = ChartStyle::Bar;
+            s.data.chart_stacking = ChartStacking::Stacked;
+            s.appearance_override = Some(true);
+            s.contrast_override = Some(false);
+        }),
+        ("demo-bar-unstacked", |s| {
+            s.load_demo(UsageMetric::Cost, ThemePreset::Dark, WindowPreset::Days7);
+            s.data.chart_style = ChartStyle::Bar;
+            s.data.chart_stacking = ChartStacking::Unstacked;
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
         }),
         ("demo-hover", |s| {
-            s.load_demo(
-                UsageMetric::Cost,
-                ThemePreset::IrisDark,
-                WindowPreset::Days7,
-            );
+            s.load_demo(UsageMetric::Cost, ThemePreset::Dark, WindowPreset::Days7);
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
             s.hover = Some(ChartHover {
                 index: 5,
-                local_x: 248.0,
+                local_x: 244.0,
                 local_y: 44.0,
+                keyboard: false,
             });
         }),
         ("demo-24h", |s| {
-            s.load_demo(
-                UsageMetric::Cost,
-                ThemePreset::IrisDark,
-                WindowPreset::Past24h,
-            );
+            s.load_demo(UsageMetric::Cost, ThemePreset::Dark, WindowPreset::Past24h);
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
             let demo_now = s.now_ms;
@@ -1362,11 +1412,7 @@ pub fn popover_scenes() -> &'static [(&'static str, fn(&mut PopoverState))] {
             s.data.today_sessions = 18;
         }),
         ("demo-menu", |s| {
-            s.load_demo(
-                UsageMetric::Cost,
-                ThemePreset::IrisDark,
-                WindowPreset::Days7,
-            );
+            s.load_demo(UsageMetric::Cost, ThemePreset::Dark, WindowPreset::Days7);
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
             s.menu_open = true;
@@ -1377,11 +1423,7 @@ pub fn popover_scenes() -> &'static [(&'static str, fn(&mut PopoverState))] {
             s.contrast_override = Some(false);
         }),
         ("demo-contrast", |s| {
-            s.load_demo(
-                UsageMetric::Cost,
-                ThemePreset::IrisDark,
-                WindowPreset::Days7,
-            );
+            s.load_demo(UsageMetric::Cost, ThemePreset::Dark, WindowPreset::Days7);
             s.appearance_override = Some(true);
             s.contrast_override = Some(true);
         }),
@@ -1391,11 +1433,7 @@ pub fn popover_scenes() -> &'static [(&'static str, fn(&mut PopoverState))] {
             s.contrast_override = Some(true);
         }),
         ("demo-empty", |s| {
-            s.load_demo(
-                UsageMetric::Cost,
-                ThemePreset::IrisDark,
-                WindowPreset::Days7,
-            );
+            s.load_demo(UsageMetric::Cost, ThemePreset::Dark, WindowPreset::Days7);
             s.appearance_override = Some(true);
             s.contrast_override = Some(false);
             s.data.merged = MergedUsage::default();
@@ -1415,25 +1453,24 @@ mod tests {
     fn freshness_label_formats_scanning_recent_and_manual_states() {
         let now = 1_795_200_000_000i64;
         assert_eq!(
-            format_freshness_label(Some(now), now, true, AutoRefreshInterval::Seconds30),
+            format_freshness_label(Some(now), now, true, false),
             "Refreshing usage…"
         );
         assert_eq!(
-            format_freshness_label(
-                Some(now - 10_000),
-                now,
-                false,
-                AutoRefreshInterval::Seconds30
-            ),
-            "Updated just now · Auto 30s"
+            format_freshness_label(Some(now), now, false, true),
+            "Updating…"
         );
         assert_eq!(
-            format_freshness_label(Some(now - 180_000), now, false, AutoRefreshInterval::Off),
-            "Updated 3m ago · Manual"
+            format_freshness_label(Some(now - 10_000), now, false, false),
+            "Updated just now"
         );
         assert_eq!(
-            format_freshness_label(None, now, false, AutoRefreshInterval::Minute1),
-            "Waiting for first scan · Auto 1m"
+            format_freshness_label(Some(now - 180_000), now, false, false),
+            "Updated 3m ago"
+        );
+        assert_eq!(
+            format_freshness_label(None, now, false, false),
+            "Waiting for first scan"
         );
     }
 
