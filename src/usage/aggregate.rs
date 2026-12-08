@@ -2638,8 +2638,9 @@ mod tests {
         let merged = merge_buckets(&buckets, &BTreeSet::new(), |_| true);
         assert_eq!(merged.models[0].provider, UsageProviderKind::Claude);
         assert_eq!(merged.models[1].provider, UsageProviderKind::Codex);
-        assert_eq!(merged.projects[0].project_key, "/a/shared/app");
-        assert_eq!(merged.projects[1].project_key, "/b/shared/app");
+        use crate::usage::project::native_path;
+        assert_eq!(merged.projects[0].project_key, native_path("/a/shared/app"));
+        assert_eq!(merged.projects[1].project_key, native_path("/b/shared/app"));
 
         assert_eq!(crate::usage::format::normalize_project_path("."), None);
         assert_eq!(crate::usage::format::normalize_project_path("./"), None);

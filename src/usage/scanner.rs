@@ -3716,6 +3716,7 @@ mod tests {
 
     #[test]
     fn compute_snapshot_filters_multiple_selected_projects() {
+        use crate::usage::project::native_path;
         let now_ms = local_noon_ms();
         let mk = |project: Option<&str>, tok: u64, sid: &str| UsageRecord {
             provider: UsageProviderKind::Claude,
@@ -3751,8 +3752,8 @@ mod tests {
             custom_until_day: None,
             hidden_providers: BTreeSet::new(),
             selected_projects: BTreeSet::from([
-                "/Users/demo/dev/wave".to_string(),
-                "/Users/demo/dev/wave-rewrite".to_string(),
+                native_path("/Users/demo/dev/wave"),
+                native_path("/Users/demo/dev/wave-rewrite"),
             ]),
             price_overrides: BTreeMap::new(),
             model_aliases: BTreeMap::new(),
@@ -3778,9 +3779,9 @@ mod tests {
             .iter()
             .map(|p| p.project_key.as_str())
             .collect();
-        assert!(merged_keys.contains(&"/Users/demo/dev/wave"));
-        assert!(merged_keys.contains(&"/Users/demo/dev/wave-rewrite"));
-        assert!(!merged_keys.contains(&"/Users/demo/dev/other"));
+        assert!(merged_keys.contains(&native_path("/Users/demo/dev/wave").as_str()));
+        assert!(merged_keys.contains(&native_path("/Users/demo/dev/wave-rewrite").as_str()));
+        assert!(!merged_keys.contains(&native_path("/Users/demo/dev/other").as_str()));
         let token_share_sum: f64 = snap
             .view
             .merged
@@ -3792,7 +3793,7 @@ mod tests {
         assert!((token_share_sum - 1.0).abs() < 1e-6);
         assert!((cost_share_sum - 1.0).abs() < 1e-6);
         for proj in &snap.view.merged.projects {
-            let expected_tok = if proj.project_key == "/Users/demo/dev/wave-rewrite" {
+            let expected_tok = if proj.project_key == native_path("/Users/demo/dev/wave-rewrite") {
                 2.0 / 3.0
             } else {
                 1.0 / 3.0
@@ -3807,6 +3808,7 @@ mod tests {
 
     #[test]
     fn compute_snapshot_applies_hidden_providers_with_selected_projects() {
+        use crate::usage::project::native_path;
         let now_ms = local_noon_ms();
         let mk = |provider: UsageProviderKind, project: &str, tok: u64, cost: f64, sid: &str| {
             UsageRecord {
@@ -3870,8 +3872,8 @@ mod tests {
             custom_until_day: None,
             hidden_providers: BTreeSet::from([UsageProviderKind::Codex]),
             selected_projects: BTreeSet::from([
-                "/Users/demo/dev/wave".to_string(),
-                "/Users/demo/dev/codex-only".to_string(),
+                native_path("/Users/demo/dev/wave"),
+                native_path("/Users/demo/dev/codex-only"),
             ]),
             price_overrides: BTreeMap::new(),
             model_aliases: BTreeMap::new(),
@@ -3891,7 +3893,7 @@ mod tests {
         assert_eq!(snap.view.merged.projects.len(), 1);
         assert_eq!(
             snap.view.merged.projects[0].project_key,
-            "/Users/demo/dev/wave"
+            native_path("/Users/demo/dev/wave")
         );
         assert_eq!(snap.view.merged.projects[0].total_tokens, 1_000);
         assert!((snap.view.merged.projects[0].cost_usd - 1.0).abs() < 1e-6);
@@ -5308,20 +5310,24 @@ mod tests {
         assert_eq!(s1.records.len(), 1);
         assert_eq!(s1.records[0].totals.uncached_input_tokens, 111);
 
-        let tmp_replace = claude_dir.join("replace.tmp");
-        fs::write(&tmp_replace, &line_v2).unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp_replace)
-            .unwrap()
-            .set_modified(exact_mtime)
-            .unwrap();
-        fs::rename(&tmp_replace, &transcript_path).unwrap();
+        // Windows metadata has no inode, so it cannot see a same-size, same-mtime replacement.
+        #[cfg(unix)]
+        {
+            let tmp_replace = claude_dir.join("replace.tmp");
+            fs::write(&tmp_replace, &line_v2).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp_replace)
+                .unwrap()
+                .set_modified(exact_mtime)
+                .unwrap();
+            fs::rename(&tmp_replace, &transcript_path).unwrap();
 
-        let s2 = st_rep.scan_isolated(&replace_cache, &dirs, None, now_ms + 1_000);
-        assert_eq!(s2.work_items_executed, 1);
-        assert_eq!(s2.records.len(), 1);
-        assert_eq!(s2.records[0].totals.uncached_input_tokens, 222);
+            let s2 = st_rep.scan_isolated(&replace_cache, &dirs, None, now_ms + 1_000);
+            assert_eq!(s2.work_items_executed, 1);
+            assert_eq!(s2.records.len(), 1);
+            assert_eq!(s2.records[0].totals.uncached_input_tokens, 222);
+        }
 
         #[cfg(unix)]
         {

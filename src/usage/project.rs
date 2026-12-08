@@ -245,6 +245,12 @@ fn path_to_clean_string(path: &Path) -> String {
     }
 }
 
+/// Test fixtures write paths with `/`. The resolver returns the platform separator.
+#[cfg(test)]
+pub(crate) fn native_path(path: &str) -> String {
+    path_to_clean_string(&Path::new(path).components().collect::<PathBuf>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,20 +356,20 @@ mod tests {
             ProjectRootResolver::with_home(Some(PathBuf::from("/Users/alice")), false);
         assert_eq!(
             resolver.resolve("/home/agent/dev/re-wave/.claude/worktrees/docs/my-branch"),
-            "/home/agent/dev/re-wave"
+            native_path("/home/agent/dev/re-wave")
         );
         assert_eq!(
             resolver.resolve("/home/agent/dev/re-wave/.claude/program/sample-data"),
-            "/home/agent/dev/re-wave"
+            native_path("/home/agent/dev/re-wave")
         );
         assert_eq!(
             resolver.resolve("/Users/alice/dev/app/.codex/worktrees/fix-bug"),
-            "/Users/alice/dev/app"
+            native_path("/Users/alice/dev/app")
         );
         // Never strips down to $HOME or /
         assert_eq!(
             resolver.resolve("/Users/alice/.claude/worktrees/scratch"),
-            "/Users/alice/.claude/worktrees/scratch"
+            native_path("/Users/alice/.claude/worktrees/scratch")
         );
     }
 
