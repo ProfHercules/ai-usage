@@ -4,6 +4,50 @@ Standalone, native GPU-rendered local AI usage tracker (**Cost & Tokens**) built
 
 100% passive local log/database scanning — no OAuth/keychain reads, no CLI subprocess spawning, and no subscription Limits polling.
 
+## Build and install
+
+Each script builds a release binary and installs it. You need a clone of this repository and [Rust](https://rustup.rs).
+
+The menu bar tray and popover are macOS only. On Windows and Ubuntu, AI Usage runs as a regular window.
+
+### Windows
+
+1. Install Rust from <https://rustup.rs>. Accept the prompt that installs the Visual Studio C++ Build Tools.
+2. Open a new PowerShell window in the repository folder.
+3. Run the build script:
+
+	```powershell
+	powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
+	```
+
+The script installs `ai-usage.exe` to `%LOCALAPPDATA%\Programs\AI Usage` and adds **AI Usage** to the Start menu.
+
+### Ubuntu
+
+```bash
+./scripts/build-ubuntu.sh
+```
+
+The script installs the build packages with `sudo apt-get`, then installs the binary to `~/.local/bin/ai-usage`. If the shell does not find `ai-usage`, log out and log in again so that `~/.local/bin` is on your `PATH`.
+
+### macOS
+
+```bash
+brew install librsvg
+./scripts/build-macos.sh
+```
+
+The script installs `AI Usage.app` to `/Applications` and ad-hoc signs it. `librsvg` renders the app icon.
+
+### Prebuilt binaries
+
+Every push to `main` builds a Windows binary and an Ubuntu binary. To download a binary without building it:
+
+1. Sign in to GitHub.
+2. Open the latest green run of the [Build workflow](https://github.com/ProfHercules/ai-usage/actions/workflows/build.yml).
+3. Under **Artifacts**, download `ai-usage-windows` or `ai-usage-ubuntu`.
+4. Unzip the download. On Ubuntu, run `chmod +x ai-usage` before you start it.
+
 ## Features
 
 - **Native macOS Menu Bar Tray & Apple HIG Frosted Glass Popover**:
