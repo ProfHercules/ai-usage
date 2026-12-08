@@ -4,9 +4,41 @@ Standalone, native GPU-rendered local AI usage tracker (**Cost & Tokens**) built
 
 100% passive local log/database scanning — no OAuth/keychain reads, no CLI subprocess spawning, and no subscription Limits polling.
 
+## Download
+
+Each link downloads the latest [release](https://github.com/ProfHercules/ai-usage/releases/latest). You do not need a GitHub account.
+
+The downloads are not code signed, so Windows and macOS ask you to confirm the first launch.
+
+### Windows
+
+1. Download [ai-usage-windows.exe](https://github.com/ProfHercules/ai-usage/releases/latest/download/ai-usage-windows.exe).
+2. Run it. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway**.
+
+### Ubuntu
+
+```bash
+curl -L https://github.com/ProfHercules/ai-usage/releases/latest/download/ai-usage-ubuntu.tar.gz | tar -xz
+./ai-usage
+```
+
+The binary needs Ubuntu 24.04 or later. If it does not start, run `sudo apt-get install libvulkan1 mesa-vulkan-drivers`.
+
+### macOS
+
+The download runs on Apple Silicon only.
+
+1. Download [ai-usage-macos.zip](https://github.com/ProfHercules/ai-usage/releases/latest/download/ai-usage-macos.zip) and unzip it.
+2. Move `AI Usage.app` to `/Applications`.
+3. Allow the app to run, then open it:
+
+	```bash
+	xattr -dr com.apple.quarantine "/Applications/AI Usage.app"
+	```
+
 ## Build and install
 
-Each script builds a release binary and installs it. You need a clone of this repository and [Rust](https://rustup.rs).
+To build from source instead, run the script for your platform. Each script builds a release binary and installs it. You need a clone of this repository and [Rust](https://rustup.rs).
 
 The menu bar tray and popover are macOS only. On Windows and Ubuntu, AI Usage runs as a regular window.
 
@@ -39,14 +71,14 @@ brew install librsvg
 
 The script installs `AI Usage.app` to `/Applications` and ad-hoc signs it. `librsvg` renders the app icon.
 
-### Prebuilt binaries
+### Publish a release
 
-Every push to `main` builds a Windows binary and an Ubuntu binary. To download a binary without building it:
+Push a tag that starts with `v`. The [Build workflow](https://github.com/ProfHercules/ai-usage/actions/workflows/build.yml) builds and tests all three platforms, then publishes the downloads as a GitHub release.
 
-1. Sign in to GitHub.
-2. Open the latest green run of the [Build workflow](https://github.com/ProfHercules/ai-usage/actions/workflows/build.yml).
-3. Under **Artifacts**, download `ai-usage-windows` or `ai-usage-ubuntu`.
-4. Unzip the download. On Ubuntu, run `chmod +x ai-usage` before you start it.
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
 
 ## Features
 
