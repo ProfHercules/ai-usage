@@ -78,17 +78,18 @@ The script installs the build packages with `sudo apt-get`. It installs the bina
 
 The build script expects Homebrew at `/opt/homebrew`, which is the Homebrew location on Apple Silicon.
 
-1. Install the Xcode Command Line Tools, [Homebrew](https://brew.sh), and Rust. Then open a new terminal, so that it finds `cargo`.
+1. Install the Xcode Command Line Tools, [Homebrew](https://brew.sh), `librsvg`, and Rust. Then open a new terminal, so that it finds `cargo`.
 
 	```bash
 	xcode-select --install
+	/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+	brew install librsvg
 	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 	```
 
 2. Clone the repository and run the build script:
 
 	```bash
-	brew install librsvg
 	git clone https://github.com/ProfHercules/ai-usage.git ~/ai-usage
 	cd ~/ai-usage
 	./scripts/build-macos.sh

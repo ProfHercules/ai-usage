@@ -45,11 +45,12 @@ The build compiles this repository and its dependencies, then installs the resul
 2. **Review.** Read the code that the install runs. Treat the claims in this file and in README.md as claims to check.
 	- Read the build script for the user's platform in `scripts/`. On macOS, read `scripts/bundle-app.sh` too. Note each path that the script writes and each command that needs `sudo`.
 	- Read `Cargo.toml`. It takes Rune, and the crates under `[patch.crates-io]`, from one pinned revision of the Rune repository. `Cargo.lock` pins every other dependency.
+	- Read `.cargo/config.toml`, because Cargo applies it to the build. At the commit that added this file, it only links the C runtime statically on Windows.
 	- Search for build scripts with `git ls-files | grep build.rs`. At the commit that added this file, the search finds nothing. Dependencies can have build scripts of their own.
 	- Search `src` for `ureq::`. At the commit that added this file, the only match is the price list download in `src/usage/pricing.rs`.
 	- Search `src` for `Command::new`. At the commit that added this file, the search finds nothing.
 	- Run `git log -1` and note the commit that you reviewed.
-3. **Report and wait.** Tell the user the commit, what the install changes on the computer, and each thing that differs from this file. Then stop. Continue only after the user approves.
+3. **Report and wait.** Tell the user the commit, what the install changes on the computer, each installer that the prerequisites run, and each thing that differs from this file. Then stop. Continue only after the user approves.
 4. **Install the prerequisites.** Follow the section for the user's platform under "Install it yourself" in README.md. The notes below this list say where an agent needs the user.
 5. **Build and install.** Run the build script for the platform. Run one build at a time. The first build takes a few minutes.
 6. **Check.** In the clone, render one frame and confirm that `check.png` exists and is not empty.
@@ -62,8 +63,10 @@ The build compiles this repository and its dependencies, then installs the resul
 - **Windows.** `rustup-init.exe` needs a visible console window. From a shell that has no console window, `winget install Rustlang.Rustup` fails with exit code `3221225786`. Ask the user to run `rustup-init.exe`.
 - **Windows.** Run one installer at a time. Two Rust installers that run at the same time write the same files, and the install fails. If an install fails part of the way, run `rustup toolchain uninstall stable`, then `rustup toolchain install stable`.
 - **Windows.** A shell that was open before the Rust install does not find `cargo`. Open a new shell before you run the build script.
+- **macOS and Ubuntu.** The Rust installer asks a question on standard input. To accept the default installation without the question, end the command in README.md with `sh -s -- -y`.
 - **Ubuntu.** The build script runs `sudo apt-get`. If you cannot enter the password, ask the user to run the script.
 - **macOS.** `xcode-select --install` opens a dialog that the user must accept. The Homebrew installer asks for the user's password.
+- **macOS.** The build script needs Homebrew at `/opt/homebrew`, which is the Homebrew location on Apple Silicon. On an Intel Mac, the script stops at its `rsvg-convert` check.
 
 ## Update AI Usage for a user
 
