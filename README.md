@@ -4,88 +4,127 @@ Standalone, native GPU-rendered local AI usage tracker (**Cost & Tokens**) built
 
 100% passive local log/database scanning — no OAuth/keychain reads, no CLI subprocess spawning, and no subscription Limits polling.
 
-## Download
+## Install
 
-Each link downloads the latest [release](https://github.com/ProfHercules/ai-usage/releases/latest). You do not need a GitHub account.
-
-The downloads are not code signed, so Windows and macOS can block the first launch. Each section says how to avoid that.
-
-### Windows
-
-Run this command in PowerShell. It saves `ai-usage.exe` to your desktop:
-
-```powershell
-curl.exe -L -o "$([Environment]::GetFolderPath('Desktop'))\ai-usage.exe" https://github.com/ProfHercules/ai-usage/releases/latest/download/ai-usage-windows.exe
-```
-
-Then double-click `ai-usage.exe` on the desktop. To update, close the app and run the command again.
-
-Windows shows the **Windows protected your PC** prompt only for files that a browser downloaded. If you download [ai-usage-windows.exe](https://github.com/ProfHercules/ai-usage/releases/latest/download/ai-usage-windows.exe) in a browser instead, click **More info**, then **Run anyway**.
-
-### Ubuntu
-
-```bash
-curl -L https://github.com/ProfHercules/ai-usage/releases/latest/download/ai-usage-ubuntu.tar.gz | tar -xz
-./ai-usage
-```
-
-The binary needs Ubuntu 24.04 or later. If it does not start, run `sudo apt-get install libvulkan1 mesa-vulkan-drivers`.
-
-### macOS
-
-The download runs on Apple Silicon only.
-
-1. Download [ai-usage-macos.zip](https://github.com/ProfHercules/ai-usage/releases/latest/download/ai-usage-macos.zip) and unzip it.
-2. Move `AI Usage.app` to `/Applications`.
-3. Allow the app to run, then open it:
-
-	```bash
-	xattr -dr com.apple.quarantine "/Applications/AI Usage.app"
-	```
-
-## Build and install
-
-To build from source instead, run the script for your platform. Each script builds a release binary and installs it. You need a clone of this repository and [Rust](https://rustup.rs).
+AI Usage has no downloads. You build it from this repository, so you can read the code before it runs. The first build takes a few minutes.
 
 The menu bar tray and popover are macOS only. On Windows and Ubuntu, AI Usage runs as a regular window.
 
-### Windows
+### Let your agent install it
 
-1. Install Rust from <https://rustup.rs>. Accept the prompt that installs the Visual Studio C++ Build Tools.
-2. Open a new PowerShell window in the repository folder.
-3. Run the build script:
+Paste this prompt into a coding agent, such as Claude Code or Codex, on the computer where you want AI Usage:
+
+```text
+Install AI Usage from https://github.com/ProfHercules/ai-usage for my user account.
+
+1. Clone the repository into my home directory. Do not build or run anything from it yet.
+2. Read AGENTS.md in the clone. Follow its "Install AI Usage for a user" section.
+3. Review the code as that section says. Tell me what you found, then stop and wait for my answer.
+4. After I say that I am happy, install the prerequisites, run the build script for my operating system, and check that the app starts.
+5. Tell me where the app is, how to open it, and how to update it.
+```
+
+The agent reviews the code and asks you before it builds or installs anything.
+
+### Install it yourself
+
+#### Windows
+
+Run all commands in PowerShell.
+
+1. If `git --version` does not work, install Git. Then open a new PowerShell window.
 
 	```powershell
+	winget install --id Git.Git -e
+	```
+
+2. Download `rustup-init.exe` from <https://rustup.rs> and run it. If the installer says that the Visual Studio C++ Build Tools are missing, accept the option that installs them. That download is several GB. At the menu, select the default installation.
+3. Open a new PowerShell window, so that it finds `cargo`. Then clone the repository and run the build script:
+
+	```powershell
+	git clone https://github.com/ProfHercules/ai-usage.git "$env:USERPROFILE\ai-usage"
+	cd "$env:USERPROFILE\ai-usage"
 	powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 	```
 
-The script installs `ai-usage.exe` to `%LOCALAPPDATA%\Programs\AI Usage` and adds **AI Usage** to the Start menu.
+The script installs `ai-usage.exe` to `%LOCALAPPDATA%\Programs\AI Usage` and adds **AI Usage** to the Start menu. To keep the app close, right-click **AI Usage** in the Start menu and pin it to Start or to the taskbar.
 
-### Ubuntu
+If you skipped the Build Tools in step 2, the build fails with a linker error. Install them with this command, which asks for administrator rights:
 
-```bash
-./scripts/build-ubuntu.sh
+```powershell
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 ```
 
-The script installs the build packages with `sudo apt-get`, then installs the binary to `~/.local/bin/ai-usage`. If the shell does not find `ai-usage`, log out and log in again so that `~/.local/bin` is on your `PATH`.
+#### Ubuntu
 
-### macOS
+1. Install Git, curl, and Rust. Then open a new terminal, so that it finds `cargo`.
 
-```bash
-brew install librsvg
-./scripts/build-macos.sh
-```
+	```bash
+	sudo apt-get install -y git curl
+	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+	```
 
-The script installs `AI Usage.app` to `/Applications` and ad-hoc signs it. `librsvg` renders the app icon.
+2. Clone the repository and run the build script:
 
-### Publish a release
+	```bash
+	git clone https://github.com/ProfHercules/ai-usage.git ~/ai-usage
+	cd ~/ai-usage
+	./scripts/build-ubuntu.sh
+	```
 
-Push a tag that starts with `v`. The [Build workflow](https://github.com/ProfHercules/ai-usage/actions/workflows/build.yml) builds and tests all three platforms, then publishes the downloads as a GitHub release.
+The script installs the build packages with `sudo apt-get`. It installs the binary to `~/.local/bin/ai-usage` and adds **AI Usage** to the app launcher. If the launcher does not show **AI Usage**, log out and log in again.
 
-```bash
-git tag v0.2.0
-git push origin v0.2.0
-```
+#### macOS
+
+The build script expects Homebrew at `/opt/homebrew`, which is the Homebrew location on Apple Silicon.
+
+1. Install the Xcode Command Line Tools, [Homebrew](https://brew.sh), and Rust. Then open a new terminal, so that it finds `cargo`.
+
+	```bash
+	xcode-select --install
+	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+	```
+
+2. Clone the repository and run the build script:
+
+	```bash
+	brew install librsvg
+	git clone https://github.com/ProfHercules/ai-usage.git ~/ai-usage
+	cd ~/ai-usage
+	./scripts/build-macos.sh
+	```
+
+The script installs `AI Usage.app` to `/Applications` and ad-hoc signs it. `librsvg` renders the app icon. Open **AI Usage** from Launchpad or Spotlight. To keep the app in the Dock, right-click its Dock icon, then select **Options** and **Keep in Dock**.
+
+## Update
+
+1. Close AI Usage.
+2. In the clone, download the new commits and read them:
+
+	```bash
+	git fetch
+	git log -p HEAD..origin/main
+	```
+
+3. Apply the new commits:
+
+	```bash
+	git pull --ff-only
+	```
+
+4. Run the build script for your platform again.
+
+The script replaces the installed app. Your settings and the usage cache in `~/.ai-usage` stay.
+
+## Uninstall
+
+Delete the files that the build script installed:
+
+- **Windows.** `%LOCALAPPDATA%\Programs\AI Usage` and `%APPDATA%\Microsoft\Windows\Start Menu\Programs\AI Usage.lnk`.
+- **Ubuntu.** `~/.local/bin/ai-usage`, `~/.local/share/applications/ai-usage.desktop`, and `~/.local/share/icons/hicolor/scalable/apps/ai-usage.svg`.
+- **macOS.** `/Applications/AI Usage.app`.
+
+Then delete the clone. To remove your settings and the usage cache too, delete `~/.ai-usage`.
 
 ## Features
 
