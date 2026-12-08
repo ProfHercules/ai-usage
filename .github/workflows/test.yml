@@ -1,0 +1,48 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Proves on a clean machine that each build script, the tests, and the app work. It publishes no binaries.
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+            build: powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
+          - name: ubuntu
+            os: ubuntu-latest
+            build: ./scripts/build-ubuntu.sh && test -s ~/.local/share/applications/ai-usage.desktop
+          - name: macos
+            os: macos-latest
+            build: brew install librsvg && ./scripts/build-macos.sh
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: ${{ matrix.build }}
+      - run: cargo test --release --locked
+      # Proves that the binary starts and renders one frame on a machine without a display.
+      - run: ./target/release/ai-usage --scene demo --snap screenshot.png && test -s screenshot.png
+        shell: bash
+      # The launch check that AGENTS.md gives for Windows, where PowerShell does not wait for a windowed app.
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Start-Process -Wait target\release\ai-usage.exe -ArgumentList "--scene demo --snap check.png"
+          if (-not (Test-Path check.png)) { exit 1 }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: screenshot-${{ matrix.name }}
+          path: screenshot.png
+          if-no-files-found: error
