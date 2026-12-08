@@ -8,12 +8,19 @@ Standalone, native GPU-rendered local AI usage tracker (**Cost & Tokens**) built
 
 Each link downloads the latest [release](https://github.com/ProfHercules/ai-usage/releases/latest). You do not need a GitHub account.
 
-The downloads are not code signed, so Windows and macOS ask you to confirm the first launch.
+The downloads are not code signed, so Windows and macOS can block the first launch. Each section says how to avoid that.
 
 ### Windows
 
-1. Download [ai-usage-windows.exe](https://github.com/ProfHercules/ai-usage/releases/latest/download/ai-usage-windows.exe).
-2. Run it. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway**.
+Run this command in PowerShell. It saves `ai-usage.exe` to your desktop:
+
+```powershell
+curl.exe -L -o "$([Environment]::GetFolderPath('Desktop'))\ai-usage.exe" https://github.com/ProfHercules/ai-usage/releases/latest/download/ai-usage-windows.exe
+```
+
+Then double-click `ai-usage.exe` on the desktop. To update, close the app and run the command again.
+
+Windows shows the **Windows protected your PC** prompt only for files that a browser downloaded. If you download [ai-usage-windows.exe](https://github.com/ProfHercules/ai-usage/releases/latest/download/ai-usage-windows.exe) in a browser instead, click **More info**, then **Run anyway**.
 
 ### Ubuntu
 
