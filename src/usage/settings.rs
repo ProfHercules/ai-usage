@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::format::parse_ymd;
-use super::types::{BreakdownMode, ChartMode, UsageMetric, UsageProviderKind, WindowPreset};
+use super::types::{
+    BreakdownMode, ChartMode, ChartStacking, ChartStyle, UsageMetric, UsageProviderKind,
+    WindowPreset,
+};
 
 pub const CURRENT_SETTINGS_VERSION: u32 = 2;
 
@@ -14,26 +17,27 @@ pub const CURRENT_SETTINGS_VERSION: u32 = 2;
 #[serde(rename_all = "kebab-case")]
 pub enum ThemePreset {
     #[default]
-    IrisDark,
-    T3ChatDark,
+    System,
     Dark,
     Light,
+    IrisDark,
+    T3ChatDark,
 }
 
 impl ThemePreset {
     pub const ALL: &'static [ThemePreset] = &[
-        ThemePreset::IrisDark,
-        ThemePreset::T3ChatDark,
+        ThemePreset::System,
         ThemePreset::Dark,
         ThemePreset::Light,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::IrisDark => "Iris (Dark)",
-            Self::T3ChatDark => "T3 Chat (Dark)",
-            Self::Dark => "Default Dark",
+            Self::System => "System",
+            Self::Dark => "Dark",
             Self::Light => "Light",
+            Self::IrisDark => "Iris",
+            Self::T3ChatDark => "T3 Chat",
         }
     }
 }
@@ -59,7 +63,7 @@ impl TrayDisplayMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::ActiveWindow => "Match app filters",
+            Self::ActiveWindow => "Active window",
             Self::TodayCost => "Today's spend",
             Self::TodayTokens => "Today's tokens",
             Self::IconOnly => "Icon only",
@@ -228,6 +232,10 @@ pub struct AppSettings {
     pub metric: UsageMetric,
     #[serde(default)]
     pub chart_mode: ChartMode,
+    #[serde(default)]
+    pub chart_style: ChartStyle,
+    #[serde(default)]
+    pub chart_stacking: ChartStacking,
     #[serde(default = "default_window")]
     pub window: WindowPreset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,7 +275,7 @@ pub struct AppSettings {
 }
 
 pub fn default_ui_scale() -> f32 {
-    1.15
+    1.0
 }
 
 fn default_metric() -> UsageMetric {
@@ -318,6 +326,8 @@ impl Default for AppSettings {
             ui_scale: default_ui_scale(),
             metric: default_metric(),
             chart_mode: ChartMode::default(),
+            chart_style: ChartStyle::default(),
+            chart_stacking: ChartStacking::default(),
             window: default_window(),
             custom_since_day: None,
             custom_until_day: None,
@@ -502,6 +512,16 @@ impl AppSettings {
             s.chart_mode = v;
         }
         if let Some(v) =
+            parse_field("chart_style").and_then(|v| serde_json::from_value::<ChartStyle>(v).ok())
+        {
+            s.chart_style = v;
+        }
+        if let Some(v) = parse_field("chart_stacking")
+            .and_then(|v| serde_json::from_value::<ChartStacking>(v).ok())
+        {
+            s.chart_stacking = v;
+        }
+        if let Some(v) =
             parse_field("window").and_then(|v| serde_json::from_value::<WindowPreset>(v).ok())
         {
             s.window = v;
@@ -588,6 +608,8 @@ impl AppSettings {
             "ui_scale",
             "metric",
             "chart_mode",
+            "chart_style",
+            "chart_stacking",
             "window",
             "custom_since_day",
             "custom_until_day",
@@ -726,6 +748,8 @@ mod tests {
         // New fields default cleanly & migrate implicit v1 tray default
         assert_eq!(settings.settings_version, CURRENT_SETTINGS_VERSION);
         assert_eq!(settings.chart_mode, ChartMode::Periodic);
+        assert_eq!(settings.chart_style, ChartStyle::Line);
+        assert_eq!(settings.chart_stacking, ChartStacking::Unstacked);
         assert_eq!(settings.breakdown, BreakdownMode::Model);
         assert!(settings.selected_projects.is_empty());
         assert_eq!(settings.window_placement, None);
@@ -799,6 +823,8 @@ mod tests {
             ui_scale: 1.3,
             metric: UsageMetric::Cost,
             chart_mode: ChartMode::Cumulative,
+            chart_style: ChartStyle::Bar,
+            chart_stacking: ChartStacking::Stacked,
             window: WindowPreset::Custom,
             custom_since_day: Some("2026-03-01".to_string()),
             custom_until_day: Some("2026-03-15".to_string()),
@@ -817,6 +843,8 @@ mod tests {
 
         let json = serde_json::to_string_pretty(&original).expect("serialize settings");
         assert!(json.contains("\"cumulative\""));
+        assert!(json.contains("\"bar\""));
+        assert!(json.contains("\"stacked\""));
         assert!(json.contains("\"today-cost\""));
         assert!(json.contains("\"minute1\""));
 
@@ -829,6 +857,8 @@ mod tests {
         assert_eq!(restored.ui_scale, original.ui_scale);
         assert_eq!(restored.metric, original.metric);
         assert_eq!(restored.chart_mode, original.chart_mode);
+        assert_eq!(restored.chart_style, original.chart_style);
+        assert_eq!(restored.chart_stacking, original.chart_stacking);
         assert_eq!(restored.window, original.window);
         assert_eq!(restored.custom_since_day, original.custom_since_day);
         assert_eq!(restored.custom_until_day, original.custom_until_day);
@@ -876,7 +906,7 @@ mod tests {
     fn tray_display_mode_all_and_labels() {
         assert_eq!(TrayDisplayMode::ALL.len(), 4);
         assert_eq!(TrayDisplayMode::ALL[0], TrayDisplayMode::ActiveWindow);
-        assert_eq!(TrayDisplayMode::ActiveWindow.label(), "Match app filters");
+        assert_eq!(TrayDisplayMode::ActiveWindow.label(), "Active window");
         assert_eq!(TrayDisplayMode::TodayCost.label(), "Today's spend");
         assert_eq!(TrayDisplayMode::TodayTokens.label(), "Today's tokens");
         assert_eq!(TrayDisplayMode::IconOnly.label(), "Icon only");

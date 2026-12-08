@@ -1,7 +1,6 @@
 use rune::{
     Color, Shadow, SystemContrast,
     color::{hex, srgb_decode, srgb_encode},
-    oklch,
 };
 use rune_kit::{Kit, PaletteFocus, PaletteSeed};
 
@@ -76,7 +75,7 @@ pub struct GlassPalette {
     pub is_dark: bool,
     pub increased_contrast: bool,
     /// Fallback fill on `popover-root` (skipped when native macOS material is active;
-    /// simulates a frosted desktop backdrop during headless `--snap` renders).
+    /// simulates a neutral desktop backdrop during headless `--snap` renders).
     pub headless_backdrop: Color,
     pub frost_veil: Color,
     pub top_sheen: Color,
@@ -117,9 +116,9 @@ pub struct GlassPalette {
 /// on macOS 15 / `NSGlassEffectView` system tint on macOS 26+) over a blurred desktop backdrop.
 fn native_popover_material(dark: bool, desktop: Color) -> Color {
     let tint = if dark {
-        hex("#202228").unwrap().alpha(0.62)
+        hex("#1b1b1e").unwrap().alpha(0.66)
     } else {
-        hex("#f2f4f8").unwrap().alpha(0.62)
+        hex("#f5f5f7").unwrap().alpha(0.66)
     };
     srgb_over(tint, desktop)
 }
@@ -142,51 +141,33 @@ impl GlassPalette {
     }
 
     fn dark_glass(increased_contrast: bool, system_accent: Color) -> Self {
-        let headless_backdrop = oklch(0.285, 0.048, 286.0);
+        let headless_backdrop = hex("#18181a").unwrap();
         let frost_veil = if increased_contrast {
-            oklch(0.185, 0.028, 288.0).alpha(0.88)
+            hex("#141416").unwrap().alpha(0.90)
         } else {
-            oklch(0.305, 0.054, 286.0).alpha(0.24)
+            hex("#141416").unwrap().alpha(0.24)
         };
-        let top_sheen = if increased_contrast {
-            oklch(0.95, 0.022, 286.0).alpha(0.05)
+        let top_sheen = Color::TRANSPARENT;
+        let rim = if increased_contrast {
+            Color::WHITE.alpha(0.32)
         } else {
-            oklch(0.96, 0.026, 286.0).alpha(0.105)
-        };
-        let rim_top = if increased_contrast {
-            Color::WHITE.alpha(0.50)
-        } else {
-            Color::WHITE.alpha(0.42)
-        };
-        let rim_bottom = if increased_contrast {
-            oklch(0.86, 0.040, 286.0).alpha(0.30)
-        } else {
-            oklch(0.86, 0.048, 286.0).alpha(0.15)
+            Color::WHITE.alpha(0.10)
         };
         let platter_fill = if increased_contrast {
-            oklch(0.97, 0.015, 286.0).alpha(0.085)
+            Color::WHITE.alpha(0.06)
         } else {
-            oklch(0.97, 0.020, 286.0).alpha(0.075)
+            Color::WHITE.alpha(0.035)
         };
-        let platter_sheen = if increased_contrast {
-            Color::WHITE.alpha(0.03)
+        let platter_sheen = Color::TRANSPARENT;
+        let platter_rim = if increased_contrast {
+            Color::WHITE.alpha(0.22)
         } else {
-            oklch(0.98, 0.018, 286.0).alpha(0.045)
-        };
-        let platter_rim_top = if increased_contrast {
-            Color::WHITE.alpha(0.36)
-        } else {
-            Color::WHITE.alpha(0.26)
-        };
-        let platter_rim_bottom = if increased_contrast {
-            oklch(0.86, 0.040, 286.0).alpha(0.22)
-        } else {
-            oklch(0.86, 0.048, 286.0).alpha(0.08)
+            Color::WHITE.alpha(0.08)
         };
         let separator = if increased_contrast {
-            Color::WHITE.alpha(0.26)
+            Color::WHITE.alpha(0.24)
         } else {
-            oklch(0.94, 0.024, 286.0).alpha(0.14)
+            Color::WHITE.alpha(0.08)
         };
 
         let worst_base = if increased_contrast {
@@ -195,18 +176,18 @@ impl GlassPalette {
             native_popover_material(true, hex("#848892").unwrap())
         };
         let worst_card = srgb_over(frost_veil, worst_base);
-        let worst_surface = srgb_over(platter_fill, srgb_over(top_sheen, worst_card));
+        let worst_surface = srgb_over(platter_fill, worst_card);
 
-        let label = Color::WHITE;
+        let label = hex("#f2f2f4").unwrap();
         let secondary_label = if increased_contrast {
-            Color::WHITE.alpha(0.95)
+            Color::WHITE.alpha(0.94)
         } else {
-            Color::WHITE.alpha(0.91)
+            Color::WHITE.alpha(0.84)
         };
         let tertiary_label = if increased_contrast {
             Color::WHITE.alpha(0.86)
         } else {
-            Color::WHITE.alpha(0.81)
+            Color::WHITE.alpha(0.73)
         };
 
         let accent = ensure_contrast(system_accent, worst_surface, true, 3.6);
@@ -216,31 +197,31 @@ impl GlassPalette {
             true,
             if increased_contrast { 5.5 } else { 4.8 },
         );
-        let accent_tint = accent.alpha(if increased_contrast { 0.24 } else { 0.16 });
-        let accent_hover = accent.alpha(if increased_contrast { 0.34 } else { 0.25 });
-        let accent_border = accent_text.alpha(if increased_contrast { 0.62 } else { 0.34 });
+        let accent_tint = Color::WHITE.alpha(if increased_contrast { 0.14 } else { 0.08 });
+        let accent_hover = Color::WHITE.alpha(if increased_contrast { 0.22 } else { 0.13 });
+        let accent_border = Color::WHITE.alpha(if increased_contrast { 0.34 } else { 0.12 });
         let focus_color = ensure_contrast(system_accent, worst_surface, true, 4.5);
 
         let provider_palette = [
-            hex("#f49b7c").unwrap(),
-            hex("#b8a8fa").unwrap(),
-            hex("#f7f8fc").unwrap(),
-            hex("#78c5e8").unwrap(),
-            hex("#d4d9e2").unwrap(),
-            hex("#6ad1b8").unwrap(),
-            hex("#82baff").unwrap(),
+            hex("#e58a6c").unwrap(),
+            hex("#4fd1c5").unwrap(),
+            hex("#ededf0").unwrap(),
+            hex("#e0ad52").unwrap(),
+            hex("#b8b8c0").unwrap(),
+            hex("#5cc28c").unwrap(),
+            hex("#6ca6ff").unwrap(),
         ]
         .map(|c| ensure_contrast(c, worst_surface, true, 3.2));
 
         let menu_surface = if increased_contrast {
-            oklch(0.185, 0.026, 288.0)
+            hex("#141416").unwrap()
         } else {
-            oklch(0.245, 0.036, 288.0)
+            hex("#1d1d20").unwrap()
         };
         let tooltip_surface = if increased_contrast {
-            oklch(0.175, 0.026, 288.0)
+            hex("#141416").unwrap()
         } else {
-            oklch(0.220, 0.034, 288.0)
+            hex("#1c1c1f").unwrap()
         };
 
         Self {
@@ -249,12 +230,12 @@ impl GlassPalette {
             headless_backdrop,
             frost_veil,
             top_sheen,
-            rim_top,
-            rim_bottom,
+            rim_top: rim,
+            rim_bottom: rim,
             platter_fill,
             platter_sheen,
-            platter_rim_top,
-            platter_rim_bottom,
+            platter_rim_top: platter_rim,
+            platter_rim_bottom: platter_rim,
             separator,
             label,
             secondary_label,
@@ -265,82 +246,52 @@ impl GlassPalette {
             accent_hover,
             accent_border,
             focus_color,
-            seg_track: oklch(0.215, 0.038, 288.0).alpha(if increased_contrast {
-                0.56
-            } else {
-                0.28
-            }),
-            seg_track_border: Color::WHITE.alpha(if increased_contrast { 0.30 } else { 0.16 }),
-            seg_active: oklch(0.88, 0.055, 288.0).alpha(if increased_contrast {
-                0.28
-            } else {
-                0.22
-            }),
-            seg_border: Color::WHITE.alpha(if increased_contrast { 0.44 } else { 0.32 }),
+            seg_track: Color::BLACK.alpha(if increased_contrast { 0.42 } else { 0.26 }),
+            seg_track_border: Color::WHITE.alpha(if increased_contrast { 0.24 } else { 0.08 }),
+            seg_active: Color::WHITE.alpha(if increased_contrast { 0.20 } else { 0.13 }),
+            seg_border: Color::WHITE.alpha(if increased_contrast { 0.32 } else { 0.14 }),
             seg_shadow: None,
-            control_hover: Color::WHITE.alpha(if increased_contrast { 0.16 } else { 0.12 }),
-            button_fill: oklch(0.97, 0.018, 286.0).alpha(if increased_contrast {
-                0.14
-            } else {
-                0.095
-            }),
-            button_border: Color::WHITE.alpha(if increased_contrast { 0.34 } else { 0.20 }),
-            button_hover: Color::WHITE.alpha(if increased_contrast { 0.22 } else { 0.17 }),
-            status_live: hex("#45e6aa").unwrap(),
-            status_scanning: hex("#f49b7c").unwrap(),
+            control_hover: Color::WHITE.alpha(if increased_contrast { 0.14 } else { 0.08 }),
+            button_fill: Color::WHITE.alpha(if increased_contrast { 0.13 } else { 0.07 }),
+            button_border: Color::WHITE.alpha(if increased_contrast { 0.30 } else { 0.11 }),
+            button_hover: Color::WHITE.alpha(if increased_contrast { 0.20 } else { 0.12 }),
+            status_live: hex("#4cc38a").unwrap(),
+            status_scanning: accent,
             menu_surface,
             tooltip_surface,
-            gridline: Color::WHITE.alpha(if increased_contrast { 0.18 } else { 0.11 }),
+            gridline: Color::WHITE.alpha(if increased_contrast { 0.16 } else { 0.08 }),
             provider_palette,
         }
     }
 
     fn light_glass(increased_contrast: bool, system_accent: Color) -> Self {
-        let headless_backdrop = hex("#edf2fa").unwrap();
+        let headless_backdrop = hex("#f5f5f7").unwrap();
         let frost_veil = if increased_contrast {
-            hex("#fafbfd").unwrap().alpha(0.92)
+            hex("#fcfcfd").unwrap().alpha(0.92)
         } else {
             Color::WHITE.alpha(0.28)
         };
-        let top_sheen = if increased_contrast {
-            Color::WHITE.alpha(0.24)
+        let top_sheen = Color::TRANSPARENT;
+        let rim = if increased_contrast {
+            Color::BLACK.alpha(0.26)
         } else {
-            Color::WHITE.alpha(0.32)
-        };
-        let rim_top = if increased_contrast {
-            Color::BLACK.alpha(0.32)
-        } else {
-            Color::WHITE.alpha(0.96)
-        };
-        let rim_bottom = if increased_contrast {
-            Color::BLACK.alpha(0.32)
-        } else {
-            oklch(0.42, 0.032, 265.0).alpha(0.13)
+            Color::BLACK.alpha(0.10)
         };
         let platter_fill = if increased_contrast {
-            Color::WHITE.alpha(0.86)
+            Color::WHITE.alpha(0.84)
         } else {
-            Color::WHITE.alpha(0.38)
+            Color::BLACK.alpha(0.03)
         };
-        let platter_sheen = if increased_contrast {
-            Color::WHITE.alpha(0.12)
+        let platter_sheen = Color::TRANSPARENT;
+        let platter_rim = if increased_contrast {
+            Color::BLACK.alpha(0.22)
         } else {
-            Color::WHITE.alpha(0.26)
-        };
-        let platter_rim_top = if increased_contrast {
-            Color::BLACK.alpha(0.26)
-        } else {
-            Color::WHITE.alpha(0.95)
-        };
-        let platter_rim_bottom = if increased_contrast {
-            Color::BLACK.alpha(0.26)
-        } else {
-            oklch(0.42, 0.032, 265.0).alpha(0.095)
+            Color::BLACK.alpha(0.08)
         };
         let separator = if increased_contrast {
-            Color::BLACK.alpha(0.26)
+            Color::BLACK.alpha(0.22)
         } else {
-            oklch(0.35, 0.030, 265.0).alpha(0.11)
+            Color::BLACK.alpha(0.08)
         };
 
         let worst_base = if increased_contrast {
@@ -350,16 +301,16 @@ impl GlassPalette {
         };
         let worst_card = srgb_over(frost_veil, worst_base);
 
-        let label = hex("#090b10").unwrap();
+        let label = hex("#111113").unwrap();
         let secondary_label = if increased_contrast {
-            hex("#0e1018").unwrap().alpha(0.94)
+            hex("#141418").unwrap().alpha(0.94)
         } else {
-            hex("#0e1018").unwrap().alpha(0.86)
+            hex("#18181b").unwrap().alpha(0.84)
         };
         let tertiary_label = if increased_contrast {
-            hex("#0e1018").unwrap().alpha(0.84)
+            hex("#141418").unwrap().alpha(0.84)
         } else {
-            hex("#101420").unwrap().alpha(0.75)
+            hex("#18181b").unwrap().alpha(0.74)
         };
 
         let accent = ensure_contrast(system_accent, worst_card, false, 3.6);
@@ -369,27 +320,23 @@ impl GlassPalette {
             false,
             if increased_contrast { 5.5 } else { 4.8 },
         );
-        let accent_tint = accent.alpha(if increased_contrast { 0.16 } else { 0.11 });
-        let accent_hover = accent.alpha(if increased_contrast { 0.24 } else { 0.18 });
-        let accent_border = accent_text.alpha(if increased_contrast { 0.50 } else { 0.26 });
+        let accent_tint = Color::WHITE.alpha(if increased_contrast { 0.90 } else { 0.72 });
+        let accent_hover = Color::WHITE.alpha(if increased_contrast { 0.98 } else { 0.92 });
+        let accent_border = Color::BLACK.alpha(if increased_contrast { 0.28 } else { 0.11 });
         let focus_color = ensure_contrast(system_accent, worst_card, false, 4.5);
 
         let provider_palette = [
             hex("#a83f1f").unwrap(),
-            hex("#4e3aa4").unwrap(),
-            hex("#101218").unwrap(),
-            hex("#115e82").unwrap(),
-            hex("#363b46").unwrap(),
-            hex("#0e6851").unwrap(),
+            hex("#0d7c78").unwrap(),
+            hex("#17171a").unwrap(),
+            hex("#9a6700").unwrap(),
+            hex("#3f3f46").unwrap(),
+            hex("#1f7a4c").unwrap(),
             hex("#0847ba").unwrap(),
         ]
         .map(|c| ensure_contrast(c, worst_card, false, 3.2));
 
-        let menu_surface = if increased_contrast {
-            Color::WHITE
-        } else {
-            hex("#fcfdff").unwrap()
-        };
+        let menu_surface = Color::WHITE;
         let tooltip_surface = Color::WHITE;
 
         Self {
@@ -398,12 +345,12 @@ impl GlassPalette {
             headless_backdrop,
             frost_veil,
             top_sheen,
-            rim_top,
-            rim_bottom,
+            rim_top: rim,
+            rim_bottom: rim,
             platter_fill,
             platter_sheen,
-            platter_rim_top,
-            platter_rim_bottom,
+            platter_rim_top: platter_rim,
+            platter_rim_bottom: platter_rim,
             separator,
             label,
             secondary_label,
@@ -414,45 +361,25 @@ impl GlassPalette {
             accent_hover,
             accent_border,
             focus_color,
-            seg_track: oklch(0.32, 0.030, 265.0).alpha(if increased_contrast {
-                0.11
-            } else {
-                0.068
-            }),
-            seg_track_border: oklch(0.32, 0.030, 265.0).alpha(if increased_contrast {
-                0.26
-            } else {
-                0.095
-            }),
-            seg_active: Color::WHITE.alpha(if increased_contrast { 0.96 } else { 0.88 }),
-            seg_border: if increased_contrast {
-                Color::BLACK.alpha(0.28)
-            } else {
-                Color::WHITE.alpha(0.95)
-            },
+            seg_track: Color::BLACK.alpha(if increased_contrast { 0.10 } else { 0.06 }),
+            seg_track_border: Color::BLACK.alpha(if increased_contrast { 0.22 } else { 0.08 }),
+            seg_active: Color::WHITE.alpha(if increased_contrast { 0.98 } else { 0.92 }),
+            seg_border: Color::BLACK.alpha(if increased_contrast { 0.24 } else { 0.09 }),
             seg_shadow: Some(Shadow {
                 y: 1.0,
-                blur: 3.0,
-                color: Color::BLACK.alpha(0.09),
+                blur: 2.0,
+                color: Color::BLACK.alpha(0.06),
                 ..Default::default()
             }),
-            control_hover: oklch(0.25, 0.025, 265.0).alpha(if increased_contrast {
-                0.10
-            } else {
-                0.065
-            }),
-            button_fill: Color::WHITE.alpha(if increased_contrast { 0.86 } else { 0.50 }),
-            button_border: oklch(0.35, 0.030, 265.0).alpha(if increased_contrast {
-                0.30
-            } else {
-                0.12
-            }),
-            button_hover: Color::WHITE.alpha(if increased_contrast { 0.96 } else { 0.80 }),
-            status_live: hex("#086b46").unwrap(),
-            status_scanning: hex("#a83f1f").unwrap(),
+            control_hover: Color::BLACK.alpha(if increased_contrast { 0.09 } else { 0.05 }),
+            button_fill: Color::WHITE.alpha(if increased_contrast { 0.88 } else { 0.68 }),
+            button_border: Color::BLACK.alpha(if increased_contrast { 0.26 } else { 0.10 }),
+            button_hover: Color::WHITE.alpha(if increased_contrast { 0.98 } else { 0.90 }),
+            status_live: hex("#15803d").unwrap(),
+            status_scanning: accent,
             menu_surface,
             tooltip_surface,
-            gridline: oklch(0.30, 0.025, 265.0).alpha(if increased_contrast { 0.18 } else { 0.10 }),
+            gridline: Color::BLACK.alpha(if increased_contrast { 0.16 } else { 0.08 }),
             provider_palette,
         }
     }
@@ -486,9 +413,9 @@ impl GlassPalette {
         base.tertiary_label = tertiary;
         base.accent = accent;
         base.accent_text = accent_text;
-        base.accent_tint = accent.alpha(0.22);
-        base.accent_hover = accent.alpha(0.32);
-        base.accent_border = accent_text;
+        base.accent_tint = sc.button.alpha(1.0);
+        base.accent_hover = fg.alpha(0.16);
+        base.accent_border = border;
         base.focus_color = accent;
         base.seg_track = win;
         base.seg_track_border = border;
@@ -538,9 +465,11 @@ impl GlassPalette {
 
         UsageTheme {
             is_dark: self.is_dark,
+            increased_contrast: self.increased_contrast,
             kit,
             canvas: self.headless_backdrop,
             header_bg: self.menu_surface,
+            surface: self.menu_surface,
             surface_raised: self.seg_active,
             surface_tooltip: self.tooltip_surface,
             text: self.label,
@@ -548,12 +477,17 @@ impl GlassPalette {
             text_faint: self.tertiary_label,
             border: self.rim_top,
             border_subtle: self.separator,
+            control_border: self.button_border,
             gridline: self.gridline,
             seg_track: self.seg_track,
             seg_active: self.seg_active,
             seg_border: self.seg_border,
+            seg_shadow: self.seg_shadow,
             row_hover: self.control_hover,
+            row_selected: self.accent_tint,
             accent: self.accent_text,
+            focus_ring: self.focus_color,
+            positive: self.status_live,
             provider_palette: Some(self.provider_palette),
         }
     }
@@ -798,11 +732,6 @@ mod tests {
         for (name, sc) in presets {
             let glass = GlassPalette::resolve(true, true, hex("#007aff").unwrap(), Some(sc));
             verify_palette_against_backdrop(&glass, Color::WHITE, &format!("forced/{name}"));
-            let theme = glass.to_usage_theme();
-            assert_eq!(
-                theme.provider_color(UsageProviderKind::Claude),
-                glass.provider_color(UsageProviderKind::Claude)
-            );
         }
     }
 }

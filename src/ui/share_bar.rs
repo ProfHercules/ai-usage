@@ -2,7 +2,7 @@ use rune::{Color, El, col, el, row, text};
 
 use crate::usage::format::format_percent;
 
-use super::theme::{UsageTheme, tnum};
+use super::theme::{UsageTheme, num_font, ui_font};
 
 pub struct ShareSegment {
     pub label: &'static str,
@@ -28,18 +28,30 @@ pub fn render_share_bar(
         .w_full()
         .justify_between()
         .center_y()
-        .child(text(title).font(tnum(13.5, 500.0, 18.0)).color(theme.text));
+        .gap(8.0)
+        .child(
+            text(title)
+                .role("heading")
+                .level(2)
+                .font(ui_font(14.0, 500.0, 20.0))
+                .color(theme.text),
+        );
     if let Some(aside_el) = aside {
         header = header.child(aside_el);
     }
 
-    // Segmented horizontal bar (8px tall, 2px gaps, pill ends)
-    let mut bar = row().w_full().h(8.0).gap(2.0).clip_rounded(4.0);
+    let mut bar = row()
+        .w_full()
+        .h(8.0)
+        .gap(1.5)
+        .radius(2.5)
+        .clip_rounded(2.5)
+        .fill(theme.seg_track);
     for (idx, seg) in visible.iter().enumerate() {
         let share = (seg.value / total) as f32;
         let weight = (share * 1000.0).max(1.0);
         let tip = format!(
-            "{} · {} · {}",
+            "{} {} ({})",
             seg.label,
             format_value(seg.value),
             format_percent(seg.value / total)
@@ -48,31 +60,29 @@ pub fn render_share_bar(
             .key(format!("{key}-seg-{idx}"))
             .grow(weight)
             .shrink()
-            .min_w(4.0)
+            .min_w(3.0)
             .h(8.0)
-            .radius(2.0)
             .fill(seg.color)
             .label(tip);
         bar = bar.child(seg_el);
     }
 
-    // Inline wrapping legend with square swatches
-    let mut legend = row().w_full().flex_wrap().gap(16.0);
+    let mut legend = row().w_full().flex_wrap().gaps(8.0, 20.0);
     for (idx, seg) in visible.iter().enumerate() {
         legend = legend.child(
             row()
                 .key(format!("{key}-leg-{idx}"))
                 .center_y()
                 .gap(6.0)
-                .child(el().size(7.0, 7.0).radius(1.5).fill(seg.color))
+                .child(el().size(8.0, 8.0).radius(2.0).fill(seg.color))
                 .child(
                     text(seg.label)
-                        .font(tnum(12.0, 400.0, 16.0))
+                        .font(ui_font(12.0, 400.0, 16.0))
                         .color(theme.text_muted),
                 )
                 .child(
                     text(format_value(seg.value))
-                        .font(tnum(12.0, 500.0, 16.0))
+                        .font(num_font(12.0, 500.0, 16.0))
                         .color(theme.text),
                 ),
         );
@@ -82,7 +92,7 @@ pub fn render_share_bar(
         col()
             .key(key)
             .w_full()
-            .gap(10.0)
+            .gap(12.0)
             .child(header)
             .child(bar)
             .child(legend),
