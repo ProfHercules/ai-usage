@@ -1,0 +1,51 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+            build: powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
+            binary: target/release/ai-usage.exe
+          - name: ubuntu
+            os: ubuntu-latest
+            build: ./scripts/build-ubuntu.sh
+            binary: target/release/ai-usage
+          # macOS runs the script to prove it on a clean machine. It uploads nothing, because
+          # Gatekeeper blocks a downloaded ad-hoc signed app.
+          - name: macos
+            os: macos-latest
+            build: brew install librsvg && ./scripts/build-macos.sh
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: ${{ matrix.build }}
+      - run: cargo test --release --locked
+      # Proves that the binary starts and renders one frame on a machine without a display.
+      - run: ./target/release/ai-usage --scene demo --snap screenshot.png && test -s screenshot.png
+        shell: bash
+      - uses: actions/upload-artifact@v7
+        with:
+          name: screenshot-${{ matrix.name }}
+          path: screenshot.png
+          if-no-files-found: error
+      - if: matrix.binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: ai-usage-${{ matrix.name }}
+          path: ${{ matrix.binary }}
+          if-no-files-found: error
