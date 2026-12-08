@@ -1,8 +1,8 @@
 # ai-usage
 
-Standalone, native GPU-rendered local AI usage tracker (**Cost & Tokens**) built in Rust with [Rune](https://github.com/anomalyco/rune), ported from [T3 Code](https://github.com/pingdotgg/t3code)'s usage meter.
+AI Usage is a desktop app that shows how many tokens your local AI coding tools used and what those tokens cost. The app is written in Rust with [Rune](https://github.com/anomalyco/rune). Its usage scanner is ported from the usage meter of [T3 Code](https://github.com/pingdotgg/t3code).
 
-100% passive local log/database scanning — no OAuth/keychain reads, no CLI subprocess spawning, and no subscription Limits polling.
+The app reads the logs that those tools already write on your computer. It reads no keychain and no OAuth token, and it starts no other programs. Its only network request downloads the LiteLLM price list.
 
 ## Install
 
@@ -129,102 +129,102 @@ Then delete the clone. To remove your settings and the usage cache too, delete `
 
 ## Features
 
-- **Native macOS Menu Bar Tray & Apple HIG Frosted Glass Popover**:
-  - Lives in the macOS Menu Bar with a monochrome template icon and live tabular-digit readout (`Match app filters` by default so the menu bar mirrors the active hero number, or `Today's spend`, `Today's tokens`, or `Icon only`).
-  - **Left-click** expands a frosted glass **Usage Summary Popover** (`NSGlassEffectView` on macOS 26+ / behind-window vibrancy on macOS 15 with concentric continuous corners, automatic Light/Dark & Increase Contrast adaptation, and WCAG AA/AAA verified contrast) anchored directly underneath the menu bar icon (without opening or activating the full desktop app): shows active window + Today totals, interactive multi-provider smooth trend graph with hover tooltip, quick `Cost`/`Tokens`, Time Range (`24h`/`7d`/`30d`/`90d`/`All`), and `Daily`/`Cumulative` switches, proportional provider breakdown, a `⋯` menu, and a **Show Full App (`⌘O`)** action.
-  - **Right-click** (or Control-click) opens a native macOS menu with filtered Today & active-window totals, top providers, **Show Full App**, **Auto-Refresh**, quick Metric / Time Range / Menu Bar Display switchers, and **Menu Bar Only (Hide Dock Icon)** mode.
-  - **Smart Background Refresh**: keeps the top bar and popover continuously up to date via a persistent, low-overhead background scanner (`Every 30s` by default; configurable to `Off`, `15s`, `30s`, `1m`, or `5m`). Reuses the warm in-memory SQLite checkpoint index so idle ticks do near-zero work, automatically rolls over hourly/midnight boundaries, and incrementally refreshes on popover open.
-  - Closing the full window (`⌘W` or red close button) hides to the Menu Bar while background refresh stays active; `⌘Q` or **Quit AI Usage** exits cleanly.
-  - Launch quietly into the Menu Bar with `--tray` (or `--menu-bar`).
-- **Persistent Window & UI State**:
-  - Automatically restores your window position, size, and maximized state across launches (safely clamped onto connected displays if a monitor was disconnected).
-  - Persists theme, UI zoom scale, metric (`Cost`/`Tokens`), chart mode (**Periodic** / **Cumulative**), time window (including custom date bounds), breakdown tab (`Model`/`Project`/`Time`), multi-selected projects, hidden providers, custom model prices/aliases, Auto-Refresh cadence, and Menu Bar preferences in `~/.ai-usage/settings.json`.
-- **Passive Local Scanning** across 7 local AI coding tool stores:
-  - **Claude Code** (`~/.claude/projects/**/*.jsonl[.zst]` or `$CLAUDE_CONFIG_DIR`)
-  - **Codex** (`~/.codex/{sessions,archived_sessions}/**/*.jsonl[.zst]` or `$CODEX_HOME`)
-  - **Antigravity** (`~/.gemini/antigravity*`, `~/.config/antigravity`, `~/.t3/userdata/providers/antigravity/*/antigravity-acp` SQLite `*.db` zero-copy protobuf metadata or `$ANTIGRAVITY_DATA_DIR`)
-  - **OpenCode** (`~/.local/share/opencode/opencode*.db` + legacy `storage/message/**/*.json` or `$OPENCODE_DATA_DIR`)
-  - **Grok Build** (`~/.grok/sessions/**/updates.jsonl` or `$GROK_HOME`)
-  - **Pi** (`~/.pi/agent/sessions/**/*.jsonl` or `$PI_CODING_AGENT_SESSION_DIR` / `$PI_CODING_AGENT_DIR`)
-  - **Muse Code** (`~/.local/share/muse/sessions/**/session.jsonl` or `$MUSE_HOME`)
-- **Fast Multi-Core & Incremental Streaming**:
-  - Persists parsed file/DB checkpoints in a SQLite WAL cache (`~/.ai-usage/usage-cache.db`, schema v3) with unlimited default retention (`retention_days: null`).
-  - Hydrates cached records immediately at startup, then runs a multi-core `std::thread::scope` worker pool newest-first while streaming live incremental snapshots (`~150ms` cadence) and showing a `2px` header progress/shimmer bar during scans and window rebuilds.
-- **Extended & Custom Time Ranges**:
-  - Preset ranges: `24h`, `7d`, `30d`, `90d`, `6m`, `1y`, `All`, and `Custom` (`YYYY-MM-DD` start/end dialog with quick presets: *This month*, *Last month*, *YTD*, *Last 6m*, *Last year*, *All time*).
-  - Automatically adapts trend chart and breakdown resolution between **Hour**, **Day**, **Week**, and **Month**.
-- **Multi-Select Project Filtering**:
-  - Extracts workspace/cwd paths across all 7 providers, disambiguates duplicate folder names (`parent/name`), and groups records into `Breakdown → Project`.
-  - Filter by one or multiple related repositories using the searchable **Project Picker** popover (checkboxes, live search, `Select N` bulk include, `Only` solo button, and quick `×` clear) or by clicking rows in the **Project** breakdown table.
-- **Live UI Scaling & Custom App Icon**:
-  - Launches at `1320×920` (or your last saved geometry) with `115%` default scale (`ui_scale: 1.15`) and supports live scaling (`85%`–`160%`) via `Cmd+=` / `Cmd+-` / `Cmd+0` or the Appearance menu (`100%`, `115%`, `125%`, `140%`).
-  - Registers a custom Iris Dark squircle Dock icon at startup via `rune::set_app_icon` and includes `./scripts/bundle-app.sh` to package and install `AI Usage.app`.
-- **Accurate Cost & Cache Pricing**:
-  - Fetches and caches LiteLLM's `model_prices_and_context_window.json` locally for 24h (`~/.ai-usage/usage-model-rates.json`) with built-in offline fallback rates.
-  - Handles context-window tiers (`_above_Xk_tokens`), speed tiers (`standard`, `fast`, `ultrafast`), 5m vs 1h cache writes, and cache savings calculations.
-  - Supports persistent **custom per-million USD overrides** and **model aliases** (`Local → Custom model prices…`, saved in `~/.ai-usage/settings.json`).
+- **Seven tools.** AI Usage reads the usage that Claude Code, Codex, Antigravity, OpenCode, Grok Build, Pi, and Muse Code record on your computer.
+- **Cost and tokens.** The main window shows a total, a trend chart, and a breakdown by model, project, or time. You can switch between cost and tokens.
+- **Time ranges.** Select `24h`, `7d`, `30d`, `90d`, `6m`, `1y`, `All`, or a custom range of dates. The chart changes its resolution between hour, day, week, and month to fit the range.
+- **Filters.** Filter by one or more projects, and hide providers. The app groups a session under the Git repository that contains the session's folder, so a worktree counts toward its repository.
+- **Charts.** Show the trend as lines or bars, stacked or unstacked, per period or cumulative.
+- **Prices.** The app downloads the LiteLLM price list and keeps the copy for 6 hours. Without a network, the app uses built-in prices. You can set a custom price or an alias for a model.
+- **Fast scans.** The app caches the records that it parsed, so a later scan reads only the files that changed. Results appear while a scan runs.
+- **Saved state.** The app restores the window position, the filters, and the settings when you open it again.
+- **macOS menu bar.** A menu bar item shows a live readout. A left-click opens a popover with a summary and a chart. A right-click opens a menu. The app refreshes in the background every 30 seconds by default. When you close the main window, the app stays in the menu bar.
 
-## Running
+### Where the app reads usage
+
+All paths are under your home directory. An environment variable replaces the default location.
+
+| Tool | Default location | Environment variable |
+| --- | --- | --- |
+| Claude Code | `~/.claude/projects` | `CLAUDE_CONFIG_DIR` |
+| Codex | `~/.codex/sessions` and `~/.codex/archived_sessions` | `CODEX_HOME` |
+| Antigravity | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity-ide`, `~/.gemini/antigravity-backup`, and `~/.config/antigravity` | `ANTIGRAVITY_DATA_DIR` |
+| OpenCode | `~/.local/share/opencode` | `OPENCODE_DATA_DIR` |
+| Grok Build | `~/.grok/sessions` | `GROK_HOME` |
+| Pi | `~/.pi/agent/sessions` | `PI_CODING_AGENT_SESSION_DIR` or `PI_CODING_AGENT_DIR` |
+| Muse Code | `~/.local/share/muse/sessions` | `MUSE_HOME` |
+
+The app also reads the Codex data and the Antigravity data that T3 Code keeps under `~/.t3`.
+
+### Settings
+
+To open the Settings window, press `Cmd+,` on macOS or `Ctrl+,` on Windows and Ubuntu.
+
+| Section | Settings |
+| --- | --- |
+| Appearance | The theme (System, Dark, or Light) and the window scale (90%, 100%, 115%, or 125%). |
+| Charts | The chart style (Line or Bar) and the series layout (Unstacked or Stacked). |
+| Menu bar | The auto-refresh interval (Off, 15s, 30s, 1m, or 5m), the menu bar readout (Match filters, Today's cost, Today's tokens, or Icon only), and **Hide Dock icon**. |
+| Pricing | Custom model prices and aliases. |
+
+### Files that the app writes
+
+The app writes only to `~/.ai-usage`. The `AI_USAGE_DATA_DIR` environment variable moves that folder.
+
+| File | Contents |
+| --- | --- |
+| `settings.json` | Your settings, filters, and window position. |
+| `usage-cache.db` | The parsed usage records. |
+| `usage-model-rates.json` | The downloaded price list. |
+
+### Keyboard shortcuts
+
+On Windows and Ubuntu, press `Ctrl` where this table says `Cmd`.
+
+| Key | Action |
+| --- | --- |
+| `C` | Show cost. |
+| `T` | Show tokens. |
+| `1` to `7` | Select `24h`, `7d`, `30d`, `90d`, `All`, `6m`, or `1y`. |
+| `R` or `Cmd+R` | Scan the logs again. |
+| `Cmd+=` and `Cmd+-` | Zoom in or out by 10%, between 85% and 160%. |
+| `Cmd+0` | Reset the zoom to 100%. |
+| `Cmd+,` | Open the Settings window. |
+| `Cmd+W` | On macOS, hide the window to the menu bar. |
+| `Cmd+Q` | Quit AI Usage. |
+| `Esc` | Close the open menu, popover, or dialog. |
+
+## Run from the clone
+
+These commands are for work on the code. To install the app, use the build script for your platform.
 
 ```bash
-# Launch with your real local AI logs
+# Run with your own logs.
 cargo run --release
 
-# Or run the built binary directly
-./target/release/ai-usage
-
-# Start quietly in the macOS Menu Bar without opening a window
+# On macOS, start in the menu bar without a window.
 ./target/release/ai-usage --tray
-
-# Build a standalone macOS .app bundle with AppIcon.icns
-./scripts/bundle-app.sh
-open "target/release/AI Usage.app"
-
-# Build, install to /Applications/AI Usage.app, and ad-hoc codesign
-./scripts/bundle-app.sh --install
-
-# Install and restart/reopen AI Usage.app cleanly
-./scripts/bundle-app.sh --install --restart
 ```
 
-### Keyboard Shortcuts
+On macOS, `scripts/bundle-app.sh` makes `target/release/AI Usage.app` from the release binary. The script builds the binary only if `target/release/ai-usage` does not exist, so run `cargo build --release` first. The script has two flags:
 
-- `C` — Switch to **Cost** view
-- `T` — Switch to **Tokens** view
-- `1`–`7` — Switch time preset (`24h` / `7d` / `30d` / `90d` / `6m` / `1y` / `All`)
-- `Cmd+=` / `Cmd+-` / `Cmd+0` — Zoom UI in / out / reset (`115%`)
-- `R` or `Cmd+R` — Rescan local logs
-- `Cmd+W` — Hide window to Menu Bar
-- `Cmd+Q` — Quit AI Usage
-- `Esc` — Close open menu, popover, or dialog
+- `--install` copies the app to `/Applications` and ad-hoc signs it.
+- `--restart` quits the app if it is open, then opens it again after the script finishes.
 
-### Demo Scenes (Headless Snapshots / Preview)
+### Demo scenes
+
+A demo scene shows made-up data, so you can check the UI without your own logs. Add `--snap` with a file name to render one frame to a PNG file and exit.
 
 ```bash
 ./target/release/ai-usage --scene demo
-./target/release/ai-usage --scene demo-cost
-./target/release/ai-usage --scene demo-projects
-./target/release/ai-usage --scene demo-project-filtered
-./target/release/ai-usage --scene demo-project-picker
-./target/release/ai-usage --scene demo-rebuilding
-./target/release/ai-usage --scene demo-custom-range
-./target/release/ai-usage --scene demo-scanning
-./target/release/ai-usage --scene demo-6m
-./target/release/ai-usage --scene demo-model
-./target/release/ai-usage --scene demo-light
-
-# Menu Bar Popover Demo Scenes
-./target/release/ai-usage --window popover --scene demo-cost
-./target/release/ai-usage --window popover --scene demo-hover
-./target/release/ai-usage --window popover --scene demo-24h
-./target/release/ai-usage --window popover --scene demo-menu
-./target/release/ai-usage --window popover --scene demo-light
-./target/release/ai-usage --window popover --scene demo-contrast
-./target/release/ai-usage --window popover --scene demo-light-contrast
+./target/release/ai-usage --scene demo-cost --snap cost.png
+./target/release/ai-usage --window popover --scene demo
+./target/release/ai-usage --window settings --scene demo-settings
 ```
 
-## License & Attribution
+To list every scene name, run `grep -rhoE '"demo[a-z0-9-]*"' src/ui | sort -u`. Each window accepts only some of the names.
 
-MIT License — see [LICENSE](LICENSE).
+## License
 
-Portions of the local usage scanning logic, pricing heuristics, provider icons, and UI design are ported from [T3 Code](https://github.com/pingdotgg/t3code) (`Copyright (c) 2026 T3 Tools Inc.`, MIT). UI built with [Rune](https://github.com/anomalyco/rune) (`MIT`).
+AI Usage has the MIT License. See [LICENSE](LICENSE).
+
+Parts of the usage scanner, the pricing rules, the provider icons, and the UI design are ported from [T3 Code](https://github.com/pingdotgg/t3code), which has the MIT License and the notice `Copyright (c) 2026 T3 Tools Inc.` The UI uses [Rune](https://github.com/anomalyco/rune), which also has the MIT License.
