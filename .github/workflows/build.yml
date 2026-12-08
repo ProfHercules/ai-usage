@@ -3,6 +3,7 @@ name: Build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -18,16 +19,17 @@ jobs:
           - name: windows
             os: windows-latest
             build: powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
-            binary: target/release/ai-usage.exe
+            package: cp target/release/ai-usage.exe dist/ai-usage-windows.exe
+          # A tar archive keeps the executable bit, which a plain download loses.
           - name: ubuntu
             os: ubuntu-latest
             build: ./scripts/build-ubuntu.sh
-            binary: target/release/ai-usage
-          # macOS runs the script to prove it on a clean machine. It uploads nothing, because
-          # Gatekeeper blocks a downloaded ad-hoc signed app.
+            package: tar -czf dist/ai-usage-ubuntu.tar.gz -C target/release ai-usage
+          # The build script installs the ad-hoc signed app to /Applications on the runner.
           - name: macos
             os: macos-latest
             build: brew install librsvg && ./scripts/build-macos.sh
+            package: ditto -c -k --keepParent "/Applications/AI Usage.app" dist/ai-usage-macos.zip
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
@@ -43,9 +45,27 @@ jobs:
           name: screenshot-${{ matrix.name }}
           path: screenshot.png
           if-no-files-found: error
-      - if: matrix.binary
-        uses: actions/upload-artifact@v7
+      - run: mkdir dist && ${{ matrix.package }}
+        shell: bash
+      - uses: actions/upload-artifact@v7
         with:
           name: ai-usage-${{ matrix.name }}
-          path: ${{ matrix.binary }}
+          path: dist/*
           if-no-files-found: error
+
+  # A pushed tag such as v0.2.0 publishes the three packages as a GitHub release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ai-usage-*
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
