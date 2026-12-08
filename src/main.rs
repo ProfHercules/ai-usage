@@ -1,4 +1,6 @@
 #![deny(unsafe_code)]
+// A release build on Windows opens no console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::sync::{Arc, Mutex};
 
