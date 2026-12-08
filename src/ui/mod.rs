@@ -1511,7 +1511,14 @@ pub fn view(state: &UsageApp, cx: &mut Cx<UsageApp>) -> El {
     let titlebar_inset = cx.titlebar_inset();
     let mut layer: Vec<El> = Vec::new();
 
-    let header = render_header(state, &theme, titlebar_inset, win_w, &mut layer);
+    let header = render_header(
+        state,
+        &theme,
+        titlebar_inset,
+        cx.chrome_insets().trailing,
+        win_w,
+        &mut layer,
+    );
     let content = render_body(state, &theme, main_plot_w, win_w);
 
     build_project_picker(
@@ -1791,11 +1798,13 @@ fn render_header(
     state: &UsageApp,
     theme: &UsageTheme,
     titlebar_inset: f32,
+    // Width of the Windows caption buttons, which Rune draws over the header's right end.
+    trailing_inset: f32,
     win_w: f32,
     layer: &mut Vec<El>,
 ) -> El {
-    let compact_toolbar = win_w < 1040.0;
-    let ultra_compact = win_w < 680.0;
+    let compact_toolbar = win_w - trailing_inset < 1040.0;
+    let ultra_compact = win_w - trailing_inset < 680.0;
     let left_pad = if titlebar_inset > 0.0 {
         titlebar_inset + if ultra_compact { 8.0 } else { 12.0 }
     } else if ultra_compact {
@@ -2229,7 +2238,7 @@ fn render_header(
         .w_full()
         .h(52.0)
         .pl(left_pad)
-        .pr(if ultra_compact { 12.0 } else { 16.0 })
+        .pr(trailing_inset + if ultra_compact { 12.0 } else { 16.0 })
         .center_y()
         .justify_between()
         .gap(if ultra_compact { 6.0 } else { 12.0 })
