@@ -674,7 +674,7 @@ pub fn shorten_home_path(path: &str, home: Option<&str>) -> String {
         if rest.is_empty() {
             return "~".to_string();
         }
-        if rest.starts_with('/') {
+        if rest.starts_with(['/', '\\']) {
             return format!("~{rest}");
         }
     }
@@ -788,6 +788,10 @@ mod tests {
         assert_eq!(
             shorten_home_path("/Users/alice/dev/ai_usage", Some("/Users/alice")),
             "~/dev/ai_usage"
+        );
+        assert_eq!(
+            shorten_home_path(r"C:\Users\alice\dev\ai_usage", Some(r"C:\Users\alice")),
+            r"~\dev\ai_usage"
         );
     }
 
