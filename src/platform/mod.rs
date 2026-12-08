@@ -310,7 +310,7 @@ mod tests {
         assert_eq!(format_tray_title(&snap), " $312.75");
 
         snap.metric = UsageMetric::Tokens;
-        assert_eq!(format_tray_title(&snap), " 8.4B");
+        assert_eq!(format_tray_title(&snap), " 8.40B");
 
         snap.tray_display = TrayDisplayMode::TodayCost;
         assert_eq!(format_tray_title(&snap), " $18.40");
@@ -353,14 +353,14 @@ mod tests {
         let lines = format_menu_summary_lines(&snap);
         assert_eq!(lines.len(), 5);
         // ActiveWindow puts the active window summary first
-        assert_eq!(lines[0], "30d · $312.75 · 8.4B tokens");
+        assert_eq!(lines[0], "30d · $312.75 · 8.40B tokens");
         assert_eq!(lines[1], "Today · $18.40 · 420M tokens (7 sessions)");
         assert_eq!(lines[2], "   Claude Code · $210.50");
         assert_eq!(lines[3], "   Codex · $78.25");
         assert_eq!(lines[4], "   Antigravity · $24.00");
         assert_eq!(
             format_tray_tooltip(&snap),
-            "AI Usage — 30d: $312.75 · 8.4B tokens"
+            "AI Usage — 30d: $312.75 · 8.40B tokens"
         );
 
         // Filter label appears in both menu summary and tooltip
@@ -368,7 +368,7 @@ mod tests {
         let filtered_lines = format_menu_summary_lines(&snap);
         assert_eq!(
             filtered_lines[0],
-            "30d (wave-rewrite +1 · 2 providers) · $312.75 · 8.4B tokens"
+            "30d (wave-rewrite +1 · 2 providers) · $312.75 · 8.40B tokens"
         );
         assert_eq!(
             filtered_lines[1],
@@ -376,7 +376,7 @@ mod tests {
         );
         assert_eq!(
             format_tray_tooltip(&snap),
-            "AI Usage — 30d · wave-rewrite +1 · 2 providers: $312.75 · 8.4B tokens"
+            "AI Usage — 30d · wave-rewrite +1 · 2 providers: $312.75 · 8.40B tokens"
         );
 
         // Today modes keep Today summary first
@@ -389,7 +389,7 @@ mod tests {
         );
         assert_eq!(
             today_lines[1],
-            "30d (wave-rewrite +1 · 2 providers) · $312.75 · 8.4B tokens"
+            "30d (wave-rewrite +1 · 2 providers) · $312.75 · 8.40B tokens"
         );
         assert_eq!(
             format_tray_tooltip(&snap),

@@ -91,18 +91,12 @@ pub fn format_tokens_f64(value: f64) -> String {
 
 fn trim_scaled(value: f64) -> String {
     let abs = value.abs();
-    let formatted = if abs >= 100.0 {
+    if abs >= 100.0 {
         format!("{value:.0}")
     } else if abs >= 10.0 {
         format!("{value:.1}")
     } else {
         format!("{value:.2}")
-    };
-    if formatted.contains('.') {
-        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
-        trimmed.to_string()
-    } else {
-        formatted
     }
 }
 
@@ -155,11 +149,11 @@ pub fn format_day_short_with_year(day: &str, include_year: bool) -> String {
 
 #[cfg(test)]
 pub fn format_day_axis(day: &str) -> String {
-    format_day_short_with_year(day, false).to_ascii_uppercase()
+    format_day_short_with_year(day, false)
 }
 
 pub fn format_day_axis_with_year(day: &str, include_year: bool) -> String {
-    format_day_short_with_year(day, include_year).to_ascii_uppercase()
+    format_day_short_with_year(day, include_year)
 }
 
 pub fn format_week_short(day: &str, include_year: bool) -> String {
@@ -182,22 +176,7 @@ pub fn format_month_short(ym: &str) -> String {
 }
 
 pub fn format_month_axis(ym: &str) -> String {
-    let mut parts = ym.split('-');
-    let (Some(y), Some(m)) = (
-        parts.next().and_then(|s| s.parse::<i32>().ok()),
-        parts.next().and_then(|s| s.parse::<usize>().ok()),
-    ) else {
-        return ym.to_ascii_uppercase();
-    };
-    if (1..=12).contains(&m) {
-        format!(
-            "{} {:02}",
-            MONTHS_SHORT[m - 1].to_ascii_uppercase(),
-            y.rem_euclid(100)
-        )
-    } else {
-        ym.to_ascii_uppercase()
-    }
+    format_month_short(ym)
 }
 
 pub fn format_hour_short(hour_start_ms: i64) -> String {
@@ -233,7 +212,7 @@ pub fn format_hour_short(hour_start_ms: i64) -> String {
 }
 
 pub fn format_hour_axis(hour_start_ms: i64) -> String {
-    format_hour_short(hour_start_ms).to_ascii_uppercase()
+    format_hour_short(hour_start_ms)
 }
 
 pub fn format_datetime_short(ms: i64) -> String {
@@ -722,12 +701,15 @@ mod tests {
     fn formats_tokens_matching_t3code() {
         assert_eq!(format_tokens(0), "0");
         assert_eq!(format_tokens(999), "999");
-        assert_eq!(format_tokens(1_000), "1K");
-        assert_eq!(format_tokens(999_999), "1M");
+        assert_eq!(format_tokens(1_000), "1.00K");
+        assert_eq!(format_tokens(999_999), "1.00M");
+        assert_eq!(format_tokens(62_000_000), "62.0M");
         assert_eq!(format_tokens(64_200_000), "64.2M");
         assert_eq!(format_tokens(175_000_000), "175M");
         assert_eq!(format_tokens(250_000_000), "250M");
         assert_eq!(format_tokens(2_040_000_000), "2.04B");
+        assert_eq!(format_tokens(7_500_000_000), "7.50B");
+        assert_eq!(format_tokens(11_000_000_000), "11.0B");
         assert_eq!(format_tokens(14_200_000_000), "14.2B");
         assert_eq!(format_tokens(17_500_000_000), "17.5B");
     }
@@ -740,10 +722,10 @@ mod tests {
         assert_eq!(format_percent(0.974), "97.4%");
         assert_eq!(format_percent(0.0001), "<0.1%");
         assert_eq!(format_day_short("2026-11-14"), "Nov 14");
-        assert_eq!(format_day_axis("2026-11-14"), "NOV 14");
+        assert_eq!(format_day_axis("2026-11-14"), "Nov 14");
         assert_eq!(format_day_short_with_year("2026-11-14", true), "Nov 14 '26");
         assert_eq!(format_month_short("2026-06"), "Jun '26");
-        assert_eq!(format_month_axis("2026-06"), "JUN 26");
+        assert_eq!(format_month_axis("2026-06"), "Jun '26");
     }
 
     #[test]
